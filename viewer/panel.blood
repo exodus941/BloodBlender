@@ -32,6 +32,9 @@ pub struct Knobs {
     pub turn: f32 = 0.6
     pub high: f32 = 0.35
     pub far: f32 = 8.0
+    /// Where the timeline stands, in frames from its start.
+    pub frame: f32 = 0.0
+    pub playing: bool = false
 }
 
 pub fn Knobs.orbit(k: Knobs) -> Orbit { Orbit { at: [k.at_x, k.at_y, k.at_z], turn: k.turn, high: k.high, far: k.far } }
@@ -49,12 +52,12 @@ pub fn Knobs.set_orbit(mut k: Knobs, o: Orbit) {
 pub enum Knob { Lens, Blur, Sky, Sun, SunTurn, SunHigh, Exposure, Bounces }
 
 @derive(Copy, Eq)
-pub enum Job { None, Picture, Models, Code, Program, Flag, Select }
+pub enum Job { None, Picture, Models, Code, Program, Flag, Select, Record, Live }
 
 @derive(Copy, Eq)
 pub enum Msg {
     Grab(f32, f32, bool), Drag(f32, f32), Let(f32, f32), Lose, Zoom(f32)
-    Turn(Knob, f32), Eye(u32), Light(u32), Tone(u32), Sharp(u32), Smooth, Frame, Do(Job), Panel
+    Turn(Knob, f32), Eye(u32), Light(u32), Tone(u32), Sharp(u32), Smooth, Frame, Do(Job), Panel, Play, Seek(f32)
 }
 
 /// Everything the window draws from.
@@ -65,6 +68,8 @@ pub struct Look {
     /// A packaged scene has no panel and no Blender.
     pub alone: bool = false
     pub panel: bool = true
+    /// The view was set beforehand, by a rehearsal.
+    pub fixed: bool = false
     pub connected: bool = false
     pub source: str = ""
     pub counts: str = ""
@@ -79,6 +84,12 @@ pub struct Look {
     /// Keep the whole scene in view as it grows, until the camera is moved by hand.
     pub fit: bool = true
     pub refit: bool = false
+    /// The timeline: how long it is, its first frame's number in Blender, and its marks by name and place.
+    pub frames: u64 = 0
+    pub first: u32 = 1
+    pub marks: Vec<(str, u64)> = []
+    /// The scene follows the timeline here, not Blender.
+    pub posed: bool = false
     /// The camera last drawn from, so that dragging carries on from it.
     pub shot: Shot = Shot {}
     priv held: u32 = 0
@@ -188,6 +199,16 @@ pub fn draw(s: Look, mut v: ui.View<Msg>) {
     let root = v.style(ui.Style { bg: .Some(t.bg), clip_children: true })
     v.row("root", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
         v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.Panel)
+        if s.frames > 0 { v.key(ui.KeyIn.Space, ui.Mods {}, Msg.Play) }
+        v.col("left", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            stage(s, mut v)
+            if s.frames > 0 && s.panel { play_bar(s, mut v) }
+        }
+        if s.panel && !s.alone { panel(s, mut v) }
+    }
+}
+
+priv fn stage(s: Look, mut v: ui.View<Msg>) {
         v.stack("stage", ui.Box { w: .Fill, h: .Fill }) { mut v =>
             v.image("picture", ui.Size { w: s.wide, h: s.high }, ui.ImageId.external(ui.ExternalSlot { raw: SLOT }))
         }
@@ -199,7 +220,48 @@ pub fn draw(s: Look, mut v: ui.View<Msg>) {
             .Wheel { dy, .. } => .Send(Msg.Zoom(dy))
             _ => .Pass
         })
-        if s.panel && !s.alone { panel(s, mut v) }
+}
+
+/// `BODY: SPEED UP` as `Body: speed up`.
+priv fn calm(name: str) -> str {
+    let low = name.lower()
+    if low.len == 0 || name != name.upper() { return name.clone() }
+    let first = name[0..1].clone()
+    first.push(low[1..low.len])
+    first
+}
+
+/// Play, the place in the timeline, and a button for each mark in it.
+priv fn play_bar(s: Look, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let bar = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.xy(PAD, 12.0) })
+    let muted = ink(mut v, 12.0, 0u8, t.muted)
+    v.col("bar", ui.Box { style: bar, w: .Fill, gap: 8.0 }) { mut v =>
+        v.row("time", ui.Box { gap: 16.0, align: .Center }) { mut v =>
+            v.row("button", ui.Box { w: .Fixed { pt: 96.0 } }) { mut v =>
+                if s.knobs.playing { press(mut v, "play", "Pause", ICON_PLAYER_PAUSE, true, Msg.Play) }
+                else { press(mut v, "play", "Play", ICON_PLAYER_PLAY, true, Msg.Play) }
+            }
+            let width = most(s.wide - PAD * 2.0 - 96.0 - 16.0 * 2.0 - 72.0, 40.0)
+            ui.kit.slider(mut v, "slide", "Frame", s.knobs.frame, ui.kit.SliderSpec { min: 0.0, max: (s.frames - 1).to_f32(), step: 1.0, width }, .Dark, |x| Msg.Seek(x))
+            v.text_box("frame", "${s.knobs.frame.to_u64() + s.first.to_u64()} / ${s.frames - 1 + s.first.to_u64()}", .Fixed { pt: 72.0 }, .Hug, muted)
+        }
+        if s.marks.len() > 0 {
+            let now: Option<u64> = .None
+            for i in 0..s.marks.len() { if s.marks[i].1 <= s.knobs.frame.to_u64() { now = .Some(i) } }
+            v.row("marks", ui.Box { gap: 8.0 }) { mut v =>
+                for i in 0..s.marks.len() {
+                    let here = now == .Some(i)
+                    let words = v.style(ui.Style {
+                        font: ui.Font.aligned(12.0, 0u8, .Center), radius: 6.0
+                        bg: .Some(if here { ui.Color.from_rgb(0x3f3f46u32, 1.0) } else { t.border })
+                        hover_bg: .Some(ui.Color.from_rgb(0x3f3f46u32, 1.0))
+                        color: .Some(if here { t.text } else { t.muted })
+                    })
+                    v.button_box("mark$i", calm(s.marks[i].0), .Fill, .Fixed { pt: 32.0 }, words, Msg.Seek(s.marks[i].1.to_f32()))
+                }
+            }
+        }
     }
 }
 
@@ -244,6 +306,15 @@ priv fn panel(s: Look, mut v: ui.View<Msg>) {
                 press(mut v, "still", "PNG", ICON_PHOTO, false, Msg.Do(.Picture))
             }
             if s.note.len > 0 { v.text_box("note", s.note, .Fill, .Hug, muted) }
+        }
+        if s.connected {
+            v.col("motion", ui.Box { gap: 12.0 }) { mut v =>
+                heading(mut v, "Timeline")
+                v.row("does", ui.Box { gap: 8.0 }) { mut v =>
+                    press(mut v, "record", "Fetch it", ICON_MOVIE, false, Msg.Do(.Record))
+                    if s.posed { press(mut v, "live", "Back to live", ICON_BROADCAST, false, Msg.Do(.Live)) }
+                }
+            }
         }
         v.col("camera", ui.Box { gap: 12.0 }) { mut v =>
             heading(mut v, "Camera")
@@ -312,6 +383,9 @@ pub fn on(mut s: Look, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
         .Frame => { s.fit = true; s.refit = true; s.knobs.eye = 0 }
         .Do(j) => s.job = j
         .Panel => s.panel = !s.panel
+        .Play => { s.knobs.playing = !s.knobs.playing; s.posed = true }
+        // A mark is a place to watch from, so playing goes on if it was.
+        .Seek(x) => { s.knobs.frame = x; s.posed = true }
     }
     move cmds
 }

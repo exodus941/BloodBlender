@@ -11,7 +11,7 @@ priv fn own_path() -> str needs { OwnFile } {
 }
 
 /// A run of the window that no one sees, for tests: a scene, and the picture of the window to write.
-pub struct Rehearsal { pub scene: str, pub picture: str, pub wide: f32, pub high: f32, pub frames: u64 }
+pub struct Rehearsal { pub scene: str, pub picture: str, pub wide: f32, pub high: f32, pub frames: u64, pub settings: str }
 
 /// Samples after which more light changes nothing that can be seen.
 priv const ENOUGH: u64 = 4096
@@ -99,6 +99,9 @@ priv fn save(stage: Stage, look: Look, job: Job, pixels: [u8], wide: u64, high: 
         .Program => {
             let to = "${free_name(folder, name, [".exe"])}.exe"
             let k = look.knobs
+            // One with a timeline opens playing it.
+            k.playing = look.frames > 0
+            k.frame = 0.0
             // The packaged scene opens on the view that is on screen now.
             if k.eye != 0u32 {
                 k.eye = 0
@@ -126,13 +129,18 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
     let (wide, high): (u64, u64) = (0, 0)
     let finish = Finish {}
     let each: u64 = 1
+    // While playing, how many samples fit in one frame of the timeline.
+    let quick: u64 = 2
+    let shown: Option<u64> = .None
+    let motion_size: u64 = 0
+    let last = std.perf.now_ns()
     let frames: u64 = 0
     // A packaged scene opens on the view it was saved with.
-    look.fit = !look.alone
+    look.fit = !look.alone && !look.fixed
     look.refit = look.fit
     let arriving = std.bytes.Bytes.with_capacity(0)
     loop {
-        let resting = t.samples >= ENOUGH || stage.scene.objects.len() == 0
+        let resting = (t.samples >= ENOUGH && !look.knobs.playing) || stage.scene.objects.len() == 0
         let open = {
             let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 32u64)
             sh.poll_inputs_with(if resting { 15u64 } else { 0u64 }, mut into, mut w, mut look, text, draw, on)
@@ -149,6 +157,31 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
                 look.picked = 0
                 for i in 0..stage.scene.objects.len() { if stage.scene.objects[i].name == look.picked_name { look.picked = (i + 1).to_u32() } }
             }
+        }
+        if stage.motion.raw.len() != motion_size {
+            motion_size = stage.motion.raw.len()
+            look.frames = stage.motion.frames
+            look.first = stage.motion.first
+            look.marks = []
+            for m in stage.motion.marks { look.marks.push((m.name.clone(), if m.frame > look.first { (m.frame - look.first).to_u64() } else { 0 })) }
+            if look.frames > 0 && !look.posed {
+                look.posed = true
+                look.knobs.playing = true
+                look.note = "The timeline is here: ${thousands(look.frames)} frames"
+            }
+            shown = .None
+        }
+        let clock = std.perf.now_ns()
+        if look.knobs.playing && look.frames > 0 {
+            look.knobs.frame += (clock - last).to_f32() / 1000000000.0 * stage.motion.fps
+            while look.knobs.frame >= look.frames.to_f32() { look.knobs.frame -= look.frames.to_f32() }
+        }
+        last = clock
+        let step = look.knobs.frame.to_u64()
+        let moved = look.posed && look.frames > 0 && (heard || shown != .Some(step))
+        if moved {
+            stage.pose(step)
+            shown = .Some(step)
         }
         if look.fit && (heard || look.refit) && stage.scene.objects.len() > 0 {
             let o = look.knobs.orbit()
@@ -167,15 +200,19 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
         let shot = camera_of(stage, look.knobs, look.wide / look.high)
         let light = lighting_of(stage, look.knobs)
         let now = Finish { smooth: look.knobs.smooth, exposure: look.knobs.exposure, tone: look.knobs.tone, picked: look.picked }
-        let stale = heard || new_wide != wide || new_high != high || shot != look.shot || now != finish || !t.lit_by(light)
+        let stale = heard || moved || new_wide != wide || new_high != high || shot != look.shot || now != finish || !t.lit_by(light)
         if stale || t.samples < ENOUGH {
             let begun = std.perf.now_ns()
             wide = new_wide
             high = new_high
             finish = now
-            pixels = t.draw(d, stage, shot, light, now, wide, high, if stale { 1 } else { each })?
+            pixels = t.draw(d, stage, shot, light, now, wide, high, if moved { quick } else if stale { 1 } else { each })?
             look.shot = shot
             let ms = (std.perf.now_ns() - begun).to_f32() / 1000000.0
+            if moved && look.knobs.playing {
+                let room = 700.0 / stage.motion.fps
+                if ms > room && quick > 1 { quick -= 1 } else if ms < room * 0.6 && quick < 24 { quick += 1 }
+            }
             if !stale { if ms < ROUND * 0.5 && each < 8 { each += 1 } else if ms > ROUND && each > 1 { each -= 1 } }
             if frames % 10 == 0 || t.samples >= ENOUGH { look.pace = "$wide × $high, ${thousands(t.samples)} samples, ${std.f32.round(ms).to_u64()} ms" }
             if !sh.upload_external(slot, pixels.view_of(), wide, high, ui.PixelOrder.Bgra8) { return 6u8 }
@@ -188,6 +225,7 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
                 if frames == r.frames / 2 + 20 { look.job = .Flag }
                 if frames == r.frames / 2 + 40 { look.job = .Select }
             }
+            if r.scene == "live-record" && frames == 200 { look.job = .Record }
         }
         if look.click is .Some((x, y)) {
             look.click = .None
@@ -210,6 +248,10 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
             let said = Said { name: look.picked_name.clone(), note: "", at: "" }
             let sent = line.say(if job is .Flag { FLAG } else { SELECT }, said)
             look.note = if !sent { "Blender is not connected" } else if job is .Flag { "Flagged ${look.picked_name}" } else { "Selected ${look.picked_name} in Blender" }
+        } else if job is .Record || job is .Live {
+            if job is .Live { look.posed = false; look.knobs.playing = false }
+            let sent = line.say(if job is .Record { RECORD } else { AGAIN }, Said {})
+            look.note = if !sent { "Blender is not connected" } else if job is .Record { "Blender is playing its timeline through, one moment" } else { "Showing Blender as it is now" }
         } else if !(job is .None) {
             look.note = if stage.scene.objects.len() == 0 { "There is nothing to save yet" } else {
                 save(stage, look, job, pixels, wide, high) catch { _ => "Could not save it. Is the disk full, or the folder locked?" }
@@ -222,7 +264,7 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
             let unseen = if rehearsal is .Some(r) { r.scene != "live-hidden" } else { false }
             let _ = if unseen { sh.present_offscreen(mut w, kind, true) } else { sh.present(mut w, kind, true) }
         }
-        if w.rect_of(ui.key("root").child("stage")) is .Some(r) { if r.w > 0.0 && r.h > 0.0 { look.wide = r.w; look.high = r.h } }
+        if w.rect_of(ui.key("root").child("left").child("stage")) is .Some(r) { if r.w > 0.0 && r.h > 0.0 { look.wide = r.w; look.high = r.h } }
         frames += 1
         if rehearsal is .Some(r) {
             if frames >= r.frames {
@@ -239,7 +281,7 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
 }
 
 /// Writes `to.glb`, `to.blood` and `to.exe` from a recorded scene.
-pub fn export_all(from: str, to: str) needs { OwnFile, std.sys.Host } fails { std.sys.IoError, image.Error, Bad } {
+pub fn export_all(from: str, to: str, settings: str) needs { OwnFile, std.sys.Host } fails { std.sys.IoError, image.Error, Bad } {
     let stage = Stage {}
     let recorded = std.sys.Fs.read(from)?
     stage.replay(recorded.view_of())?
@@ -248,7 +290,8 @@ pub fn export_all(from: str, to: str) needs { OwnFile, std.sys.Host } fails { st
     let o = Orbit {}
     o.frame(stage, 50.0, 1.6)
     let k = Knobs {}
-    k.set_orbit(o)
+    if settings != "" { k = std.json.decode<Knobs>(std.sys.Fs.read_text(settings) catch { _ => "" }) catch { _ => fail Bad.NotJson } } else { k.set_orbit(o) }
+    k.playing = stage.motion.frames > 0
     let scene = stage.record()
     scene.push_bytes(message(SETTINGS, std.bytes.of_str(std.json.encode(k))).view_of())
     std.sys.Fs.write("$to.exe", packaged(std.sys.Fs.read(own_path())?, scene.view_of()))?
@@ -276,6 +319,13 @@ pub fn window(rehearsal: Option<Rehearsal>) -> u8 needs { Card, OwnFile, ui.Wind
             look.knobs = std.json.decode<Knobs>(stage.settings) catch { _ => Knobs {} }
         }
     }
+    if rehearsal is .Some(r) {
+        if r.settings != "" {
+            look.knobs = std.json.decode<Knobs>(std.sys.Fs.read_text(r.settings) catch { _ => "" }) catch { _ => return 10u8 }
+            look.fixed = true
+        }
+    }
+    look.posed = look.alone || look.fixed
     look.wide = if look.alone { w } else { w - PANEL }
     look.high = h
     let title = if look.alone { stage.scene.name.clone() } else { "BloodBlender" }

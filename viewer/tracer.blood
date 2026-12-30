@@ -132,7 +132,7 @@ pub fn Tracer.new(d: bgpu.Device) -> Tracer needs { Card, std.Unsafe } {
         trace: d.create_compute_pipeline(label: "trace", module: trace, entry_point: "trace")
         blur: d.create_compute_pipeline(label: "smooth", module: blur, entry_point: "smooth_pass")
         finish: d.create_compute_pipeline(label: "finish", module: finish, entry_point: "finish")
-        frame: d.create_buffer(size: 128, usage: small)
+        frame: d.create_buffer(size: 144, usage: small)
         steps
         ending: d.create_buffer(size: 32, usage: small)
         sampler: d.create_sampler(address_mode_u: .Repeat, address_mode_v: .Repeat, mag_filter: .Linear, min_filter: .Linear)
@@ -167,6 +167,39 @@ priv fn Tracer.shape(mut t: Tracer, d: bgpu.Device, s: Stage, corners: bgpu.Buff
         if !used { d.drop(b.blas) }
     }
     t.built = move kept
+}
+
+/// Whether the card has these very meshes, each as large as before.
+priv fn Tracer.same_sizes(t: Tracer, s: Stage) -> bool {
+    if t.parts.len() == 0 || t.built.len() != s.meshes.len() { return false }
+    for i in 0..s.meshes.len() { if t.built[i].name != s.meshes[i].name || t.built[i].count != s.meshes[i].slots.len() * 3 { return false } }
+    true
+}
+
+/// Writes only the meshes that changed over their old selves, and builds rays' copy of each again.
+priv fn Tracer.reshape(mut t: Tracer, d: bgpu.Device, s: Stage) needs { Card } {
+    let first: u64 = 0
+    let opaque = bgpu_types.AccelerationStructureGeometryFlags.OPAQUE
+    let entries: Vec<bgpu.BlasBuildEntry> = []
+    let shapes: Vec<bgpu.BlasTriangleGeometry> = []
+    let which: Vec<bgpu.Blas> = []
+    for i in 0..s.meshes.len() {
+        let n = t.built[i].count
+        if t.built[i].age != s.meshes[i].age && n > 0 {
+            d.write_buffer(t.parts[0].corners, first * CORNER * 4, bgpu.bytes_of(s.meshes[i].corners))
+            d.write_buffer(t.parts[0].slots, first / 3 * 4, bgpu.bytes_of(s.meshes[i].slots))
+            let size = bgpu_types.BlasTriangleGeometrySizeDescriptor { vertex_format: .Float32x3, vertex_count: n.to_u32(), index_format: .None, index_count: .None, flags: opaque }
+            shapes.push(bgpu.BlasTriangleGeometry { size, vertex_buffer: t.parts[0].corners, first_vertex: first.to_u32(), vertex_stride: CORNER * 4 })
+            which.push(t.built[i].blas)
+            t.built[i].age = s.meshes[i].age
+        }
+        first += n
+    }
+    if which.len() == 0 { return }
+    for i in 0..which.len() { entries.push(.{ blas: which[i], geometry: .Triangles(shapes[i..i + 1]) }) }
+    let encoder = d.create_command_encoder()
+    encoder.build_acceleration_structures(entries, [])
+    let _ = d.submit([encoder.finish()])
 }
 
 /// Three rows whose dot products with a normal turn it to the world, whatever the object's scale.
@@ -408,6 +441,11 @@ pub fn Tracer.draw(mut t: Tracer, d: bgpu.Device, s: Stage, shot: Shot, light: L
         t.lay_sheets(d, wide, high)
         tie = true
     }
+    if t.shapes != s.shapes && t.same_sizes(s) {
+        t.reshape(d, s)
+        t.shapes = s.shapes
+        t.looks = s.looks + 1
+    }
     if t.parts.len() == 0 || t.shapes != s.shapes {
         let corners: Vec<u8> = []
         let slots: Vec<u32> = []
@@ -453,6 +491,7 @@ pub fn Tracer.draw(mut t: Tracer, d: bgpu.Device, s: Stage, shot: Shot, light: L
         light.bounces.to_f32(), each.to_f32(), t.parts[0].light_count.to_f32(), 0.0f32,
         sky[0], sky[1], sky[2], sky[3],
         ground[0], ground[1], ground[2], 0.0f32,
+        colour(w.seen, 0), colour(w.seen, 1), colour(w.seen, 2), if w.seen.len() == 3 && !light.studio { 1.0f32 } else { 0.0f32 },
     ]
     d.write_buffer(t.frame, 0, bgpu.bytes_of(numbers))
     t.samples += each

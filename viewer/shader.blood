@@ -8,6 +8,7 @@ pub const TRACE_WGSL: str = r#"
 enable wgpu_ray_query;
 struct Frame {
     eye: vec4f, right: vec4f, up: vec4f, ahead: vec4f, size: vec4f, opts: vec4f, sky: vec4f, ground: vec4f,
+    seen: vec4f, // the backdrop the camera sees; w 1 if it is not the sky that lights the scene
 }
 // One object in the scene: where its triangles start, and its normals turned to the world.
 struct Thing { first: vec4u, nx: vec4f, ny: vec4f, nz: vec4f }
@@ -42,6 +43,8 @@ struct Light {
 
 const PI = 3.14159265;
 var<private> seed: vec4u;
+// Whose go it is among the lights.
+var<private> go: u32;
 
 // PCG 4D: four good random numbers a call.
 fn dice() -> vec4f {
@@ -167,12 +170,13 @@ fn throws(h: Hit, v: vec3f, l: vec3f) -> vec3f {
     return ((shine + matte) * (1.0 - cf) + coat) * nl;
 }
 
-// One light, picked at random, seen from a surface.
+// One light seen from a surface. A pixel goes round them in turn, so that a few samples already hold them all.
 fn lamp(h: Hit, v: vec3f) -> vec3f {
     let count = u32(F.opts.z);
     if (count == 0u) { return vec3f(0.0); }
     let r = dice();
-    let i = min(u32(r.x * f32(count)), count - 1u);
+    let i = go % count;
+    go += 1u;
     let at = lights[i].at; let dir = lights[i].dir; let color = lights[i].color;
     var l: vec3f; var far = 100000.0; var e = color.rgb;
     if (at.w == 1.0) {
@@ -243,7 +247,7 @@ fn onward(h: Hit, v: vec3f) -> Way {
 fn follow(o_: vec3f, d_: vec3f, first: Hit) -> vec3f {
     var o = o_; var d = d_; var light = vec3f(0.0); var keep = vec3f(1.0); var h = first;
     for (var b = 0; b <= i32(F.opts.x); b++) {
-        if (h.t < 0.0) { light += keep * sky(d); break; }
+        if (h.t < 0.0) { if (b == 0 && F.seen.w > 0.5) { light += F.seen.rgb; } else { light += keep * sky(d); } break; }
         light += keep * h.glow;
         if (b == i32(F.opts.x)) { break; }
         light += keep * lamp(h, -d);
@@ -267,6 +271,8 @@ fn trace(@builtin(global_invocation_id) id: vec3u) {
     var sum = vec3f(0.0); let spp = i32(F.opts.y);
     for (var s = 0; s < spp; s++) {
         seed = vec4u(id.x, id.y, u32(F.size.z), u32(s));
+        // Each path starts one light further on than the last, from a place of the pixel's own.
+        go = (id.x * 7u + id.y * 13u) + u32(F.size.w) + u32(s);
         let r = dice();
         let spot = (vec2f(id.xy) + r.xy - F.size.xy * 0.5) / F.size.y * 2.0 * F.ahead.w;
         let aim = F.ahead.xyz + F.right.xyz * spot.x - F.up.xyz * spot.y;
@@ -314,7 +320,18 @@ fn smooth_pass(@builtin(global_invocation_id) id: vec3u) {
     let i = u32(at.y * size.x + at.x);
     let mid = light(i); let g = guide[i];
     if (P.strength <= 0.0 || g.w >= 1e8) { into[i] = vec4f(mid, 1.0); return; }
-    let shine = dot(mid, vec3f(0.2126, 0.7152, 0.0722));
+    var shine = dot(mid, vec3f(0.2126, 0.7152, 0.0722));
+    if (P.first > 0.5) {
+        // By itself a pixel may have missed the light by chance; its near neighbours tell.
+        var all_ = shine; var n = 1.0;
+        for (var y = -1; y <= 1; y++) {
+            for (var x = -1; x <= 1; x++) {
+                let p = clamp(at + vec2i(x, y), vec2i(0), size - 1); let j = u32(p.y * size.x + p.x);
+                if (j != i && paint[j].w == paint[i].w && dot(guide[j].xyz, g.xyz) > 0.85) { all_ += dot(light(j), vec3f(0.2126, 0.7152, 0.0722)); n += 1.0; }
+            }
+        }
+        shine = all_ / n;
+    }
     var sum = mid; var weight = 1.0;
     for (var y = -2; y <= 2; y++) {
         for (var x = -2; x <= 2; x++) {
@@ -328,7 +345,15 @@ fn smooth_pass(@builtin(global_invocation_id) id: vec3u) {
             sum += c * k; weight += k;
         }
     }
-    into[i] = vec4f(sum / weight, 1.0);
+    // A pixel on an edge holds light from both sides. Blurred along one of them it would turn jagged, so it
+    // keeps most of its own.
+    var edge = 0.0;
+    for (var k = 0; k < 4; k++) {
+        let p = clamp(at + vec2i(select(0, 1 - (k & 2), (k & 1) == 0), select(0, 1 - (k & 2), (k & 1) == 1)), vec2i(0), size - 1);
+        let j = u32(p.y * size.x + p.x);
+        if (paint[j].w != paint[i].w || dot(guide[j].xyz, g.xyz) < 0.85) { edge = 0.7; }
+    }
+    into[i] = vec4f(mix(sum / weight, mid, edge), 1.0);
 }
 "#
 

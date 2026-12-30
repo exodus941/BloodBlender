@@ -28,8 +28,8 @@ bl_info = {
 
 HOST, PORT = "127.0.0.1", 9797
 MAGIC = b"BB01"
-HELLO, MESH, SCENE, IMAGE, DROP, VIEW = 1, 2, 3, 4, 5, 6
-FLAG, SELECT = 20, 21
+HELLO, MESH, SCENE, IMAGE, DROP, VIEW, MOTION = 1, 2, 3, 4, 5, 6, 8
+FLAG, SELECT, RECORD, AGAIN = 20, 21, 22, 23
 TICK = 0.03
 LARGEST_IMAGE = 2048
 NOTES = "BloodBlender flags"
@@ -238,13 +238,21 @@ def light(o, matrix):
 
 def world(scene):
     w = scene.world
-    out = {"color": [0.05, 0.05, 0.05], "strength": 1.0, "image": "", "hdr": False}
+    out = {"color": [0.05, 0.05, 0.05], "strength": 1.0, "image": "", "hdr": False, "seen": []}
     if w is None:
         return out
     out["color"] = list(w.color)
     tree = w.node_tree
-    n = next((x for x in tree.nodes if x.type == "BACKGROUND"), None) if tree else None
-    if n:
+    top = next((x for x in tree.nodes if x.type == "OUTPUT_WORLD" and x.is_active_output), None) if tree else None
+    n = source(top.inputs["Surface"]) if top else None
+    if n and n.type == "MIX_SHADER":
+        # One sky to light the scene and another behind it, told apart by the Light Path node.
+        path, a, b = source(n.inputs[0]), source(n.inputs[1]), source(n.inputs[2])
+        if path and path.type == "LIGHT_PATH" and b and b.type == "BACKGROUND" and not b.inputs["Color"].is_linked:
+            k = number(b, "Strength", 1.0)
+            out["seen"] = [c * k for c in b.inputs["Color"].default_value[:3]]
+        n = a if a and a.type == "BACKGROUND" else b
+    if n and n.type == "BACKGROUND":
         out["color"], out["strength"] = list(n.inputs["Color"].default_value[:3]), number(n, "Strength", 1.0)
         env = source(n.inputs["Color"])
         if env and env.type == "TEX_ENVIRONMENT":
@@ -331,7 +339,66 @@ def push():
         sent.scene = text
 
 
+BENDERS = {"ARMATURE", "CLOTH", "CORRECTIVE_SMOOTH", "CURVE", "HOOK", "LATTICE", "MESH_DEFORM", "SHRINKWRAP", "SIMPLE_DEFORM", "SOFT_BODY", "SURFACE_DEFORM", "WAVE", "WARP"}
+
+
+def record():
+    """Plays the timeline through and sends it: places, glows, and the meshes that bend."""
+    scene, deps = bpy.context.scene, bpy.context.evaluated_depsgraph_get()
+    was, first, last = scene.frame_current, scene.frame_start, scene.frame_end
+    bends = {mesh_key(o): o for o in scene.objects if o.type == "MESH" and o.visible_get()
+             and (o.data.shape_keys or any(m.type in BENDERS and m.show_viewport for m in o.modifiers))}
+    names, mats, places, glows, shapes, corners = None, None, [], [], {k: [] for k in bends}, {}
+    try:
+        for f in range(first, last + 1):
+            scene.frame_set(f)
+            here = {i.object.original.name: np.array(rows(i.matrix_world), np.float32) for i in deps.object_instances if i.show_self}
+            if names is None:
+                names = [o["name"] for o in json.loads(sent.scene)["objects"]] if sent.scene else list(here)
+                mats = [m.name for m in bpy.data.materials if m.users and m.node_tree]
+                before = [here.get(n, np.array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0], np.float32)) for n in names]
+            # An object that is hidden for a while is shrunk to nothing where it was.
+            before = [here[n] if n in here else b * np.float32(0) + b * np.array([0, 0, 0, 1] * 3, np.float32) for n, b in zip(names, before)]
+            places.append(np.stack(before))
+            glows.append([material(bpy.data.materials[n])["emission"] for n in mats])
+            for key, o in bends.items():
+                e = o.evaluated_get(deps)
+                m = e.to_mesh()
+                co = np.empty(len(m.vertices) * 3, np.float32)
+                m.vertices.foreach_get("co", co)
+                if key not in corners:
+                    m.calc_loop_triangles()
+                    corners[key] = np.empty(len(m.loop_triangles) * 3, np.int32)
+                    m.loop_triangles.foreach_get("vertices", corners[key])
+                shapes[key].append(co.reshape(-1, 3))
+                e.to_mesh_clear()
+    finally:
+        scene.frame_set(was)
+    # A mesh whose vertex count changes on the way cannot be bent; it keeps its shape.
+    good = [k for k in bends if len({len(c) for c in shapes[k]}) == 1 and len(shapes[k][0])]
+    head = json.dumps({"fps": scene.render.fps / scene.render.fps_base, "first": first, "frames": len(places), "objects": names, "materials": mats,
+                       "marks": [{"name": m.name, "frame": m.frame} for m in sorted(scene.timeline_markers, key=lambda m: m.frame) if first <= m.frame <= last],
+                       "bends": [{"mesh": k, "verts": len(shapes[k][0]), "corners": len(corners[k])} for k in good]}).encode()
+    parts = [struct.pack("<I", len(head)), head, np.stack(places).astype("<f4").tobytes(), np.array(glows, "<f4").tobytes()]
+    for k in good:
+        all_ = np.stack(shapes[k])
+        lo = all_.min(axis=(0, 1))
+        size = np.maximum(all_.max(axis=(0, 1)) - lo, 1e-9)
+        data = np.round((all_ - lo) / size * 65535).astype("<u2").tobytes()
+        parts += [corners[k].astype("<u4").tobytes(), lo.astype("<f4").tobytes(), size.astype("<f4").tobytes(), data, b"\0" * (-len(data) % 4)]
+    link.send(MOTION, *parts)
+
+
 def hear(kind, data):
+    if kind == RECORD:
+        record()
+        return
+    if kind == AGAIN:
+        sent.scene = None
+        dirty_meshes.update(sent.meshes)
+        sent.meshes = {k: b"" for k in sent.meshes}
+        changed_scene()
+        return
     said = json.loads(data)
     o = bpy.data.objects.get(said.get("name", ""))
     if o is None:
@@ -369,6 +436,11 @@ def tick():
         dirty_scene = False
         dirty_meshes.clear()
     return TICK
+
+
+def changed_scene():
+    global dirty_scene
+    dirty_scene = True
 
 
 @persistent

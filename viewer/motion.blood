@@ -1,0 +1,173 @@
+/// A timeline from Blender: where every object is on every frame, how bright each material glows, and the
+/// shapes that bend. The add-on's `record` writes it.
+///
+/// The message is a length and a JSON heading, then 12 numbers for each object on each frame, then 3 for each
+/// material on each frame. For each bending mesh it then has the vertex behind each corner, the box its
+/// places are measured in, and 3 shorts for each vertex on each frame.
+namespace bloodblender
+
+@derive(std.Json) pub struct Mark { pub name: str = "", pub frame: u32 = 0 }
+@derive(std.Json) priv struct Bend { priv mesh: str = "", priv verts: u64 = 0, priv corners: u64 = 0 }
+@derive(std.Json) priv struct Heading {
+    priv fps: f32 = 24.0
+    priv first: u32 = 1
+    priv frames: u64 = 0
+    priv objects: Vec<str> = []
+    priv materials: Vec<str> = []
+    priv marks: Vec<Mark> = []
+    priv bends: Vec<Bend> = []
+}
+
+pub struct Motion {
+    pub fps: f32 = 24.0
+    /// Blender's number for the first frame.
+    pub first: u32 = 1
+    pub frames: u64 = 0
+    pub marks: Vec<Mark> = []
+    /// The message as it came, which the numbers are read from and a packaged EXE keeps.
+    pub raw: Vec<u8> = []
+    priv heading: Heading = Heading {}
+    /// Where the matrices start in `raw`.
+    priv from: u64 = 0
+}
+
+/// Fails if its parts do not add up to its length, so that nothing later reads past the end.
+pub fn read_motion(b: [u8]) -> Motion fails { Bad } {
+    if b.len < 4 { fail Bad.CutShort }
+    let from = 4 + u32_at(b, 0).to_u64()
+    if from > b.len { fail Bad.CutShort }
+    let words = std.text.from_utf8_slice(b[4..from]) catch { _ => fail Bad.NotJson }
+    let h = std.json.decode<Heading>(words) catch { _ => fail Bad.NotJson }
+    if h.frames == 0 || h.frames > 100000 || h.fps <= 0.0 { fail Bad.NotJson }
+    let size = from + h.frames * (h.objects.len() * 48 + h.materials.len() * 12)
+    for x in h.bends {
+        if x.verts > 10000000 || x.corners > 60000000 { fail Bad.TooLong }
+        size += x.corners * 4 + 24 + padded(h.frames * x.verts * 6)
+    }
+    if size != b.len { fail Bad.CutShort }
+    let marks: Vec<Mark> = []
+    for m in h.marks { marks.push(Mark { name: m.name.clone(), frame: m.frame }) }
+    Motion { fps: h.fps, first: h.first, frames: h.frames, marks, raw: b.to_vec(), heading: h, from }
+}
+
+priv fn padded(n: u64) -> u64 { (n + 3) / 4 * 4 }
+
+priv fn Motion.number(m: Motion, at: u64) -> f32 { f32.from_bits(u32_at(m.raw, at)) }
+
+/// The last mark at or before a frame, as its place in `marks`.
+pub fn Motion.mark_at(m: Motion, frame: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..m.marks.len() { if m.marks[i].frame.to_u64() <= frame + m.first.to_u64() { best = .Some(i) } }
+    best
+}
+
+/// Puts the scene in the pose of one frame.
+pub fn Stage.pose(mut s: Stage, frame: u64) {
+    if s.motion.frames == 0 { return }
+    let f = least_u64(frame, s.motion.frames - 1)
+    let objects = s.motion.heading.objects.len()
+    let start = s.motion.from + f * objects * 48
+    // Objects usually come in the order they were recorded in; a changed scene is searched.
+    for i in 0..s.scene.objects.len() {
+        let which: Option<u64> = .None
+        if i < objects && s.motion.heading.objects[i] == s.scene.objects[i].name { which = .Some(i) } else {
+            for k in 0..objects { if s.motion.heading.objects[k] == s.scene.objects[i].name { which = .Some(k); break } }
+        }
+        let .Some(k) = which else { continue }
+        let m: Vec<f32> = Vec.with_capacity(12)
+        for n in 0..12u64 { m.push(s.motion.number(start + k * 48 + n * 4)) }
+        s.scene.objects[i].matrix = move m
+    }
+    let glows = s.motion.from + s.motion.frames * objects * 48 + f * s.motion.heading.materials.len() * 12
+    for k in 0..s.motion.heading.materials.len() {
+        for i in 0..s.scene.materials.len() {
+            if s.scene.materials[i].name != s.motion.heading.materials[k] { continue }
+            let g = glows + k * 12
+            s.scene.materials[i].emission = [s.motion.number(g), s.motion.number(g + 4), s.motion.number(g + 8)]
+        }
+    }
+    let at = s.motion.from + s.motion.frames * (objects * 48 + s.motion.heading.materials.len() * 12)
+    for b in 0..s.motion.heading.bends.len() {
+        let (verts, corners) = (s.motion.heading.bends[b].verts, s.motion.heading.bends[b].corners)
+        if s.mesh(s.motion.heading.bends[b].mesh) is .Some(i) { if s.meshes[i].slots.len() * 3 == corners { s.bend(i, at, verts, corners, f) } }
+        at += corners * 4 + 24 + padded(s.motion.frames * verts * 6)
+    }
+    s.looks += 1
+}
+
+/// Moves a mesh's vertices to one frame, and turns its normals with them.
+priv fn Stage.bend(mut s: Stage, mesh: u64, at: u64, verts: u64, corners: u64, f: u64) {
+    let box = at + corners * 4
+    let from = box + 24 + f * verts * 6
+    let places: Vec<f32> = Vec.with_capacity(verts * 3)
+    for v in 0..verts {
+        for k in 0..3u64 {
+            let p = from + (v * 3 + k) * 2
+            let short = s.motion.raw[p].to_u32() | (s.motion.raw[p + 1].to_u32() << 8)
+            places.push(s.motion.number(box + k * 4) + s.motion.number(box + 12 + k * 4) * short.to_f32() / 65535.0)
+        }
+    }
+    let sums: Vec<f32> = Vec.filled(verts * 3, 0.0)
+    let faces: Vec<f32> = Vec.with_capacity(corners)
+    for t in 0..corners / 3 {
+        let p: [u64; 3] = [0; 3]
+        for c in 0..3u64 { p[c] = least_u64(u32_at(s.motion.raw, at + (t * 3 + c) * 4).to_u64(), verts - 1) * 3 }
+        let (a, b): ([f32; 3], [f32; 3]) = ([0.0; 3], [0.0; 3])
+        for k in 0..3u64 { a[k] = places[p[1] + k] - places[p[0] + k]; b[k] = places[p[2] + k] - places[p[0] + k] }
+        let n = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+        for k in 0..3u64 {
+            faces.push(n[k])
+            for c in 0..3u64 { sums[p[c] + k] = sums[p[c] + k] + n[k] }
+        }
+    }
+    // Facets stay facets: a face whose corners all pointed one way keeps doing so.
+    for t in 0..corners / 3 {
+        let q = t * 3 * CORNER
+        let flat = true
+        for k in 3..6u64 {
+            let x = s.meshes[mesh].corners[q + k]
+            if (x - s.meshes[mesh].corners[q + CORNER + k]).abs() + (x - s.meshes[mesh].corners[q + CORNER * 2 + k]).abs() > 0.001 { flat = false }
+        }
+        for c in 0..3u64 {
+            let v = least_u64(u32_at(s.motion.raw, at + (t * 3 + c) * 4).to_u64(), verts - 1) * 3
+            let n: [f32; 3] = [0.0; 3]
+            for k in 0..3u64 { n[k] = if flat { faces[t * 3 + k] } else { sums[v + k] } }
+            let size = most(std.f32.sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]), 1.0e-20)
+            for k in 0..3u64 {
+                s.meshes[mesh].corners[q + c * CORNER + k] = places[v + k]
+                s.meshes[mesh].corners[q + c * CORNER + 3 + k] = n[k] / size
+            }
+        }
+    }
+    s.meshes[mesh].age = s.meshes[mesh].age + 1
+    s.meshes[mesh].measure()
+    s.shapes += 1
+}
+
+test "a pose moves an object, lights a material and bends a mesh" {
+    let words = "{\"fps\":24,\"first\":1,\"frames\":2,\"objects\":[\"Box\"],\"materials\":[\"Glow\"],\"marks\":[{\"name\":\"GO\",\"frame\":2}],\"bends\":[{\"mesh\":\"m\",\"verts\":3,\"corners\":3}]}"
+    let b: Vec<u8> = []
+    b.push_u32_le(words.len.to_u32())
+    for x in std.bytes.of_str(words) { b.push(x) }
+    for f in [0.0f32, 5.0] { for x in [1.0f32, 0.0, 0.0, f, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0] { b.push_u32_le(x.to_bits()) } }
+    for x in [0.0f32, 0.0, 0.0, 1.0, 2.0, 3.0] { b.push_u32_le(x.to_bits()) }
+    for x in [0u32, 1, 2] { b.push_u32_le(x) }
+    for x in [0.0f32, 0.0, 0.0, 1.0, 1.0, 1.0] { b.push_u32_le(x.to_bits()) }
+    // A triangle on the floor, then the same one stood up.
+    for x in [0u16, 0, 0, 65535, 0, 0, 0, 65535, 0, 0, 0, 0, 65535, 0, 0, 0, 0, 65535] { b.push_u16_le(x) }
+    let s = Stage {}
+    s.motion = read_motion(b)?
+    s.scene.objects.push(Thing { name: "Box", mesh: "m" })
+    s.scene.materials.push(Material { name: "Glow" })
+    let flat: Vec<f32> = Vec.filled(24, 0.0)
+    for c in 0..3u64 { flat[c * 8 + 5] = 1.0 }
+    s.meshes.push(Mesh { name: "m", slots: [0u32], corners: flat })
+    s.pose(0)
+    assert s.meshes[0].corners[5] == 1.0 && s.scene.objects[0].matrix[3] == 0.0 && s.motion.mark_at(0) is .None
+    s.pose(1)
+    assert s.scene.objects[0].matrix[3] == 5.0 && s.scene.materials[0].emission[2] == 3.0
+    assert s.meshes[0].corners[18] == 1.0 && s.meshes[0].corners[4] == -1.0 && s.motion.mark_at(1) == .Some(0)
+    let _ = b.pop()?
+    let short = try read_motion(b)
+    assert short is .Err(.CutShort)
+}

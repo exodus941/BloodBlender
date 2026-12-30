@@ -16,6 +16,8 @@ Plasticity: connect its own bridge to Blender. Its meshes then arrive here too.
 | Wheel | Zoom |
 | Click | Pick a part |
 | Flag it | Adds the part to the text `BloodBlender flags` in Blender |
+| Fetch it | Brings Blender's timeline over, with its markers as buttons |
+| Space | Play or pause the timeline |
 | Esc | Hide or show the panel |
 
 Saved files go to `Documents\BloodBlender`. Nothing there is written over.
@@ -26,6 +28,7 @@ Saved files go to `Documents\BloodBlender`. Nothing there is written over.
 ## Limits
 
 - Materials: the Principled and Emission shaders, with image textures plugged straight in. Other nodes need baking.
+- A timeline plays in the window and in an EXE. A `.glb` or `.blood` file holds one pose.
 - A `.glb` keeps no lights. The `.blood` file does.
 - Needs a graphics card with hardware ray tracing and Vulkan.
 

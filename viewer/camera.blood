@@ -64,28 +64,43 @@ pub fn orbit_from(s: Shot) -> Orbit {
     Orbit { at, turn: std.f32.atan2(-s.ahead[0], s.ahead[1]), high, far: s.focus }
 }
 
-/// The box round everything in the scene: its middle and half its diagonal.
-pub fn Stage.bounds(s: Stage) -> Option<([f32; 3], f32)> {
-    let (lo, hi): ([f32; 3], [f32; 3]) = ([1000000.0; 3], [-1000000.0; 3])
-    let any = false
-    for o in s.scene.objects {
-        let .Some(i) = s.mesh(o.mesh) else { continue }
-        if o.matrix.len() != 12 { continue }
-        let c = s.meshes[i].corners.view_of()
-        let m = o.matrix.view_of()
-        for v in 0..c.len / CORNER {
-            let p = v * CORNER
-            for k in 0..3u64 {
-                let x = m[k * 4] * c[p] + m[k * 4 + 1] * c[p + 1] + m[k * 4 + 2] * c[p + 2] + m[k * 4 + 3]
-                lo[k] = least(lo[k], x)
-                hi[k] = most(hi[k], x)
-            }
-            any = true
+/// The world's box round one object, or `.None` if it has no shape yet.
+priv fn Stage.box_of(s: Stage, i: u64) -> Option<([f32; 3], [f32; 3])> {
+    let o = s.scene.objects[i]
+    let .Some(at) = s.mesh(o.mesh) else { return .None }
+    if o.matrix.len() != 12 || s.meshes[at].slots.len() == 0 { return .None }
+    let (lo, hi): ([f32; 3], [f32; 3]) = ([1.0e30; 3], [-1.0e30; 3])
+    for c in 0..8u64 {
+        let p: [f32; 3] = [0.0; 3]
+        for k in 0..3u64 { p[k] = if (c >> k) & 1 == 1 { s.meshes[at].hi[k] } else { s.meshes[at].lo[k] } }
+        for k in 0..3u64 {
+            let x = o.matrix[k * 4] * p[0] + o.matrix[k * 4 + 1] * p[1] + o.matrix[k * 4 + 2] * p[2] + o.matrix[k * 4 + 3]
+            lo[k] = least(lo[k], x)
+            hi[k] = most(hi[k], x)
         }
     }
-    if !any { return .None }
-    let size: [f32; 3] = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]]
-    .Some(([(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, (lo[2] + hi[2]) * 0.5], most(std.f32.sqrt(dot3(size, size)) * 0.5, 0.001)))
+    .Some((lo, hi))
+}
+
+/// The box round everything in the scene: its middle and half its diagonal. A floor is left out, unless there
+/// is nothing else.
+pub fn Stage.bounds(s: Stage) -> Option<([f32; 3], f32)> {
+    for floors in [false, true] {
+        let (lo, hi): ([f32; 3], [f32; 3]) = ([1.0e30; 3], [-1.0e30; 3])
+        let any = false
+        for i in 0..s.scene.objects.len() {
+            let .Some((a, b)) = s.box_of(i) else { continue }
+            let flat = b[2] - a[2] < 0.001 * most(b[0] - a[0], b[1] - a[1])
+            if flat != floors { continue }
+            for k in 0..3u64 { lo[k] = least(lo[k], a[k]); hi[k] = most(hi[k], b[k]) }
+            any = true
+        }
+        if any {
+            let size: [f32; 3] = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]]
+            return .Some(([(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, (lo[2] + hi[2]) * 0.5], most(std.f32.sqrt(dot3(size, size)) * 0.5, 0.001)))
+        }
+    }
+    .None
 }
 
 /// Stands back far enough to see the whole scene.
@@ -111,4 +126,17 @@ test "a camera left as Blender makes it looks straight down" {
     let e = Eye { matrix: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 5.0] }
     let s = e.shot(1.5) ?? Shot {}
     assert s.ahead[2] == -1.0 && s.up[1] == 1.0 && s.right[0] == 1.0 && s.eye[2] == 5.0
+}
+
+test "a floor does not push the camera back" {
+    let s = Stage {}
+    let still: Vec<f32> = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+    s.meshes.push(Mesh { name: "floor", slots: [0u32], corners: [], lo: [-6.0, -6.0, 0.0], hi: [6.0, 6.0, 0.0] })
+    s.scene.objects.push(Thing { name: "floor", mesh: "floor", matrix: still.clone() })
+    let alone = s.bounds() ?? ([0.0; 3], 0.0)
+    assert alone.1 > 8.0
+    s.meshes.push(Mesh { name: "box", slots: [0u32], corners: [], lo: [-1.0, -1.0, 0.0], hi: [1.0, 1.0, 1.0] })
+    s.scene.objects.push(Thing { name: "box", mesh: "box", matrix: still.clone() })
+    let both = s.bounds() ?? ([0.0; 3], 0.0)
+    assert (both.1 - 1.5).abs() < 0.001 && both.0[2] == 0.5
 }
