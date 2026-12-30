@@ -35,4 +35,8 @@ LLVM and Blood 0.0.27 on PATH, then:
 
     blood build bloodblender.main --release -o BloodBlender.exe
 
+## Licence
+
+AGPL-3.0, see `LICENSE`. An exported EXE contains this program, so it is under the AGPL too. Your models are not.
+
 `vendor/bgpu` is bgpu at e347f0c (MIT). Icons are Tabler (MIT).
