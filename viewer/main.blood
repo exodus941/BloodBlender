@@ -1,0 +1,73 @@
+/// BloodBlender: a ray traced window onto Blender.
+///
+/// Run plainly it opens the window. With a scene behind it (see `packaged`) it opens that scene instead.
+/// `BloodBlender.exe --window scene.bb01 out.png [width height frames]` draws the window off screen into a picture.
+/// With `live` for the scene it listens to Blender, and keeps what it heard in `out.png.bb01`; `live-pick` also
+/// picks, flags and selects the middle part. With `self` it plays the scene packaged in it.
+/// `live-hidden` opens a real window and never shows it.
+/// `BloodBlender.exe --export scene.bb01 name` writes name.glb, name.blood and name.exe.
+/// `BloodBlender.exe --still scene.bb01 out.png [width height samples studio]` draws one picture without a window.
+namespace bloodblender
+
+/// The picture as a PNG: the card gives blue first, a PNG wants red.
+pub fn png_of(pixels: [u8], wide: u64, high: u64) -> Vec<u8> fails { image.Error } {
+    let rgba: Vec<u8> = Vec.with_capacity(pixels.len)
+    for i in 0..pixels.len / 4 {
+        rgba.push(pixels[i * 4 + 2])
+        rgba.push(pixels[i * 4 + 1])
+        rgba.push(pixels[i * 4])
+        rgba.push(255u8)
+    }
+    image.png_encode(image.Image { w: wide.to_u32(), h: high.to_u32(), pixels: move rgba })?
+}
+
+priv fn number(args: Vec<str>, i: u64, other: u64) -> u64 {
+    if i >= args.len() { return other }
+    std.text.parse_u64(args[i]) catch { _ => other }
+}
+
+priv fn draw_still(args: Vec<str>) needs { Card, std.Unsafe, std.sys.Host } fails { bgpu.Error, image.Error, Bad, std.sys.IoError } {
+    let (wide, high, samples) = (number(args, 3, 960), number(args, 4, 600), number(args, 5, 64))
+    let stage = Stage {}
+    stage.replay(std.sys.Fs.read(args[1])?.view_of())?
+    let instance = open_graphics()
+    defer instance.close()
+    let card = instance.request_adapter(power_preference: .HighPerformance)?
+    defer card.close()
+    let device = open_device(card)?
+    defer device.close()
+    let t = Tracer.new(device)
+    let aspect = wide.to_f32() / high.to_f32()
+    let o = Orbit {}
+    o.frame(stage, 50.0, aspect)
+    let light = Lighting { studio: args.len() > 6 && args[6] == "studio" }
+    let pixels: Vec<u8> = []
+    let begun = std.perf.now_ns()
+    for _ in 0..samples { pixels = t.draw(device, stage, o.shot(50.0, aspect), light, Finish {}, wide, high, 1)? }
+    let ms = (std.perf.now_ns() - begun).to_f32() / 1000000.0
+    std.sys.Fs.write(args[2], png_of(pixels, wide, high)?)?
+    std.sys.Stdio.eprintln("${card.get_info().name}: ${samples} samples of ${wide} x ${high} in ${ms} ms")
+    let middle = t.at(device, wide / 2, high / 2)?
+    std.sys.Stdio.eprintln(if middle is .Some((i, far)) { "middle: ${stage.scene.objects[i].name}, ${far} m away" } else { "middle: sky" })
+}
+
+pub fn main() -> u8 {
+    provide { std.Unsafe } { provide { bgpu.Gpu, std.Log.Null, ui.WindowHost, OwnFile, std.sys.Host } {
+        let args = std.os.args()
+        if args.len() >= 3 && args[0] == "--window" {
+            return window(.Some(Rehearsal { scene: args[1].clone(), picture: args[2].clone(), wide: number(args, 3, 1440).to_f32(), high: number(args, 4, 900).to_f32(), frames: number(args, 5, 60) }))
+        }
+        if args.len() >= 3 && args[0] == "--export" {
+            try { export_all(args[1], args[2])? } catch { _ => { std.sys.Stdio.eprintln("Could not read the scene or write the files"); return 1u8 } }
+            return 0u8
+        }
+        if args.len() >= 3 && args[0] == "--still" {
+            try { draw_still(args)? } catch {
+                bgpu.Error { message, .. } => { std.sys.Stdio.eprintln("The card refused: $message"); return 1u8 }
+                _ => { std.sys.Stdio.eprintln("Could not read the scene or write the picture"); return 1u8 }
+            }
+            return 0u8
+        }
+        window(.None)
+    } }
+}

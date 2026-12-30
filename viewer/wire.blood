@@ -1,0 +1,299 @@
+/// Messages from Blender, and the scene they add up to. The add-on's side is
+/// `blender/bloodblender/__init__.py`; the numbers here match the ones there.
+namespace bloodblender
+
+pub const PORT: u16 = 9797
+pub const HELLO: u32 = 1
+pub const MESH: u32 = 2
+pub const SCENE: u32 = 3
+pub const IMAGE: u32 = 4
+pub const DROP: u32 = 5
+pub const VIEW: u32 = 6
+/// The panel's settings. Only a packaged EXE carries them.
+pub const SETTINGS: u32 = 7
+pub const FLAG: u32 = 20
+pub const SELECT: u32 = 21
+/// `BB01`, the kind, the length.
+pub const HEAD: u64 = 12
+/// Numbers for each corner of a triangle: position, normal, uv.
+pub const CORNER: u64 = 8
+/// Nothing sent by the add-on comes near this; a longer length is a broken stream.
+priv const LONGEST: u64 = 1500000000
+
+// ── What the JSON messages say ──────────────────────────────────────────────
+
+@derive(std.Json) pub struct Hello { pub app: str = "", pub version: str = "", pub file: str = "" }
+
+@derive(std.Json) pub struct Thing {
+    pub name: str = ""
+    pub mesh: str = ""
+    /// Three rows of four.
+    pub matrix: Vec<f32> = []
+    pub materials: Vec<u32> = []
+}
+
+@derive(std.Json) pub struct Material {
+    pub name: str = ""
+    pub color: Vec<f32> = [0.8, 0.8, 0.8]
+    pub metallic: f32 = 0.0
+    pub roughness: f32 = 0.5
+    pub ior: f32 = 1.45
+    pub transmission: f32 = 0.0
+    pub alpha: f32 = 1.0
+    pub emission: Vec<f32> = [0.0, 0.0, 0.0]
+    pub coat: f32 = 0.0
+    pub coat_roughness: f32 = 0.03
+    pub color_image: str = ""
+    pub rough_image: str = ""
+    pub metal_image: str = ""
+    pub normal_image: str = ""
+    pub emission_image: str = ""
+}
+
+@derive(std.Json) pub struct Light {
+    pub name: str = ""
+    /// `POINT`, `SUN`, `SPOT` or `AREA`, as Blender calls them.
+    pub kind: str = "POINT"
+    pub matrix: Vec<f32> = []
+    pub color: Vec<f32> = [1.0, 1.0, 1.0]
+    pub power: f32 = 0.0
+    pub radius: f32 = 0.0
+    pub wide: f32 = 0.0
+    pub tall: f32 = 0.0
+    pub cone: f32 = 0.0
+    pub blend: f32 = 0.0
+}
+
+@derive(std.Json) pub struct World { pub color: Vec<f32> = [0.05, 0.05, 0.05], pub strength: f32 = 1.0, pub image: str = "", pub hdr: bool = false }
+
+@derive(std.Json) pub struct Eye {
+    pub matrix: Vec<f32> = []
+    pub fov: f32 = 0.7
+    pub focus: f32 = 5.0
+    pub fstop: f32 = 0.0
+    pub lens: f32 = 50.0
+}
+
+@derive(std.Json) pub struct Scene {
+    pub name: str = ""
+    pub objects: Vec<Thing> = []
+    pub materials: Vec<Material> = []
+    pub lights: Vec<Light> = []
+    pub world: World = World {}
+    pub camera: Option<Eye> = .None
+}
+
+@derive(std.Json) pub struct Seat { pub matrix: Vec<f32> = [], pub lens: f32 = 50.0, pub distance: f32 = 5.0 }
+
+@derive(std.Json) pub struct Said { pub name: str = "", pub note: str = "", pub at: str = "" }
+
+// ── What the window keeps ───────────────────────────────────────────────────
+
+pub struct Mesh {
+    pub name: str
+    /// A material slot for each triangle.
+    pub slots: Vec<u32>
+    /// `CORNER` numbers for each of its three corners.
+    pub corners: Vec<f32>
+    /// Goes up each time it is sent again.
+    pub age: u64 = 1
+}
+
+pub struct Picture { pub name: str, pub wide: u32, pub high: u32, pub rgba: Vec<u8>, pub age: u64 = 1 }
+
+pub struct Stage {
+    pub hello: Hello = Hello {}
+    pub scene: Scene = Scene {}
+    pub meshes: Vec<Mesh> = []
+    pub pictures: Vec<Picture> = []
+    pub seat: Option<Seat> = .None
+    /// JSON, if the scene came with settings.
+    pub settings: str = ""
+    /// These count changes, so the renderer can tell what to build again.
+    pub shapes: u64 = 0
+    pub looks: u64 = 0
+    pub places: u64 = 0
+}
+
+@derive(Eq, Show) pub enum Bad { NotOurs, TooLong, CutShort, NotJson }
+
+pub fn u32_at(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24)
+}
+
+pub fn put_u32(mut out: std.bytes.Bytes, x: u32) { out.push_u32_le(x) }
+
+/// One whole message, ready to send or to keep in a file.
+pub fn message(kind: u32, body: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(HEAD + body.len)
+    out.push_str("BB01")
+    put_u32(mut out, kind)
+    put_u32(mut out, body.len.to_u32())
+    out.push_bytes(body)
+    out
+}
+
+/// The kind and length of the message at the start of `b`, or `.None` until enough has arrived.
+pub fn waiting(b: [u8]) -> Option<(u32, u64)> fails { Bad } {
+    if b.len < HEAD { return .None }
+    if b[0] != 66u8 || b[1] != 66u8 || b[2] != 48u8 || b[3] != 49u8 { fail Bad.NotOurs }
+    let size = u32_at(b, 8).to_u64()
+    if size > LONGEST { fail Bad.TooLong }
+    if b.len < HEAD + size { return .None }
+    .Some((u32_at(b, 4), size))
+}
+
+priv fn text(b: [u8]) -> str fails { Bad } { std.text.from_utf8_slice(b) catch { _ => fail Bad.NotJson } }
+
+/// A name that starts a message, and where the rest begins.
+priv fn name_at(b: [u8]) -> (str, u64) fails { Bad } {
+    if b.len < 4 { fail Bad.CutShort }
+    let end = 4 + u32_at(b, 0).to_u64()
+    if end > b.len { fail Bad.CutShort }
+    (text(b[4..end])?, end)
+}
+
+priv fn read_mesh(b: [u8]) -> Mesh fails { Bad } {
+    let (name, at) = name_at(b)?
+    if b.len < at + 4 { fail Bad.CutShort }
+    let n = u32_at(b, at).to_u64()
+    if b.len != at + 4 + n * 4 + n * 3 * CORNER * 4 { fail Bad.CutShort }
+    let slots = bgpu.to_u32s(b[at + 4..at + 4 + n * 4])
+    let corners = bgpu.to_f32s(b[at + 4 + n * 4..b.len])
+    Mesh { name, slots, corners }
+}
+
+priv fn read_picture(b: [u8]) -> Picture fails { Bad } {
+    let (name, at) = name_at(b)?
+    if b.len < at + 8 { fail Bad.CutShort }
+    let wide = u32_at(b, at)
+    let high = u32_at(b, at + 4)
+    if b.len != at + 8 + wide.to_u64() * high.to_u64() * 4 { fail Bad.CutShort }
+    Picture { name, wide, high, rgba: b[at + 8..b.len].to_vec() }
+}
+
+/// Takes one message in. A kind this version does not know is skipped.
+pub fn Stage.take(mut s: Stage, kind: u32, b: [u8]) fails { Bad } {
+    if kind == HELLO {
+        // A new Blender starts from nothing.
+        let hello = std.json.decode<Hello>(text(b)?) catch { _ => fail Bad.NotJson }
+        s = Stage { hello, shapes: s.shapes + 1, looks: s.looks + 1, places: s.places + 1 }
+    } else if kind == MESH {
+        let m = read_mesh(b)?
+        s.shapes += 1
+        for i in 0..s.meshes.len() {
+            if s.meshes[i].name == m.name {
+                m.age = s.meshes[i].age + 1
+                s.meshes[i] = move m
+                return
+            }
+        }
+        s.meshes.push(move m)
+    } else if kind == SCENE {
+        s.scene = std.json.decode<Scene>(text(b)?) catch { _ => fail Bad.NotJson }
+        s.looks += 1
+        s.places += 1
+    } else if kind == IMAGE {
+        let p = read_picture(b)?
+        s.looks += 1
+        for i in 0..s.pictures.len() {
+            if s.pictures[i].name == p.name {
+                p.age = s.pictures[i].age + 1
+                s.pictures[i] = move p
+                return
+            }
+        }
+        s.pictures.push(move p)
+    } else if kind == DROP {
+        let gone = text(b)?
+        if s.mesh(gone) is .Some(i) {
+            // The last one takes its place; order means nothing here.
+            let last = s.meshes.pop() catch { _ => return }
+            if i < s.meshes.len() { s.meshes[i] = move last }
+            s.shapes += 1
+        }
+    } else if kind == SETTINGS {
+        s.settings = text(b)?
+    } else if kind == VIEW {
+        s.seat = .Some(std.json.decode<Seat>(text(b)?) catch { _ => fail Bad.NotJson })
+    }
+}
+
+pub fn Stage.mesh(s: Stage, name: str) -> Option<u64> {
+    for i in 0..s.meshes.len() { if s.meshes[i].name == name { return .Some(i) } }
+    .None
+}
+
+pub fn Stage.picture(s: Stage, name: str) -> Option<u64> {
+    if name == "" { return .None }
+    for i in 0..s.pictures.len() { if s.pictures[i].name == name { return .Some(i) } }
+    .None
+}
+
+pub fn Stage.triangles(s: Stage) -> u64 {
+    let n: u64 = 0
+    for o in s.scene.objects { if s.mesh(o.mesh) is .Some(i) { n += s.meshes[i].slots.len() } }
+    n
+}
+
+/// The whole scene as the messages that would make it again: what a packaged EXE carries inside it.
+pub fn Stage.record(s: Stage) -> std.bytes.Bytes {
+    let out = message(HELLO, std.bytes.of_str(std.json.encode(s.hello)))
+    for p in s.pictures {
+        let b = std.bytes.Bytes.with_capacity(p.rgba.len() + 64)
+        put_u32(mut b, p.name.len().to_u32())
+        b.push_str(p.name)
+        put_u32(mut b, p.wide)
+        put_u32(mut b, p.high)
+        b.push_bytes(p.rgba)
+        out.push_bytes(message(IMAGE, b.view_of()).view_of())
+    }
+    for m in s.meshes {
+        let b = std.bytes.Bytes.with_capacity(m.corners.len() * 4 + 64)
+        put_u32(mut b, m.name.len().to_u32())
+        b.push_str(m.name)
+        put_u32(mut b, m.slots.len().to_u32())
+        b.push_bytes(bgpu.bytes_of(m.slots))
+        b.push_bytes(bgpu.bytes_of(m.corners))
+        out.push_bytes(message(MESH, b.view_of()).view_of())
+    }
+    out.push_bytes(message(SCENE, std.bytes.of_str(std.json.encode(s.scene))).view_of())
+    out
+}
+
+/// Plays a recording back.
+pub fn Stage.replay(mut s: Stage, b: [u8]) fails { Bad } {
+    let at: u64 = 0
+    while at < b.len {
+        let .Some((kind, size)) = waiting(b[at..b.len])? else { fail Bad.CutShort }
+        s.take(kind, b[at + HEAD..at + HEAD + size])?
+        at += HEAD + size
+    }
+}
+
+test "a scene survives being recorded and played back" {
+    let s = Stage {}
+    let tri: Vec<f32> = [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0]
+    s.meshes.push(Mesh { name: "m:Étoile", slots: [0u32], corners: tri })
+    s.pictures.push(Picture { name: "dot", wide: 1, high: 1, rgba: [1u8, 2, 3, 4] })
+    s.scene.objects.push(Thing { name: "Star", mesh: "m:Étoile", matrix: [1.0, 0.0, 0.0, 2.5, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0], materials: [0u32] })
+    s.scene.materials.push(Material { name: "Red", color: [1.0, 0.0, 0.0] })
+    let back = Stage {}
+    back.replay(s.record().view_of())?
+    assert back.meshes.len() == 1 && back.meshes[0].corners == s.meshes[0].corners && back.meshes[0].name == "m:Étoile"
+    assert back.pictures[0].rgba == s.pictures[0].rgba
+    assert back.scene.objects[0].matrix[3] == 2.5 && back.scene.materials[0].name == "Red"
+    assert back.triangles() == 1
+}
+
+test "a broken stream is refused, and half a message waits" {
+    let m = message(DROP, std.bytes.of_str("x"))
+    assert waiting(m.view_of()[0..8])? is .None
+    assert waiting(m.view_of()[0..12])? is .None
+    assert waiting(m.view_of())? == .Some((DROP, 1))
+    let refused = try waiting(std.bytes.of_str("GET / HTTP/1.1\r\n"))
+    assert refused is .Err(.NotOurs)
+    let s = Stage {}
+    let short = try s.take(MESH, [9u8, 0, 0, 0, 1])
+    assert short is .Err(.CutShort)
+}

@@ -1,0 +1,114 @@
+/// Cameras: one that orbits with the mouse, and Blender's own.
+namespace bloodblender
+
+@derive(Copy, Eq)
+pub struct Orbit {
+    pub at: [f32; 3] = [0.0, 0.0, 0.6]
+    /// Radians round the scene and up from the floor.
+    pub turn: f32 = 0.6
+    pub high: f32 = 0.35
+    pub far: f32 = 8.0
+}
+
+priv fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+
+/// Half the picture's height one metre ahead, for a lens in millimetres on a 36 mm sensor that spans the
+/// longer side, as Blender's does.
+pub fn half_height(lens: f32, aspect: f32) -> f32 {
+    let half = 18.0 / most(lens, 1.0)
+    if aspect > 1.0 { half / aspect } else { half }
+}
+
+pub fn Orbit.shot(o: Orbit, lens: f32, aspect: f32) -> Shot {
+    let (ct, st, ch, sh) = (std.f32.cos(o.turn), std.f32.sin(o.turn), std.f32.cos(o.high), std.f32.sin(o.high))
+    let back: [f32; 3] = [st * ch, -ct * ch, sh]
+    let ahead: [f32; 3] = [-back[0], -back[1], -back[2]]
+    let eye: [f32; 3] = [o.at[0] + back[0] * o.far, o.at[1] + back[1] * o.far, o.at[2] + back[2] * o.far]
+    Shot { eye, right: [ct, st, 0.0], up: [-st * sh, ct * sh, ch], ahead, half: half_height(lens, aspect), focus: o.far }
+}
+
+/// Moves what it looks at sideways and up, by a share of the picture's height.
+pub fn Orbit.slide(mut o: Orbit, dx: f32, dy: f32, lens: f32, aspect: f32) {
+    let s = o.shot(lens, aspect)
+    let k = o.far * s.half * 2.0
+    for i in 0..3u64 { o.at[i] += (-s.right[i] * dx + s.up[i] * dy) * k }
+}
+
+/// The camera a matrix of Blender's stands for: it looks along its own -Z.
+pub fn matrix_shot(m: [f32], half: f32, focus: f32) -> Option<Shot> {
+    if m.len != 12 { return .None }
+    let axis: [[f32; 3]; 3] = [[m[0], m[4], m[8]], [m[1], m[5], m[9]], [-m[2], -m[6], -m[10]]]
+    for i in 0..3u64 {
+        let n = most(std.f32.sqrt(dot3(axis[i], axis[i])), 0.000001)
+        for k in 0..3u64 { axis[i][k] = axis[i][k] / n }
+    }
+    .Some(Shot { eye: [m[3], m[7], m[11]], right: axis[0], up: axis[1], ahead: axis[2], half, focus: most(focus, 0.01) })
+}
+
+/// Blender's scene camera.
+pub fn Eye.shot(e: Eye, aspect: f32) -> Option<Shot> {
+    let half = std.f32.sin(e.fov * 0.5) / std.f32.cos(e.fov * 0.5)
+    let .Some(s) = matrix_shot(e.matrix, if aspect > 1.0 { half / aspect } else { half }, e.focus) else { return .None }
+    // The lens opening is its length over the f-stop, in metres; the radius is half of that.
+    if e.fstop > 0.0 { s.lens = e.lens / 1000.0 / e.fstop * 0.5 }
+    .Some(s)
+}
+
+/// Blender's 3D view, which sees twice as wide as a camera with the same lens.
+pub fn Seat.shot(e: Seat, aspect: f32) -> Option<Shot> { matrix_shot(e.matrix, half_height(e.lens * 0.5, aspect), e.distance) }
+
+/// An orbit that starts from another camera's place.
+pub fn orbit_from(s: Shot) -> Orbit {
+    let at: [f32; 3] = [s.eye[0] + s.ahead[0] * s.focus, s.eye[1] + s.ahead[1] * s.focus, s.eye[2] + s.ahead[2] * s.focus]
+    let high = std.f32.atan2(-s.ahead[2], std.f32.sqrt(s.ahead[0] * s.ahead[0] + s.ahead[1] * s.ahead[1]))
+    Orbit { at, turn: std.f32.atan2(-s.ahead[0], s.ahead[1]), high, far: s.focus }
+}
+
+/// The box round everything in the scene: its middle and half its diagonal.
+pub fn Stage.bounds(s: Stage) -> Option<([f32; 3], f32)> {
+    let (lo, hi): ([f32; 3], [f32; 3]) = ([1000000.0; 3], [-1000000.0; 3])
+    let any = false
+    for o in s.scene.objects {
+        let .Some(i) = s.mesh(o.mesh) else { continue }
+        if o.matrix.len() != 12 { continue }
+        let c = s.meshes[i].corners.view_of()
+        let m = o.matrix.view_of()
+        for v in 0..c.len / CORNER {
+            let p = v * CORNER
+            for k in 0..3u64 {
+                let x = m[k * 4] * c[p] + m[k * 4 + 1] * c[p + 1] + m[k * 4 + 2] * c[p + 2] + m[k * 4 + 3]
+                lo[k] = least(lo[k], x)
+                hi[k] = most(hi[k], x)
+            }
+            any = true
+        }
+    }
+    if !any { return .None }
+    let size: [f32; 3] = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]]
+    .Some(([(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, (lo[2] + hi[2]) * 0.5], most(std.f32.sqrt(dot3(size, size)) * 0.5, 0.001)))
+}
+
+/// Stands back far enough to see the whole scene.
+pub fn Orbit.frame(mut o: Orbit, s: Stage, lens: f32, aspect: f32) {
+    let .Some((middle, radius)) = s.bounds() else { return }
+    let half = half_height(lens, aspect)
+    let half = if aspect < 1.0 { half * aspect } else { half }
+    o.at = middle
+    o.far = radius * std.f32.sqrt(1.0 + 1.0 / (half * half)) * 0.9
+}
+
+test "an orbit made from a camera sees what the camera saw" {
+    let a = Orbit { at: [1.0, 2.0, 0.5], turn: 0.7, high: 0.4, far: 6.0 }
+    let s = a.shot(50.0, 1.6)
+    let b = orbit_from(s).shot(50.0, 1.6)
+    for i in 0..3u64 {
+        assert (s.eye[i] - b.eye[i]).abs() < 0.001 && (s.right[i] - b.right[i]).abs() < 0.001
+        assert (s.up[i] - b.up[i]).abs() < 0.001 && (s.ahead[i] - b.ahead[i]).abs() < 0.001
+    }
+}
+
+test "a camera left as Blender makes it looks straight down" {
+    let e = Eye { matrix: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 5.0] }
+    let s = e.shot(1.5) ?? Shot {}
+    assert s.ahead[2] == -1.0 && s.up[1] == 1.0 && s.right[0] == 1.0 && s.eye[2] == 5.0
+}

@@ -1,0 +1,121 @@
+/// The line to Blender: listens on this computer only, and takes in whole messages as they arrive.
+namespace bloodblender
+
+/// The most taken from the line in one go, so that a huge scene does not freeze the window.
+priv const GULP: u64 = 67108864
+priv const PIECE: u64 = 1048576
+
+pub linear struct Line {
+    pub connected: bool = false
+    priv listener: Vec<std.os.Fd> = []
+    priv talk: Vec<std.os.Fd> = []
+}
+
+/// A line that is not listening, for a packaged scene.
+pub fn Line.silent() -> Line { Line {} }
+
+/// Fails if another window already has the port.
+pub fn Line.open() -> Line needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(PORT), std.sys.ListenOptions {})?
+    let ready = try { std.sys.Net.set_nonblocking(fd, true)? }
+    if ready is .Err(e) {
+        let _ = try { std.sys.Net.close(move fd)? }
+        fail e
+    }
+    let l = Line.silent()
+    l.listener.push(move fd)
+    l
+}
+
+pub fn Line.close(move l: Line) needs { std.sys.Net } {
+    let Line { listener, talk, .. } = move l
+    for fd in move listener { let _ = try { std.sys.Net.close(move fd)? } }
+    for fd in move talk { let _ = try { std.sys.Net.close(move fd)? } }
+}
+
+priv fn Line.hang_up(mut l: Line) needs { std.sys.Net } {
+    let old = std.mem.take(mut l.talk)
+    for fd in move old { let _ = try { std.sys.Net.close(move fd)? } }
+    l.connected = false
+}
+
+priv const NOTHING: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// One read: how much came, 0 if the line is dead, or `NOTHING` if none is waiting.
+priv fn piece(fd: std.os.Fd, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Net } {
+    std.sys.Net.recv_upto(fd, mut into, PIECE) catch { e => if e.kind is .WouldBlock { NOTHING } else { 0 } }
+}
+
+/// Reads all that is waiting, up to a gulp. The answer is whether the line is dead.
+priv fn gulp(fd: std.os.Fd, mut into: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    let got: u64 = 0
+    while got < GULP {
+        let n = piece(fd, mut into)
+        if n == NOTHING { return false }
+        if n == 0 { return true }
+        got += n
+    }
+    false
+}
+
+/// Puts every whole message in `b` into the scene: how many bytes that was, and whether the rest is broken.
+priv fn understand(b: [u8], mut s: Stage) -> (u64, bool) {
+    let at: u64 = 0
+    loop {
+        let next = try { waiting(b[at..b.len])? }
+        match next {
+            .Ok(.Some((kind, size))) => {
+                // One bad message is skipped; the ones after it still count.
+                let _ = try { s.take(kind, b[at + HEAD..at + HEAD + size])? }
+                at += HEAD + size
+            }
+            .Ok(.None) => return (at, false)
+            .Err(_) => return (at, true)
+        }
+    }
+}
+
+/// `b` without its first `at` bytes.
+priv fn after(b: [u8], at: u64) -> std.bytes.Bytes {
+    let rest = std.bytes.Bytes.with_capacity(b.len - at)
+    rest.push_bytes(b[at..b.len])
+    rest
+}
+
+/// Whether someone new is on the line. A Blender that restarts takes over from the one before.
+priv fn Line.answer(mut l: Line) -> bool needs { std.sys.Net } {
+    if l.listener.len() == 0 { return false }
+    let new_ = try { std.sys.Net.accept_nonblocking(l.listener[0])? }
+    match move new_ {
+        .Ok(fd) => {
+            l.hang_up()
+            l.talk.push(move fd)
+            l.connected = true
+            true
+        }
+        .Err(_) => false,
+    }
+}
+
+/// Takes in whatever has arrived. `heard` keeps the start of a message whose end is still on its way. The
+/// answer is whether the scene changed.
+pub fn Line.listen(mut l: Line, mut heard: std.bytes.Bytes, mut s: Stage) -> bool needs { std.sys.Net } {
+    if l.answer() { heard = std.bytes.Bytes.with_capacity(0) }
+    if l.talk.len() == 0 { return false }
+    let over = gulp(l.talk[0], mut heard)
+    let (at, broken) = understand(heard.view_of(), mut s)
+    if at > 0 {
+        let rest = after(heard.view_of(), at)
+        heard = move rest
+    }
+    if over || broken { l.hang_up() }
+    at > 0
+}
+
+/// Tells Blender something about an object.
+pub fn Line.say(l: Line, kind: u32, said: Said) -> bool needs { std.sys.Net } {
+    if l.talk.len() == 0 { return false }
+    let m = message(kind, std.bytes.of_str(std.json.encode(said)))
+    let done = try { std.sys.Net.send(l.talk[0], m.view_of())? }
+    done is .Ok(_)
+}

@@ -1,0 +1,17 @@
+/// The BloodBlender render window.
+Package {
+    name: "bloodblender"
+    version: "0.1.0"
+    entry: "bloodblender.main"
+    deps: [
+        Dep { name: "bgpu", allow_ffi: true, caps: [.Env] },
+        Dep { name: "bgpu_types", caps: [.Env] },
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
+        Dep { name: "ui.tokens", source: .Blood },
+        Dep { name: "image", source: .Blood },
+    ]
+    ffi: Ffi {
+        symbols: ["GetModuleFileNameW"]
+        windows: Link { libs: ["kernel32"] }
+    }
+}

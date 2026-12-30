@@ -1,0 +1,375 @@
+/// The path tracer, in WGSL. `tracer.blood` fills every buffer named here.
+///
+/// `trace` adds light to a running total, `smooth` calms the noise while there are few samples, and
+/// `finish` turns the total into screen colours.
+namespace bloodblender
+
+pub const TRACE_WGSL: str = r#"
+enable wgpu_ray_query;
+struct Frame {
+    eye: vec4f, right: vec4f, up: vec4f, ahead: vec4f, size: vec4f, opts: vec4f, sky: vec4f, ground: vec4f,
+}
+// One object in the scene: where its triangles start, and its normals turned to the world.
+struct Thing { first: vec4u, nx: vec4f, ny: vec4f, nz: vec4f }
+struct Material {
+    color: vec4f,    // w metallic
+    glow: vec4f,     // w roughness
+    body: vec4f,     // ior, transmission, alpha, coat
+    maps: vec4f,     // coat roughness, then layers: colour, roughness, metallic
+    more: vec4f,     // layers: normal, glow
+}
+struct Light {
+    at: vec4f,       // w kind: 0 point, 1 sun, 2 spot, 3 area
+    dir: vec4f,      // w radius
+    color: vec4f,    // w cosine of the cone's edge
+    wide: vec4f,     // half its width as an arrow; w cosine where the cone starts to fade
+    tall: vec4f,     // half its height as an arrow; w area
+}
+
+@group(0) @binding(0) var<uniform> F: Frame;
+@group(0) @binding(1) var world: acceleration_structure;
+@group(0) @binding(2) var<storage, read> corners: array<f32>;
+@group(0) @binding(3) var<storage, read> slots: array<u32>;
+@group(0) @binding(4) var<storage, read> things: array<Thing>;
+@group(0) @binding(5) var<storage, read> palette: array<u32>;
+@group(0) @binding(6) var<storage, read> materials: array<Material>;
+@group(0) @binding(7) var<storage, read> lights: array<Light>;
+@group(0) @binding(8) var<storage, read_write> total: array<vec4f>;
+@group(0) @binding(9) var<storage, read_write> guide: array<vec4f>;  // normal, distance
+@group(0) @binding(10) var<storage, read_write> paint: array<vec4f>; // surface colour, object number + 1
+@group(0) @binding(11) var pictures: texture_2d_array<f32>;
+@group(0) @binding(12) var smooth_: sampler;
+
+const PI = 3.14159265;
+var<private> seed: vec4u;
+
+// PCG 4D: four good random numbers a call.
+fn dice() -> vec4f {
+    seed = seed * 1664525u + 1013904223u;
+    seed.x += seed.y * seed.w; seed.y += seed.z * seed.x; seed.z += seed.x * seed.y; seed.w += seed.y * seed.z;
+    seed = seed ^ (seed >> vec4u(16u));
+    seed.x += seed.y * seed.w; seed.y += seed.z * seed.x; seed.z += seed.x * seed.y; seed.w += seed.y * seed.z;
+    return vec4f(seed >> vec4u(8u)) / 16777216.0;
+}
+
+fn frame_of(n: vec3f) -> mat3x3f {
+    let s = select(-1.0, 1.0, n.z >= 0.0);
+    let a = -1.0 / (s + n.z);
+    let b = n.x * n.y * a;
+    return mat3x3f(vec3f(1.0 + s * n.x * n.x * a, s * b, -s * n.x), vec3f(b, s + n.y * n.y * a, -n.y), n);
+}
+
+fn disc(u: vec2f) -> vec2f { return sqrt(u.x) * vec2f(cos(2.0 * PI * u.y), sin(2.0 * PI * u.y)); }
+fn linear(c: vec3f) -> vec3f { return select(pow((c + 0.055) / 1.055, vec3f(2.4)), c / 12.92, c <= vec3f(0.04045)); }
+fn picture(layer: f32, uv: vec2f) -> vec4f { return textureSampleLevel(pictures, smooth_, uv, i32(layer), 0.0); }
+
+fn sky(d: vec3f) -> vec3f {
+    if (F.sky.w >= 0.0) {
+        let uv = vec2f(fract(atan2(d.y, -d.x) / (2.0 * PI) + 0.5 + F.ground.w), asin(clamp(d.z, -1.0, 1.0)) / PI + 0.5);
+        // Layer 1000 and up holds bright light: the root of the colour, with its strength in alpha.
+        if (F.sky.w >= 1000.0) { let c = picture(F.sky.w - 1000.0, uv); return c.rgb * c.rgb * c.a * 64.0 * F.sky.rgb; }
+        return linear(picture(F.sky.w, uv).rgb) * F.sky.rgb;
+    }
+    return mix(F.ground.rgb, F.sky.rgb, smoothstep(-0.25, 0.35, d.z));
+}
+
+struct Hit { t: f32, thing: u32, at: vec3f, n: vec3f, face: vec3f, color: vec3f, metal: f32, rough: f32, glow: vec3f, ior: f32, clear: f32, coat: f32, coat_rough: f32, inside: bool, gap: f32 }
+
+fn corner(i: u32) -> vec3f { return vec3f(corners[i], corners[i + 1u], corners[i + 2u]); }
+
+// The nearest surface along a ray, with its material worked out. `t` is negative for the sky.
+fn look(o: vec3f, d: vec3f) -> Hit {
+    var h: Hit;
+    h.t = -1.0;
+    var q: ray_query;
+    rayQueryInitialize(&q, world, RayDesc(0u, 0xFFu, 0.0, 100000.0, o, d));
+    rayQueryProceed(&q);
+    let x = rayQueryGetCommittedIntersection(&q);
+    if (x.kind == RAY_QUERY_INTERSECTION_NONE) { return h; }
+    h.t = x.t;
+    h.thing = x.instance_custom_data;
+    h.at = o + d * x.t;
+    // How far to step off the surface: enough for the rounding of numbers this large, and no more, so that
+    // a model a few centimetres across keeps its small gaps.
+    h.gap = 0.000002 + 0.000001 * (abs(h.at.x) + abs(h.at.y) + abs(h.at.z)) + 0.00001 * x.t;
+    let first = things[h.thing].first;
+    let turn = transpose(mat3x3f(things[h.thing].nx.xyz, things[h.thing].ny.xyz, things[h.thing].nz.xyz));
+    let i = (first.x + x.primitive_index * 3u) * 8u;
+    let a = corner(i); let b = corner(i + 8u); let c = corner(i + 16u);
+    let w = vec3f(1.0 - x.barycentrics.x - x.barycentrics.y, x.barycentrics);
+    h.face = normalize(turn * cross(b - a, c - a));
+    h.n = normalize(turn * (corner(i + 3u) * w.x + corner(i + 11u) * w.y + corner(i + 19u) * w.z));
+    if (!(dot(h.n, h.n) > 0.5)) { h.n = h.face; }
+    let ua = vec2f(corners[i + 6u], corners[i + 7u]); let ub = vec2f(corners[i + 14u], corners[i + 15u]); let uc = vec2f(corners[i + 22u], corners[i + 23u]);
+    let uv = ua * w.x + ub * w.y + uc * w.z;
+    let m = palette[first.z + slots[first.y + x.primitive_index]];
+    let color = materials[m].color; let glow = materials[m].glow; let body = materials[m].body; let maps = materials[m].maps; let more = materials[m].more;
+    h.color = color.rgb; h.metal = color.w; h.glow = glow.rgb; h.rough = glow.w;
+    h.ior = body.x; h.clear = max(body.y, 1.0 - body.z); h.coat = body.w; h.coat_rough = maps.x;
+    if (maps.y >= 0.0) { h.color = linear(picture(maps.y, uv).rgb); }
+    if (maps.z >= 0.0) { h.rough = picture(maps.z, uv).g; }
+    if (maps.w >= 0.0) { h.metal = picture(maps.w, uv).b; }
+    if (more.y >= 0.0) { h.glow = linear(picture(more.y, uv).rgb) * max(max(glow.r, glow.g), max(glow.b, 1.0)); }
+    if (more.x >= 0.0) {
+        let e1 = turn * (b - a); let e2 = turn * (c - a); let d1 = ub - ua; let d2 = uc - ua;
+        let k = d1.x * d2.y - d2.x * d1.y;
+        if (abs(k) > 1e-12) {
+            let t = normalize((e1 * d2.y - e2 * d1.y) / k);
+            let bump = picture(more.x, uv).xyz * 2.0 - 1.0;
+            let flat_t = normalize(t - h.n * dot(h.n, t));
+            h.n = normalize(flat_t * bump.x + cross(h.n, flat_t) * bump.y * sign(k) + h.n * max(bump.z, 0.05));
+        }
+    }
+    h.inside = dot(h.face, d) > 0.0;
+    if (h.inside) { h.face = -h.face; }
+    if (dot(h.n, h.face) < 0.0) { h.n = -h.n; }
+    // A smooth normal that leans away from the eye would turn black.
+    if (dot(h.n, d) > -0.01) { h.n = normalize(h.n - d * (dot(h.n, d) + 0.01)); }
+    h.rough = clamp(h.rough, 0.02, 1.0);
+    return h;
+}
+
+// How much light gets from `o` along `d` for `far` metres; clear things let some through.
+fn open_way(o: vec3f, d: vec3f, far: f32) -> vec3f {
+    var from_ = o; var left = far; var pass_ = vec3f(1.0);
+    for (var i = 0; i < 4; i++) {
+        var q: ray_query;
+        rayQueryInitialize(&q, world, RayDesc(0u, 0xFFu, 0.0, left, from_, d));
+        rayQueryProceed(&q);
+        let x = rayQueryGetCommittedIntersection(&q);
+        if (x.kind == RAY_QUERY_INTERSECTION_NONE) { return pass_; }
+        let first = things[x.instance_custom_data].first;
+        let m = palette[first.z + slots[first.y + x.primitive_index]];
+        let clear = max(materials[m].body.y * (1.0 - materials[m].color.w), 1.0 - materials[m].body.z);
+        if (clear < 0.01) { return vec3f(0.0); }
+        pass_ *= mix(vec3f(1.0), materials[m].color.rgb, 0.5) * clear * 0.92;
+        from_ += d * (x.t + 0.000005 + 0.00001 * x.t + 0.000001 * (abs(from_.x) + abs(from_.y) + abs(from_.z))); left -= x.t;
+        if (left <= 0.0) { return pass_; }
+    }
+    return vec3f(0.0);
+}
+
+fn ggx(nh: f32, a: f32) -> f32 { let k = nh * nh * (a * a - 1.0) + 1.0; return a * a / (PI * k * k); }
+fn shade(nv: f32, a: f32) -> f32 { return 2.0 * nv / (nv + sqrt(a * a + (1.0 - a * a) * nv * nv)); }
+fn schlick(f0: vec3f, c: f32) -> vec3f { return f0 + (1.0 - f0) * pow(clamp(1.0 - c, 0.0, 1.0), 5.0); }
+
+// Light thrown toward `v` by light arriving from `l`, times the cosine.
+fn throws(h: Hit, v: vec3f, l: vec3f) -> vec3f {
+    let nl = dot(h.n, l); let nv = max(dot(h.n, v), 0.001);
+    if (nl <= 0.0 || dot(h.face, l) <= 0.0) { return vec3f(0.0); }
+    let m = normalize(v + l); let nh = max(dot(h.n, m), 0.0); let vh = max(dot(v, m), 0.0);
+    let f0 = mix(vec3f(pow((h.ior - 1.0) / (h.ior + 1.0), 2.0)), h.color, h.metal);
+    let f = schlick(f0, vh); let a = max(h.rough * h.rough, 0.002);
+    let shine = f * ggx(nh, a) * shade(nv, a) * shade(nl, a) / (4.0 * nv * nl);
+    let matte = h.color * (1.0 - h.metal) * (1.0 - h.clear) * (1.0 - f) / PI;
+    let ca = max(h.coat_rough * h.coat_rough, 0.002); let cf = h.coat * schlick(vec3f(0.04), vh).x;
+    let coat = cf * ggx(nh, ca) * shade(nv, ca) * shade(nl, ca) / (4.0 * nv * nl);
+    return ((shine + matte) * (1.0 - cf) + coat) * nl;
+}
+
+// One light, picked at random, seen from a surface.
+fn lamp(h: Hit, v: vec3f) -> vec3f {
+    let count = u32(F.opts.z);
+    if (count == 0u) { return vec3f(0.0); }
+    let r = dice();
+    let i = min(u32(r.x * f32(count)), count - 1u);
+    let at = lights[i].at; let dir = lights[i].dir; let color = lights[i].color;
+    var l: vec3f; var far = 100000.0; var e = color.rgb;
+    if (at.w == 1.0) {
+        l = normalize(frame_of(-dir.xyz) * vec3f(disc(r.yz) * tan(dir.w), 1.0));
+    } else {
+        var p = at.xyz;
+        if (at.w == 3.0) { p += lights[i].wide.xyz * (r.y * 2.0 - 1.0) + lights[i].tall.xyz * (r.z * 2.0 - 1.0); }
+        else { p += frame_of(normalize(h.at - p)) * vec3f(disc(r.yz) * dir.w, 0.0); }
+        let to = p - h.at; let d2 = max(dot(to, to), 0.0001);
+        far = sqrt(d2); l = to / far; e /= d2;
+        let facing = dot(-l, dir.xyz);
+        if (at.w == 3.0) { e *= max(facing, 0.0) * lights[i].tall.w; }
+        if (at.w == 2.0) { e *= smoothstep(color.w, max(lights[i].wide.w, color.w + 0.0001), facing); }
+    }
+    let seen = throws(h, v, l) * e;
+    if (max(seen.x, max(seen.y, seen.z)) <= 0.0) { return vec3f(0.0); }
+    return seen * open_way(h.at + h.face * h.gap, l, far * 0.9999 - h.gap) * f32(count);
+}
+
+// A microfacet normal among those that `v` can see (Heitz 2018).
+fn facet(v: vec3f, a: f32, u: vec2f) -> vec3f {
+    let s = normalize(vec3f(a * v.xy, v.z));
+    let k = dot(s.xy, s.xy);
+    let t1 = select(vec3f(1.0, 0.0, 0.0), vec3f(-s.y, s.x, 0.0) / sqrt(max(k, 1e-12)), k > 1e-9);
+    let t2 = cross(s, t1);
+    var p = disc(u);
+    let w = 0.5 * (1.0 + s.z);
+    p.y = (1.0 - w) * sqrt(max(0.0, 1.0 - p.x * p.x)) + w * p.y;
+    let n = p.x * t1 + p.y * t2 + sqrt(max(0.0, 1.0 - dot(p, p))) * s;
+    return normalize(vec3f(a * n.xy, max(0.0001, n.z)));
+}
+
+struct Way { d: vec3f, keep: vec3f, through: bool }
+
+// Where the light goes next, and how much of it.
+fn onward(h: Hit, v: vec3f) -> Way {
+    let r = dice(); let basis = frame_of(h.n); let lv = max(transpose(basis) * v, vec3f(-1.0, -1.0, 0.001));
+    var w: Way; w.through = false; w.keep = vec3f(1.0);
+    let cf = h.coat * schlick(vec3f(0.04), lv.z).x;
+    if (r.w < cf) {
+        let a = max(h.coat_rough * h.coat_rough, 0.002); let l = reflect(-lv, facet(lv, a, r.xy));
+        w.d = basis * l; w.keep = vec3f(select(0.0, shade(max(l.z, 0.0), a), l.z > 0.0));
+        return w;
+    }
+    let u = (r.w - cf) / max(1.0 - cf, 0.0001);
+    let a = max(h.rough * h.rough, 0.002); let m = facet(lv, a, r.xy); let c = max(dot(lv, m), 0.0);
+    let f0 = mix(vec3f(pow((h.ior - 1.0) / (h.ior + 1.0), 2.0)), h.color, h.metal); let f = schlick(f0, c);
+    let p = clamp(max(f.x, max(f.y, f.z)), 0.05, 1.0);
+    let shiny = select(p, 1.0, h.metal > 0.999);
+    if (u < shiny) {
+        let l = reflect(-lv, m);
+        w.d = basis * l; w.keep = f * select(0.0, shade(max(l.z, 0.0), a), l.z > 0.0) / shiny;
+        return w;
+    }
+    let rest = (1.0 - f) * (1.0 - h.metal) / (1.0 - shiny);
+    let r2 = dice();
+    if (r2.z < h.clear) {
+        let eta = select(1.0 / h.ior, h.ior, h.inside);
+        var l = refract(-lv, m, eta);
+        if (dot(l, l) < 0.1) { l = reflect(-lv, m); } else { w.through = true; }
+        w.d = basis * l; w.keep = h.color * rest;
+        return w;
+    }
+    w.d = basis * vec3f(disc(r2.xy), sqrt(max(0.0, 1.0 - r2.x))); w.keep = h.color * rest;
+    return w;
+}
+
+fn follow(o_: vec3f, d_: vec3f, first: Hit) -> vec3f {
+    var o = o_; var d = d_; var light = vec3f(0.0); var keep = vec3f(1.0); var h = first;
+    for (var b = 0; b <= i32(F.opts.x); b++) {
+        if (h.t < 0.0) { light += keep * sky(d); break; }
+        light += keep * h.glow;
+        if (b == i32(F.opts.x)) { break; }
+        light += keep * lamp(h, -d);
+        let w = onward(h, -d);
+        keep *= w.keep;
+        let most = max(keep.x, max(keep.y, keep.z));
+        if (most < 0.002) { break; }
+        // Dim paths stop early, and the ones that carry on make up for them.
+        if (b > 2) { let p = min(most, 0.95); if (dice().x > p) { break; } keep /= p; }
+        d = normalize(w.d);
+        o = h.at + h.face * select(h.gap, -h.gap, w.through);
+        h = look(o, d);
+    }
+    return light;
+}
+
+@compute @workgroup_size(8, 8)
+fn trace(@builtin(global_invocation_id) id: vec3u) {
+    if (f32(id.x) >= F.size.x || f32(id.y) >= F.size.y) { return; }
+    let i = id.y * u32(F.size.x) + id.x;
+    var sum = vec3f(0.0); let spp = i32(F.opts.y);
+    for (var s = 0; s < spp; s++) {
+        seed = vec4u(id.x, id.y, u32(F.size.z), u32(s));
+        let r = dice();
+        let spot = (vec2f(id.xy) + r.xy - F.size.xy * 0.5) / F.size.y * 2.0 * F.ahead.w;
+        let aim = F.ahead.xyz + F.right.xyz * spot.x - F.up.xyz * spot.y;
+        let lens = disc(r.zw) * F.eye.w;
+        let o = F.eye.xyz + F.right.xyz * lens.x + F.up.xyz * lens.y;
+        let d = normalize(F.eye.xyz + aim * F.right.w - o);
+        let h = look(o, d);
+        let own = select(vec4f(1.0, 1.0, 1.0, 0.0), vec4f(mix(max(h.color, vec3f(0.02)), vec3f(1.0), max(h.metal, h.clear)), f32(h.thing) + 1.0), h.t >= 0.0);
+        if (s == 0 && F.size.w == 0.0) {
+            guide[i] = select(vec4f(0.0, 0.0, 0.0, 1e9), vec4f(h.n, h.t), h.t >= 0.0);
+            paint[i] = own;
+        } else {
+            // The colour is averaged like the light is, or edges in it would stay jagged.
+            paint[i] = vec4f(mix(paint[i].rgb, own.rgb, 1.0 / (F.size.w + f32(s) + 1.0)), paint[i].w);
+        }
+        let c = follow(o, d, h);
+        // One wild sample would leave a white dot for a hundred frames.
+        let top = max(c.x, max(c.y, c.z));
+        if (top == top && top < 1e9) { sum += c * min(1.0, 24.0 / max(top, 0.0001)); }
+    }
+    let before = select(vec4f(0.0), total[i], F.size.w > 0.0);
+    total[i] = before + vec4f(sum, f32(spp));
+}
+"#
+
+/// One step of an edge-aware blur, run with wider and wider steps. It works on light without the surface's
+/// own colour, so textures stay sharp.
+pub const SMOOTH_WGSL: str = r#"
+struct Step { size: vec2f, reach: f32, strength: f32, first: f32, a: f32, b: f32, c: f32 }
+@group(0) @binding(0) var<uniform> P: Step;
+@group(0) @binding(1) var<storage, read> from_: array<vec4f>;
+@group(0) @binding(2) var<storage, read> guide: array<vec4f>;
+@group(0) @binding(3) var<storage, read> paint: array<vec4f>;
+@group(0) @binding(4) var<storage, read_write> into: array<vec4f>;
+
+fn light(i: u32) -> vec3f {
+    let c = from_[i];
+    return select(c.rgb, c.rgb / max(c.w, 1.0) / paint[i].rgb, P.first > 0.5);
+}
+
+@compute @workgroup_size(8, 8)
+fn smooth_pass(@builtin(global_invocation_id) id: vec3u) {
+    let size = vec2i(P.size); let at = vec2i(id.xy);
+    if (at.x >= size.x || at.y >= size.y) { return; }
+    let i = u32(at.y * size.x + at.x);
+    let mid = light(i); let g = guide[i];
+    if (P.strength <= 0.0 || g.w >= 1e8) { into[i] = vec4f(mid, 1.0); return; }
+    let shine = dot(mid, vec3f(0.2126, 0.7152, 0.0722));
+    var sum = mid; var weight = 1.0;
+    for (var y = -2; y <= 2; y++) {
+        for (var x = -2; x <= 2; x++) {
+            let p = at + vec2i(x, y) * i32(P.reach);
+            if ((x == 0 && y == 0) || any(p < vec2i(0)) || any(p >= size)) { continue; }
+            let j = u32(p.y * size.x + p.x); let n = guide[j];
+            let c = light(j);
+            let same = pow(max(dot(g.xyz, n.xyz), 0.0), 48.0) * exp(-abs(g.w - n.w) / (0.02 * g.w * P.reach + 0.0001));
+            let near = exp(-abs(dot(c, vec3f(0.2126, 0.7152, 0.0722)) - shine) / (P.strength * (shine + 0.05)));
+            let k = same * near * exp(-f32(x * x + y * y) * 0.35);
+            sum += c * k; weight += k;
+        }
+    }
+    into[i] = vec4f(sum / weight, 1.0);
+}
+"#
+
+pub const FINISH_WGSL: str = r#"
+struct Finish { size: vec2f, exposure: f32, tone: f32, picked: f32, plain: f32, a: f32, b: f32 }
+@group(0) @binding(0) var<uniform> P: Finish;
+@group(0) @binding(1) var<storage, read> from_: array<vec4f>;
+@group(0) @binding(2) var<storage, read> paint: array<vec4f>;
+@group(0) @binding(3) var<storage, read_write> into: array<u32>;
+
+fn filmic(x: vec3f) -> vec3f { return clamp(x * (2.51 * x + 0.03) / (x * (2.43 * x + 0.59) + 0.14), vec3f(0.0), vec3f(1.0)); }
+// Keeps colours true and only rolls off the brightest part (Khronos PBR Neutral).
+fn neutral(c_: vec3f) -> vec3f {
+    let x = min(c_.r, min(c_.g, c_.b)); let off = select(0.04, x - 6.25 * x * x, x < 0.08);
+    let c = c_ - off; let peak = max(c.r, max(c.g, c.b));
+    if (peak < 0.76) { return c; }
+    let new_ = 1.0 - 0.0576 / (peak - 0.52);
+    return mix(vec3f(new_), c * new_ / peak, 1.0 / (0.15 * (peak - new_) + 1.0));
+}
+fn number(p: vec2i) -> f32 { let q = clamp(p, vec2i(0), vec2i(P.size) - 1); return paint[u32(q.y * i32(P.size.x) + q.x)].w; }
+
+@compute @workgroup_size(8, 8)
+fn finish(@builtin(global_invocation_id) id: vec3u) {
+    if (f32(id.x) >= P.size.x || f32(id.y) >= P.size.y) { return; }
+    let i = id.y * u32(P.size.x) + id.x;
+    var c = max(from_[i].rgb * paint[i].rgb * P.exposure, vec3f(0.0));
+    if (P.tone < 0.5) { c = filmic(c * 0.8); } else if (P.tone < 1.5) { c = neutral(c); }
+    c = clamp(c, vec3f(0.0), vec3f(1.0));
+    c = select(1.055 * pow(c, vec3f(1.0 / 2.4)) - 0.055, c * 12.92, c <= vec3f(0.0031308));
+    // A red line round the picked part.
+    if (P.picked > 0.5) {
+        let p = vec2i(id.xy); let me = number(p) == P.picked;
+        var edge = false;
+        for (var k = 0; k < 8; k++) {
+            let a = f32(k) * 0.785398;
+            if ((number(p + vec2i(round(vec2f(cos(a), sin(a)) * 2.0))) == P.picked) != me) { edge = true; }
+        }
+        if (edge) { c = vec3f(0.94, 0.16, 0.18); }
+    }
+    let grain = (fract(52.9829189 * fract(dot(vec2f(id.xy), vec2f(0.06711056, 0.00583715)))) - 0.5) / 255.0;
+    let q = vec3u(clamp((c + grain) * 255.0 + 0.5, vec3f(0.0), vec3f(255.0)));
+    into[i] = q.b | (q.g << 8u) | (q.r << 16u) | 0xFF000000u;
+}
+"#
