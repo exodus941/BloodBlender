@@ -426,6 +426,8 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
     // When a view was last led from here, a setting turned and the wheel rolled; Blender's camera, and whether its
     // 3D view looks through it.
     let (led_at, set_at, rolled_at): (u64, u64, u64) = (0, 0, 0)
+    // Blender has said something that the panel does not show yet.
+    let owed = false
     let (active, through): (str, bool) = ("", false)
     let (mirrored, sized_at): (bool, u64) = (look.knobs.eye != 0u32, 0)
     let finish = Finish {}
@@ -481,8 +483,16 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
             if studio && look.master == 0u32 && !look.words.contains(STUDIO) { look.words.push(STUDIO.clone()) } else if !studio && !heard { look.words = [] ; for w in stage.scene.one_way { look.words.push(w.clone()) } }
         }
         let handled = false
+        // What was just set here stays until Blender has had time to answer. The answer is then shown, also when it came
+        // sooner than that.
+        if heard { owed = true }
+        let caught_up = owed && look.order is .None && now_ns - set_at > 400000000
+        if caught_up {
+            look.lamp = stage.scene.lamp.clone()
+            look.settings = stage.scene.settings.clone()
+            if stage.seat is .Some(e) { look.seat_lens = e.lens }
+        }
         if heard {
-            look.settings = if look.order is .None && now_ns - set_at > 400000000 { stage.scene.settings.clone() } else { look.settings }
             // Whichever side changes camera or steps through it takes the other along.
             if stage.scene.active != active {
                 if active != "" && look.knobs.eye == 2u32 && look.knobs.camera > 0u32 && look.master != 2u32 {
@@ -492,7 +502,6 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
                 active = stage.scene.active.clone()
             }
             if stage.seat is .Some(e) {
-                if now_ns - set_at > 400000000 { look.seat_lens = e.lens }
                 if e.through != through && look.master != 2u32 && look.knobs.eye != 0u32 {
                     look.knobs.eye = if e.through { 2 } else { 1 }
                     if e.through { look.knobs.camera = 0; look.camera = "" }
@@ -567,7 +576,8 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
         if sized_at > 0 && now_ns - sized_at > 500000000 {
             sized_at = 0
             if look.size[0] >= 4u32 && look.size[1] >= 4u32 && look.size[2] > 0u32 { look.order = .Some(Order { what: "frame", matrix: [look.size[0].to_f32(), look.size[1].to_f32(), look.size[2].to_f32()] }) }
-        } else if sized_at == 0 && heard && now_ns - set_at > 400000000 && stage.scene.size.len() == 3 { for i in 0..3u64 { look.size[i] = stage.scene.size[i] } }
+        } else if sized_at == 0 && caught_up && stage.scene.size.len() == 3 { for i in 0..3u64 { look.size[i] = stage.scene.size[i] } }
+        if caught_up && sized_at == 0 { owed = false }
         while look.steps != 0 {
             // One history, and it is Blender's.
             let _ = line.ask(if look.steps < 0 { UNDO } else { REDO })

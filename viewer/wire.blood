@@ -132,6 +132,8 @@ priv const LONGEST: u64 = 1500000000
     pub ai: str = ""
     pub doing: str = ""
     pub focus: str = ""
+    /// The settings of the light that is selected.
+    pub lamp: Vec<Setting> = []
     /// All the settings of the camera in use.
     pub settings: Vec<Setting> = []
     /// Width, height and percentage, as Blender has them set.

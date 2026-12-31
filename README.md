@@ -5,7 +5,7 @@ A ray traced preview in a window beside Blender, with exports. Written in Blood.
 ## Use
 
 1. In Blender: Preferences, Add-ons, Install from Disk, `BloodBlender-addon.zip`. The program is inside it.
-2. In the 3D view's sidebar, tab Blood: **Open preview**. It opens beside Blender and follows it.
+2. In the 3D view's sidebar, tab Blood: **Open preview**. It opens beside Blender the first time, and after that where you last had it.
 
 Plasticity: connect its own bridge to Blender. Its meshes then arrive here too.
 
@@ -19,6 +19,7 @@ Plasticity: connect its own bridge to Blender. Its meshes then arrive here too.
 | Click a thing, drag its handles | Moves, rotates or scales it in Blender too. G, R, S and Ctrl Z work as in Blender |
 | Blender / Both / BloodBlender | Who leads. The other one follows |
 | Settings, Look through | Free is this window's own view. 3D view and Camera are shared: a drag turns or moves them in Blender |
+| Settings, Lights | Adds a point, sun, spot or area light, or the studio, in Blender. The selected light has all its settings here |
 | Settings, Frame | The picture's size and shape, in Blender too. Blender's view marks the frame in red |
 
 A scene without lights gets a studio when the window links: a real sun and world in Blender, which says so.

@@ -738,15 +738,16 @@ def eye():
 def settings(o):
     """Every setting of a camera that can be a number, a switch or a choice, as Blender itself lists them."""
     out, d = [], o.data
+    lens = o.type == "CAMERA"
     pano = ("fisheye", "panorama", "latitude", "longitude", "central_cylindrical", "custom")
-    for owner, where in ((d, ""), (d.dof, "dof.")):
+    for owner, where in ((d, ""), (d.dof, "dof.")) if lens else ((d, ""),):
         base = {p.identifier for p in bpy.types.ID.bl_rna.properties}
         for p in owner.bl_rna.properties:
             i = p.identifier
-            if p.is_readonly or p.is_hidden or i in base or p.type not in {"FLOAT", "INT", "BOOLEAN", "ENUM"} or getattr(p, "is_array", False) or getattr(p, "is_enum_flag", False):
+            if p.is_readonly or p.is_hidden or i in base or i == "use_nodes" or p.type not in {"FLOAT", "INT", "BOOLEAN", "ENUM"} or getattr(p, "is_array", False) or getattr(p, "is_enum_flag", False):
                 continue
             # What another kind of lens would use says nothing here.
-            if (i.startswith(pano) and d.type != "PANO") or (i == "ortho_scale" and d.type != "ORTHO") or (i in {"lens", "angle", "lens_unit"} and d.type != "PERSP"):
+            if lens and ((i.startswith(pano) and d.type != "PANO") or (i == "ortho_scale" and d.type != "ORTHO") or (i in {"lens", "angle", "lens_unit"} and d.type != "PERSP")):
                 continue
             if where and i != "use_dof" and not d.dof.use_dof:
                 continue
@@ -837,6 +838,20 @@ def hear_camera(data):
         hand.note = why
         return
     hand.note = ""
+    if e["what"] == "light":
+        d = bpy.data.lights.new(e["id"].title() + " light", e["id"])
+        d.energy = 3.0 if e["id"] == "SUN" else 500.0
+        if e["id"] == "AREA":
+            d.size = 1.0
+        o = bpy.data.objects.new(d.name, d)
+        scene.collection.objects.link(o)
+        # It shines the way the window looks, from where it looks.
+        m = e["matrix"]
+        o.matrix_world = Matrix((m[0:4], m[4:8], m[8:12], (0, 0, 0, 1)))
+        bpy.context.view_layer.update()
+        only(o)
+        bpy.ops.ed.undo_push(message="Add light in BloodBlender")
+        return
     if e["what"] == "studio":
         add_studio()
         return
@@ -849,7 +864,7 @@ def hear_camera(data):
         o.matrix_world = Matrix((m[0:4], m[4:8], m[8:12], (0, 0, 0, 1)))
     else:
         o = bpy.data.objects.get(e["name"])
-        if o is None or o.type != "CAMERA":
+        if o is None or o.type not in {"CAMERA", "LIGHT"}:
             return
     if e["what"] == "focus":
         # On what is named in `id`, or on nothing.
@@ -894,7 +909,7 @@ def hear_look(data):
 def turned():
     """Settings turned one after the other make one step of undo."""
     hand.turning = 0.0
-    bpy.ops.ed.undo_push(message="Camera settings in BloodBlender")
+    bpy.ops.ed.undo_push(message="Settings in BloodBlender")
 
 
 def step_back(forward):
@@ -1028,7 +1043,7 @@ def push():
         del sent.meshes[key]
     active = bpy.context.view_layer.objects.active
     text = json.dumps({"edit": hand.edit, "picked": active.name if active and active.select_get() else "", "word": hand.note, "one_way": one_way(deps),
-                       "name": scene.name, "objects": objects, "materials": mats, "lights": lights, "world": world(scene), "cameras": [camera(o, deps) for o in cameras()], "active": scene.camera.name if scene.camera else "", "ai": desk.linked() if desk else "", "doing": desk.doing if desk else "", "focus": scene.camera.data.dof.focus_object.name if scene.camera and scene.camera.type == "CAMERA" and scene.camera.data.dof.focus_object else "", "settings": settings(scene.camera) if scene.camera and scene.camera.type == "CAMERA" else [],
+                       "lamp": settings(active) if active and active.type == "LIGHT" and active.select_get() else [], "name": scene.name, "objects": objects, "materials": mats, "lights": lights, "world": world(scene), "cameras": [camera(o, deps) for o in cameras()], "active": scene.camera.name if scene.camera else "", "ai": desk.linked() if desk else "", "doing": desk.doing if desk else "", "focus": scene.camera.data.dof.focus_object.name if scene.camera and scene.camera.type == "CAMERA" and scene.camera.data.dof.focus_object else "", "settings": settings(scene.camera) if scene.camera and scene.camera.type == "CAMERA" else [],
                        "size": [scene.render.resolution_x, scene.render.resolution_y, scene.render.resolution_percentage],
                        "output": [int(v * scene.render.resolution_percentage / 100) for v in (scene.render.resolution_x, scene.render.resolution_y)]})
     if text != sent.scene:
@@ -1246,6 +1261,8 @@ def loaded(*_):
     dirty_meshes.clear()
     fresh_baker()
     hand.looked = False
+    if link:
+        link.fresh = link.connected  # Another file: the window starts from nothing.
 
 
 # ── The window ───────────────────────────────────────────────────────────────
@@ -1289,6 +1306,65 @@ def move(handle, left, top, right, bottom):
                                       right - left + extra[0] + extra[2], bottom - top + extra[1] + extra[3], 0x0014)
 
 
+class Placement(ctypes.Structure):
+    _fields_ = [("length", ctypes.c_uint), ("flags", ctypes.c_uint), ("show", ctypes.c_uint), ("least", ctypes.c_long * 2), ("most", ctypes.c_long * 2), ("normal", ctypes.c_long * 4)]
+
+
+def place_file():
+    return os.path.join(bpy.utils.user_resource("CONFIG", create=True), "bloodblender_window.json")
+
+
+def remember(last=[None]):
+    """Keeps where the user has the preview, so that it opens there again."""
+    running = BLOOD_OT_preview.running
+    if running is None or running.poll() is not None:
+        return 1.0
+    user = ctypes.windll.user32
+    h = next((h for h in windows_of(running.pid) if user.IsWindowVisible(ctypes.c_void_p(h)) and not user.IsIconic(ctypes.c_void_p(h))), None)
+    if h:
+        p = Placement()
+        p.length = ctypes.sizeof(p)
+        user.GetWindowPlacement(ctypes.c_void_p(h), ctypes.byref(p))
+        now = {"at": frame(h)[0], "normal": list(p.normal), "full": bool(user.IsZoomed(ctypes.c_void_p(h)))}
+        if now != last[0]:
+            last[0] = now
+            try:
+                with open(place_file(), "w", encoding="utf-8") as f:
+                    json.dump(now, f)
+            except OSError:
+                pass
+    return 1.0
+
+
+def put_back(pid, tries=[0]):
+    """The preview where the user last had it. Blender stays where it is. Side by side the first time only."""
+    user = ctypes.windll.user32
+    user.MonitorFromRect.restype = ctypes.c_void_p
+    try:
+        with open(place_file(), encoding="utf-8") as f:
+            old = json.load(f)
+        at, normal = (ctypes.c_long * 4)(*old["at"]), (ctypes.c_long * 4)(*old["normal"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return side_by_side(pid)
+    if not user.MonitorFromRect(ctypes.byref(at), 0):  # That screen is not there any more.
+        return side_by_side(pid)
+    h = next(iter(windows_of(pid)), None)
+    if h is None:
+        tries[0] += 1
+        return 0.2 if tries[0] < 100 else None
+    tries[0] = 0
+    h = ctypes.c_void_p(h)
+    p = Placement()
+    p.length, p.show, p.normal = ctypes.sizeof(p), 4, normal  # Shown without taking the keyboard.
+    user.SetWindowPlacement(h, ctypes.byref(p))
+    if old.get("full"):
+        # Asking Windows to maximise would bring it forward, so it is marked as maximised where it was.
+        user.GetWindowLongW.restype = ctypes.c_long
+        user.SetWindowLongW(h, -16, ctypes.c_long(user.GetWindowLongW(h, -16) | 0x01000000))
+    user.SetWindowPos(h, None, at[0], at[1], at[2] - at[0], at[3] - at[1], 0x0034)
+    return None
+
+
 def side_by_side(pid, tries=[0]):
     """Blender on the left and the preview on the right of the screen Blender is on. Waits for the preview."""
     user = ctypes.windll.user32
@@ -1319,7 +1395,7 @@ def side_by_side(pid, tries=[0]):
 class BLOOD_OT_preview(bpy.types.Operator):
     bl_idname = "blood.preview"
     bl_label = "Open preview"
-    bl_description = "Open the ray traced preview and put it beside Blender"
+    bl_description = "Open the ray traced preview where it was last, or put an open one beside Blender"
     running = None
 
     @classmethod
@@ -1330,6 +1406,8 @@ class BLOOD_OT_preview(bpy.types.Operator):
         cls = BLOOD_OT_preview
         if cls.running is None or cls.running.poll() is not None:
             cls.running = subprocess.Popen([PROGRAM, "--beside"], cwd=os.path.expanduser("~"))
+            bpy.app.timers.register(lambda: put_back(cls.running.pid), first_interval=0.3)
+            return {"FINISHED"}
         bpy.app.timers.register(lambda: side_by_side(cls.running.pid), first_interval=0.3)
         return {"FINISHED"}
 
@@ -1361,11 +1439,17 @@ def register():
     link.start()
     desk = ai.Desk(sys.modules[__name__])
     bpy.app.timers.register(tick, persistent=True)
+    bpy.app.timers.register(remember, first_interval=3.0, persistent=True)
     drawn = bpy.types.SpaceView3D.draw_handler_add(outline, (), "WINDOW", "POST_PIXEL")
 
 
 def unregister():
     global link, baker, desk
+    # An updated add-on must not find the old one still at work.
+    if bpy.app.timers.is_registered(tick):
+        bpy.app.timers.unregister(tick)
+    if bpy.app.timers.is_registered(remember):
+        bpy.app.timers.unregister(remember)
     if desk:
         desk.close()
     desk = None

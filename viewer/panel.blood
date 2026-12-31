@@ -66,7 +66,7 @@ pub enum Msg {
     Grab(f32, f32, bool), Drag(f32, f32, bool), Let, Zoom(f32)
     Turn(Knob, f32), Eye(u32), Camera(u32), Light(u32), Tone(u32), Quality(u32), Enlarge(u32), Codec(u32), Size(u32), Care(u32), Still(u32)
     Frame, Do(Job), Open(Drawer), Bar, Play, Seek(f32)
-    AddCamera, Studio, Focus(bool), SeatLens(f32), Side(u64, u32), Shape(u32), Set(u64, f32), Hands(bool)
+    AddCamera, AddLight(u64), SetLamp(u64, f32), Studio, Focus(bool), SeatLens(f32), Side(u64, u32), Shape(u32), Set(u64, f32), Hands(bool)
     Tool(u32), Master(u32), Back, Again, Escape, Hush(u64)
 }
 
@@ -141,6 +141,7 @@ pub struct Look {
     pub rolled: bool = false
     pub order: Option<Order> = .None
     pub settings: Vec<Setting> = []
+    pub lamp: Vec<Setting> = []
     /// Who leads: 0 Blender, 1 both alike, 2 this window. And steps to take in Blender's history.
     pub master: u32 = 1
     pub steps: i32 = 0
@@ -318,7 +319,9 @@ pub fn draw(s: Look, mut v: ui.View<Msg>) {
 }
 
 priv fn stage(s: Look, mut v: ui.View<Msg>) {
-    v.stack("stage", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+    // Handles end where the stage does.
+    let clip = v.style(ui.Style { clip_children: true })
+    v.stack("stage", ui.Box { w: .Fill, h: .Fill, style: clip }) { mut v =>
         v.col("middle", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
             let (w, h) = s.picture_size()
             v.image("picture", ui.Size { w, h }, ui.ImageId.external(ui.ExternalSlot { raw: SLOT }))
@@ -404,9 +407,9 @@ priv fn settings(s: Look, mut v: ui.View<Msg>) {
     }
     if s.connected && s.master != 0u32 { frame_settings(s, mut v) }
     if s.connected && s.knobs.eye == 2u32 && s.settings.len() > 0 && s.master != 0u32 { camera_settings(s, mut v) }
+    if s.connected && s.master != 0u32 { light_settings(s, mut v) }
     v.col("look", ui.Box { gap: 12.0 }) { mut v =>
         heading(mut v, "Look")
-        if s.hands() { press(mut v, "studio", "Add studio lights", ICON_FILE_EXPORT, false, .Fill, Msg.Studio) }
         dial(mut v, s, "sky", "Sky", .Sky, 0.0, 4.0, "")
         dial(mut v, s, "exposure", "Exposure", .Exposure, -5.0, 5.0, " EV")
         choice(mut v, "tone", "Tone", ["Filmic", "Neutral", "Plain"], s.knobs.tone, INNER, |i| Msg.Tone(i.to_u32()))
@@ -442,22 +445,51 @@ priv fn frame_settings(s: Look, mut v: ui.View<Msg>) {
 
 /// Blender's own settings of the camera in use, whatever they are.
 priv fn camera_settings(s: Look, mut v: ui.View<Msg>) {
-    let t = ui.Theme.dark()
-    let (muted, bright) = (ink(mut v, 12.0, 0u8, t.muted), ink(mut v, 12.0, 0u8, t.text))
+    let muted = ink(mut v, 12.0, 0u8, ui.Theme.dark().muted)
     v.col("camera", ui.Box { gap: 12.0 }) { mut v =>
         heading(mut v, s.active)
         v.text_box("focus", if s.focus == "" { "Focuses at a distance" } else { "Focuses on ${s.focus}" }, .Fill, .Hug, muted)
         if s.focus != "" { press(mut v, "unfocus", "Focus at a distance", ICON_X, false, .Fill, Msg.Focus(false)) }
         else if s.picked != "" && s.picked != s.active { press(mut v, "refocus", "Focus on ${s.picked}", ICON_FOCUS, false, .Fill, Msg.Focus(true)) }
-        for i in 0..s.settings.len() {
-            let x = s.settings[i]
+        setting_rows(mut v, s.settings, false)
+    }
+}
+
+/// A new light where the view is, and all that Blender lets one set on the light that is selected.
+priv fn light_settings(s: Look, mut v: ui.View<Msg>) {
+    let muted = ink(mut v, 12.0, 0u8, ui.Theme.dark().muted)
+    v.col("lights", ui.Box { gap: 12.0 }) { mut v =>
+        heading(mut v, "Lights")
+        v.text("add", "Add a light here", muted)
+        for r in 0..2u64 {
+            v.row("kinds$r", ui.Box { gap: 8.0, w: .Fill }) { mut v =>
+                for i in r * 2..r * 2 + 2 { press(mut v, "kind$i", ["Point", "Sun", "Spot", "Area"][i], ICON_BULB, false, .Fill, Msg.AddLight(i)) }
+            }
+        }
+        press(mut v, "studio", "Add studio lights", ICON_BULB, false, .Fill, Msg.Studio)
+        if s.lamp.len() > 0 {
+            heading(mut v, s.picked)
+            setting_rows(mut v, s.lamp, true)
+        }
+    }
+}
+
+priv fn turn_to(lamp: bool, i: u64, x: f32) -> Msg { if lamp { Msg.SetLamp(i, x) } else { Msg.Set(i, x) } }
+
+/// A control for each setting, whatever it is.
+priv fn setting_rows(mut v: ui.View<Msg>, list: Vec<Setting>, lamp: bool) {
+    let t = ui.Theme.dark()
+    let (muted, bright) = (ink(mut v, 12.0, 0u8, t.muted), ink(mut v, 12.0, 0u8, t.text))
+    {
+        for i in 0..list.len() {
+            let x = list[i]
             let key = "set$i"
-            if x.kind == "BOOLEAN" { ui.kit.checkbox(mut v, key, x.label, if x.value > 0.5 { .Checked } else { .Unchecked }, Msg.Set(i, 1.0 - x.value), .Dark); continue }
+            if x.kind == "BOOLEAN" { ui.kit.checkbox(mut v, key, x.label, if x.value > 0.5 { .Checked } else { .Unchecked }, turn_to(lamp, i, 1.0 - x.value), .Dark); continue }
             if x.kind == "ENUM" {
-                if x.items.len() < 4 { choice(mut v, key, x.label, x.items, x.value.to_u32(), INNER, |k| Msg.Set(i, k.to_f32())); continue }
+                if x.items.len() < 4 { choice(mut v, key, x.label, x.items, x.value.to_u32(), INNER, |k| turn_to(lamp, i, k.to_f32())); continue }
                 v.col(key, ui.Box { gap: 4.0 }) { mut v =>
                     v.text("name", x.label, muted)
-                    ui.kit.radio_group(mut v, "items", x.items, x.value.to_u64(), .Dark, |k| Msg.Set(i, k.to_f32()))
+                    ui.kit.radio_group(mut v, "items", x.items, x.value.to_u64(), .Dark, |k| turn_to(lamp, i, k.to_f32()))
                 }
                 continue
             }
@@ -470,7 +502,7 @@ priv fn camera_settings(s: Look, mut v: ui.View<Msg>) {
                     v.text("name", x.label, muted)
                     v.text("value", if x.kind == "INT" { "${std.f32.round(x.value).to_i64()}" } else { fine(x.value) }, bright)
                 }
-                ui.kit.slider(mut v, "slide", x.label, at, ui.kit.SliderSpec { min: low, max: high, step: if x.kind == "INT" { 1.0 } else { (high - low) / 400.0 }, width: INNER }, .Dark, |q| Msg.Set(i, if wide { std.f32.pow(10.0, q) } else { q }))
+                ui.kit.slider(mut v, "slide", x.label, at, ui.kit.SliderSpec { min: low, max: high, step: if x.kind == "INT" { 1.0 } else { (high - low) / 400.0 }, width: INNER }, .Dark, |q| turn_to(lamp, i, if wide { std.f32.pow(10.0, q) } else { q }))
             }
         }
     }
@@ -678,6 +710,15 @@ pub fn on(mut s: Look, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
             s.order = .Some(Order { what: "set", name: s.active.clone(), id: s.settings[i].id.clone(), value: x })
         }
         .Hands(b) => s.moves = b
+        .AddLight(i) => {
+            let list: Vec<f32> = []
+            for x in s.shot.matrix() { list.push(x) }
+            s.order = .Some(Order { what: "light", matrix: list, id: ["POINT", "SUN", "SPOT", "AREA"][i].clone() })
+        }
+        .SetLamp(i, x) => if i < s.lamp.len() {
+            s.lamp[i].value = x
+            s.order = .Some(Order { what: "set", name: s.picked.clone(), id: s.lamp[i].id.clone(), value: x })
+        }
         .Studio => { s.order = .Some(Order { what: "studio" }); s.knobs.light = 1 }
         .Focus(on) => s.order = .Some(Order { what: "focus", name: s.active.clone(), id: if on { s.picked.clone() } else { "" } })
         .Side(i, n) => { s.size[i] = n; s.sized = true }
