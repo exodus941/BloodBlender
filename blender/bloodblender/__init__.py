@@ -3,6 +3,7 @@
 Blender is the client. It looks for the window on this computer, connects by itself, and sends the
 scene whole once, then only what changed. Coordinates stay Blender's own: Z up, metres.
 """
+import atexit
 import ctypes
 import hashlib
 import json
@@ -311,7 +312,13 @@ class Baker:
     """Which objects need their materials baked, the Blender that does it, and what it has made."""
 
     def __init__(self):
+        for old in os.scandir(tempfile.gettempdir()):
+            # Left by a Blender that was killed.
+            if old.name.startswith("bloodblender-") and old.is_dir() and time.time() - old.stat().st_mtime > 86400:
+                shutil.rmtree(old.path, ignore_errors=True)
         self.root = tempfile.mkdtemp(prefix="bloodblender-")
+        # Blender does not switch add-ons off when it closes.
+        atexit.register(self.close)
         self.done, self.wanted, self.failed = {}, {}, {}
         self.kinds, self.process, self.folder, self.asked = {}, None, "", {}
         self.pages, self.runs, self.since = {}, 0, time.monotonic()
@@ -440,6 +447,7 @@ class Baker:
             self.process.kill()
             self.process.wait()
         shutil.rmtree(self.root, ignore_errors=True)
+        atexit.unregister(self.close)
 
 
 HERE = os.path.dirname(os.path.abspath(__file__))
