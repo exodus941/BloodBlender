@@ -1,7 +1,7 @@
 /// The BloodBlender render window.
 Package {
     name: "bloodblender"
-    version: "0.1.0"
+    version: "1.0.0"
     entry: "bloodblender.main"
     deps: [
         Dep { name: "bgpu", allow_ffi: true, caps: [.Env] },
@@ -11,7 +11,9 @@ Package {
         Dep { name: "image", source: .Blood },
     ]
     ffi: Ffi {
-        symbols: ["GetModuleFileNameW", "CreateProcessW", "WaitForSingleObject", "GetExitCodeProcess", "TerminateProcess", "CloseHandle", "SearchPathW", "SetProcessMitigationPolicy"]
-        windows: Link { libs: ["kernel32"] }
+        symbols: ["GetModuleFileNameW", "CreateProcessW", "WaitForSingleObject", "GetExitCodeProcess", "TerminateProcess", "CloseHandle", "SearchPathW", "SetProcessMitigationPolicy",
+            "FindResourceW", "SizeofResource", "LoadResource", "LockResource", "RtlMoveMemory", "CreateToolhelp32Snapshot", "Process32FirstW", "Process32NextW", "RegGetValueW",
+            "WinHttpOpen", "WinHttpSetTimeouts", "WinHttpConnect", "WinHttpOpenRequest", "WinHttpSendRequest", "WinHttpReceiveResponse", "WinHttpQueryHeaders", "WinHttpReadData", "WinHttpCloseHandle"]
+        windows: Link { libs: ["kernel32", "advapi32", "winhttp"] }
     }
 }

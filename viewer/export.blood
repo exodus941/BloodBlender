@@ -357,7 +357,7 @@ test "a packaged program gives its scene back, and packing twice keeps one" {
 }
 
 test "names become Blood names" {
-    assert plain_name("Kyrios Bike 02") == "kyrios_bike_02"
+    assert plain_name("Red Buoy 02") == "red_buoy_02"
     assert plain_name("--3D--") == "d"
     assert plain_name("日本") == "scene"
     assert blood_text("a\"b$$c\\") == "\"a\\\"b$$$$c\\\\\""

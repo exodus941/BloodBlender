@@ -408,7 +408,7 @@ priv fn still_step(mut r: Still, stage: Stage, d: bgpu.Device, mut t: Tracer) ->
 // ── The loop ────────────────────────────────────────────────────────────────
 
 priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut pipe: Pipe, mut look: Look, d: bgpu.Device, mut t: Tracer, mut sh: ui.Window) -> u8
-    needs { Card, OwnFile, Programs, ui.WindowHost, std.sys.Host } fails { bgpu.Error } {
+    needs { Around, Card, OwnFile, Programs, ui.WindowHost, std.sys.Host } fails { bgpu.Error } {
     let w = ui.Scene.open<Msg>(1024, look.wide, look.high)
     let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
     let text = ui.OutlineText { advance: 7.0 }
@@ -429,6 +429,14 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
     // Blender has said something that the panel does not show yet.
     let owed = false
     let (active, through): (str, bool) = ("", false)
+    // A copy of this program at work out of sight: its handle, the file with its words, and whether it installs.
+    let (helper, words_at, installs, asked_at): (u64, str, bool, u64) = (0, "", false, 0)
+    if !look.alone { look.homes = blenders() }
+    if rehearsal is .None && !look.alone {
+        tidy(own_path())
+        look.renews = wants_updates()
+        if updates_itself(own_path()) { look.ask = .Update }
+    }
     let (mirrored, sized_at): (bool, u64) = (look.knobs.eye != 0u32, 0)
     let finish = Finish {}
     let (out_wide, out_high, wide): (u64, u64, u64) = (0, 0, 0)
@@ -589,6 +597,35 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
             look.focus = stage.scene.focus.clone()
         }
         if !line.connected { look.ai = ""; look.doing = "" }
+        look.empty = stage.scene.objects.len() == 0
+        // ── The helper ──
+        if helper != 0 && now_ns - asked_at > 200000000 {
+            asked_at = now_ns
+            let said = std.sys.Fs.read_text(words_at) catch { _ => "" }
+            if Programs.wait(helper, 0u32) == 258u32 { if said != "" { look.news = said } } else {
+                let code: u32 = 1
+                let _ = Programs.code(helper, mut code)
+                let _ = Programs.close(helper)
+                helper = 0
+                let _ = try { std.sys.Fs.remove(words_at)? }
+                if installs { look.told = if said != "" { said } else { "The add-on could not be installed" }; look.homes = blenders() }
+                else if code == RESTART.to_u32() { look.news = "Version $said is ready"; look.ready = said }
+                else { look.news = if said != "" { said } else { "The update did not work" } }
+                look.busy = false
+            }
+        }
+        let ask = look.ask
+        look.ask = .None
+        if ask is .Renew(yes) { want_updates(yes); look.renews = yes }
+        if ask is .Restart && look.done < 0.0 { return RESTART }
+        if helper == 0 && (ask is .Update || ask is .Install(_)) {
+            words_at = say_file()
+            installs = ask is .Install(_)
+            let what = if ask is .Install(i) && i < look.homes.len() { "--install ${look.homes[i].version}" } else { "--update" }
+            helper = start_quiet("\"${own_path()}\" $what \"$words_at\"")
+            look.busy = helper != 0
+            if installs { look.told = "Installing" }
+        }
         if heard { look.source = leaf(stage.hello.file); look.blender = if stage.hello.version == "" { "Blender" } else { "Blender ${stage.hello.version}" } }
         if heard || frames == 0 {
             let names: Vec<str> = []
@@ -819,7 +856,7 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
 }
 
 /// Opens the window, or draws it unseen for a rehearsal.
-pub fn window(rehearsal: Option<Rehearsal>, start_hidden: bool) -> u8 needs { Card, OwnFile, Programs, ui.WindowHost, std.Unsafe, std.sys.Host } {
+pub fn window(rehearsal: Option<Rehearsal>, start_hidden: bool) -> u8 needs { Around, Card, OwnFile, Programs, ui.WindowHost, std.Unsafe, std.sys.Host } {
     let stage = Stage {}
     let look = Look {}
     let (w, h) = if rehearsal is .Some(r) { (r.wide, r.high) } else { (1100.0f32, 760.0f32) }
@@ -844,6 +881,7 @@ pub fn window(rehearsal: Option<Rehearsal>, start_hidden: bool) -> u8 needs { Ca
     }
     look.wide = w
     look.high = h
+    look.skin = std.text.parse_u64(std.sys.Env.var("BB_SKIN") ?? "0") catch { _ => 0 }
     let title = if look.alone { stage.scene.name.clone() } else { "BloodBlender" }
     let mode = if rehearsal is .Some(_) { ui.SurfaceMode.Headless { scale: .Scale1x } } else { ui.SurfaceMode.Standard { start_hidden, min_w_pt: 560.0, min_h_pt: 420.0 } }
 

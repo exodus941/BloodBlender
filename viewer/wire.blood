@@ -110,8 +110,9 @@ priv const LONGEST: u64 = 1500000000
 /// `what` is `add`, `use` or `set`. A new camera's lens comes in `value`.
 @derive(std.Json) pub struct Order { pub what: str = "", pub name: str = "", pub matrix: Vec<f32> = [], pub id: str = "", pub value: f32 = 0.0 }
 
-/// One of Blender's settings: `FLOAT`, `INT`, `BOOLEAN`, or `ENUM` with its choices.
-@derive(std.Json) pub struct Setting { pub id: str = "", pub label: str = "", pub kind: str = "", pub value: f32 = 0.0, pub low: f32 = 0.0, pub high: f32 = 1.0, pub items: Vec<str> = [] }
+/// One of Blender's settings: `FLOAT`, `INT`, `BOOLEAN`, or `ENUM` with its choices. One that is `round` is an
+/// angle in radians, which is shown in degrees.
+@derive(std.Json) pub struct Setting { pub id: str = "", pub label: str = "", pub kind: str = "", pub round: bool = false, pub value: f32 = 0.0, pub low: f32 = 0.0, pub high: f32 = 1.0, pub items: Vec<str> = [] }
 
 @derive(std.Json) pub struct Scene {
     pub name: str = ""

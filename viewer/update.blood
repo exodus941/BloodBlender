@@ -1,0 +1,519 @@
+/// Updates from GitHub Releases, and the add-on that this program carries for Blender.
+///
+/// A second copy of the program does the work out of sight, so the window never waits:
+/// 1. Read the releases, and take the newest one that has `BloodBlender.exe`.
+/// 2. If it is newer, take the patch from exactly this file to it. If there is none, take the whole file.
+/// 3. Compare the result with the SHA-256 that GitHub lists. Without a match nothing changes.
+/// 4. Swap. Windows lets a running program be renamed, so it becomes `.old`, which the next start removes.
+/// 5. The new program then writes its add-on beside itself and into every Blender that has an older one.
+namespace bloodblender
+
+/// The version of the program and of the add-on, which are always the same.
+pub const VERSION: str = "1.0.0"
+priv const RELEASES: str = "https://api.github.com/repos/exodus941/BloodBlender/releases?per_page=20"
+priv const PROGRAM: str = "BloodBlender.exe"
+/// What the window ends with when it wants to be started again.
+pub const RESTART: u8 = 20u8
+/// The oldest Blender that the add-on runs in.
+priv const OLDEST: (u64, u64, u64) = (4, 2, 0)
+
+/// Windows' own way to the web, with its certificates and proxy.
+pub extern service Web {
+    fn session(@ptr agent: [u16], access: u32, proxy: u64, bypass: u64, flags: u32) -> u64 = "WinHttpOpen"
+    fn patience(handle: u64, resolve: i32, connect: i32, send: i32, receive: i32) -> i32 = "WinHttpSetTimeouts"
+    fn connect(session: u64, @ptr host: [u16], port: u16, reserved: u32) -> u64 = "WinHttpConnect"
+    fn request(connection: u64, @ptr verb: [u16], @ptr path: [u16], version: u64, referrer: u64, accept: u64, flags: u32) -> u64 = "WinHttpOpenRequest"
+    fn send(request: u64, headers: u64, long: u32, body: u64, body_long: u32, total: u32, context: u64) -> i32 = "WinHttpSendRequest"
+    fn answer(request: u64, reserved: u64) -> i32 = "WinHttpReceiveResponse"
+    fn header(request: u64, what: u32, name: u64, mut value: u32, mut size: u32, index: u64) -> i32 = "WinHttpQueryHeaders"
+    fn read(request: u64, @ptr mut to: [u8], room: u32, mut got: u32) -> i32 = "WinHttpReadData"
+    fn close(handle: u64) -> i32 = "WinHttpCloseHandle"
+}
+
+/// What this program needs to know of Windows: its own resources, other programs, and who opens `.blend` files.
+pub extern service Around {
+    fn find(module: u64, name: u64, kind: u64) -> u64 = "FindResourceW"
+    fn size(module: u64, resource: u64) -> u32 = "SizeofResource"
+    fn load(module: u64, resource: u64) -> u64 = "LoadResource"
+    fn lock(loaded: u64) -> u64 = "LockResource"
+    fn copy(@ptr mut to: [u8], from: u64, long: u64) = "RtlMoveMemory"
+    fn snapshot(what: u32, process: u32) -> u64 = "CreateToolhelp32Snapshot"
+    fn first(list: u64, @ptr mut entry: [u8]) -> i32 = "Process32FirstW"
+    fn next(list: u64, @ptr mut entry: [u8]) -> i32 = "Process32NextW"
+    fn registry(root: u64, @ptr key: [u16], value: u64, flags: u32, kind: u64, @ptr mut data: [u16], mut size: u32) -> i32 = "RegGetValueW"
+}
+
+pub enum Trouble { Offline, Busy, Answer(u32), Broken(str) }
+
+priv fn Trouble.words(t: Trouble) -> str {
+    match t {
+        .Offline => "GitHub could not be reached"
+        .Busy => "GitHub allows no more checks right now. Try again later"
+        .Answer(n) => "GitHub answered with an error ($n)"
+        .Broken(why) => why.clone()
+    }
+}
+
+// ── Versions ────────────────────────────────────────────────────────────────
+
+/// `v1.2.3` as numbers. Parts that are left out are 0.
+pub fn version_of(s: str) -> Option<(u64, u64, u64)> {
+    let parts: Vec<u64> = []
+    let text = if s.starts_with("v") { s[1..s.len].clone() } else { s.clone() }
+    for p in text.split(".") { parts.push(std.text.parse_u64(p) catch { _ => return .None }) }
+    if parts.len() == 0 || parts.len() > 3 { return .None }
+    while parts.len() < 3 { parts.push(0) }
+    .Some((parts[0], parts[1], parts[2]))
+}
+
+pub fn later(a: (u64, u64, u64), b: (u64, u64, u64)) -> bool {
+    if a.0 != b.0 { return a.0 > b.0 }
+    if a.1 != b.1 { return a.1 > b.1 }
+    a.2 > b.2
+}
+
+/// Whether version `a` is newer than `b`. Anything that is not a version is not.
+pub fn newer(a: str, b: str) -> bool {
+    let .Some(x) = version_of(a) else { return false }
+    let .Some(y) = version_of(b) else { return false }
+    later(x, y)
+}
+
+// ── Releases ────────────────────────────────────────────────────────────────
+
+@derive(std.Json)
+pub struct Asset { pub name: str = "", pub size: u64 = 0, pub digest: Option<str> = .None, pub browser_download_url: str = "" }
+
+@derive(std.Json)
+pub struct Release { pub tag_name: str = "", pub draft: bool = false, pub prerelease: bool = false, pub assets: Vec<Asset> = [] }
+
+/// One line of `patches.json`: which file it starts from, by its SHA-256, and where the patch is.
+@derive(std.Json)
+pub struct Patch { pub from: str = "", pub from_sha256: str = "", pub url: str = "", pub size: u64 = 0 }
+
+priv fn Release.asset(r: Release, name: str) -> Option<u64> {
+    for i in 0..r.assets.len() { if r.assets[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// The place in the list of the newest release that has the program.
+pub fn newest(list: Vec<Release>) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..list.len() {
+        if list[i].draft || list[i].prerelease || version_of(list[i].tag_name) is .None || list[i].asset(PROGRAM) is .None { continue }
+        if best is .Some(b) { if newer(list[i].tag_name, list[b].tag_name) { best = .Some(i) } } else { best = .Some(i) }
+    }
+    best
+}
+
+priv fn sha(b: [u8]) -> str { std.enc.hex_str(std.crypto.sha256(b)) }
+
+/// The new file from the old one and a patch, which is zstd with the old file as what came before.
+pub fn patched(old: [u8], patch: [u8], size: u64) -> Vec<u8> fails { Trouble } {
+    let made = std.compress.zstd.decompress_with_dict(patch, std.compress.zstd.Dict.raw_content(old), size) catch { _ => fail Trouble.Broken("The patch does not fit") }
+    if made.len() != size { fail Trouble.Broken("The patch does not fit") }
+    made
+}
+
+// ── The web ─────────────────────────────────────────────────────────────────
+
+/// What an address answers with. Only `https`, except for a test's own server on this computer.
+priv fn fetch(url: str, most_: u64) -> Vec<u8> needs { Web } fails { Trouble } {
+    let near = url.starts_with("http://127.0.0.1:")
+    if !near && !url.starts_with("https://") { fail Trouble.Broken("That is not a safe address") }
+    let rest = url[(if near { 7 } else { 8 })..url.len].clone()
+    let slash = rest.find("/") ?? rest.len
+    let (host, path) = (rest[0..slash].clone(), if slash < rest.len { rest[slash..rest.len].clone() } else { "/" })
+    let port: u16 = if near { 80u16 } else { 443u16 }
+    let colon = host.find(":") ?? host.len
+    if colon < host.len {
+        let at = colon
+        port = (std.text.parse_u64(host[at + 1..host.len]) catch { _ => 80 }).to_u16()
+        host = host[0..at].clone()
+    }
+    // `WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY`
+    let session = Web.session(std.sys.utf8_to_utf16_nul("BloodBlender/$VERSION"), 4u32, 0, 0, 0u32)
+    if session == 0 { fail Trouble.Offline }
+    defer { let _ = Web.close(session) }
+    let _ = Web.patience(session, 10000i32, 10000i32, 30000i32, 30000i32)
+    let line = Web.connect(session, std.sys.utf8_to_utf16_nul(host), port, 0u32)
+    if line == 0 { fail Trouble.Offline }
+    defer { let _ = Web.close(line) }
+    // `WINHTTP_FLAG_SECURE`
+    let ask = Web.request(line, std.sys.utf8_to_utf16_nul("GET"), std.sys.utf8_to_utf16_nul(path), 0, 0, 0, if near { 0u32 } else { 0x00800000u32 })
+    if ask == 0 { fail Trouble.Offline }
+    defer { let _ = Web.close(ask) }
+    if Web.send(ask, 0, 0u32, 0, 0u32, 0u32, 0) == 0i32 || Web.answer(ask, 0) == 0i32 { fail Trouble.Offline }
+    // `WINHTTP_QUERY_STATUS_CODE`, as a number
+    let (code, four): (u32, u32) = (0, 4)
+    let _ = Web.header(ask, 0x20000013u32, 0, mut code, mut four, 0)
+    if code == 403u32 || code == 429u32 { fail Trouble.Busy }
+    if code != 200u32 { fail Trouble.Answer(code) }
+    let out: Vec<u8> = []
+    let part: Vec<u8> = Vec.filled(65536, 0u8)
+    loop {
+        let got: u32 = 0
+        if Web.read(ask, mut part, 65536u32, mut got) == 0i32 { fail Trouble.Offline }
+        if got == 0u32 { return out }
+        if out.len() + got.to_u64() > most_ { fail Trouble.Broken("The download is larger than it should be") }
+        out.push_bytes(part[0..got.to_u64()])
+    }
+}
+
+priv fn fetch_text(url: str) -> str needs { Web } fails { Trouble } {
+    let bytes = fetch(url, 8000000)?
+    std.text.from_utf8(bytes) catch { _ => fail Trouble.Broken("GitHub's answer could not be read") }
+}
+
+// ── The add-on inside ───────────────────────────────────────────────────────
+
+/// The add-on's files as `viewer/icon/stamp.py` put them into this program, `__init__.py` last. Empty in a build
+/// that was not stamped.
+pub fn carried() -> Vec<(str, Vec<u8>)> needs { Around } {
+    let out: Vec<(str, Vec<u8>)> = []
+    // `RT_RCDATA`
+    let found = Around.find(0, 100, 10)
+    if found == 0 { return out }
+    let long = Around.size(0, found).to_u64()
+    let from = Around.lock(Around.load(0, found))
+    if from == 0 { return out }
+    let all: Vec<u8> = Vec.filled(long, 0u8)
+    Around.copy(mut all, from, long)
+    unpacked(all)
+}
+
+/// A name and a content, each behind its length in four bytes, again and again.
+priv fn unpacked(all: [u8]) -> Vec<(str, Vec<u8>)> {
+    let out: Vec<(str, Vec<u8>)> = []
+    let at: u64 = 0
+    while at + 8 <= all.len {
+        let n = four_bytes(all, at)
+        if at + 8 + n > all.len { return out }
+        let name = std.text.from_utf8(all[at + 4..at + 4 + n].to_vec()) catch { _ => return out }
+        at += 4 + n
+        let m = four_bytes(all, at)
+        if at + 4 + m > all.len { return out }
+        out.push((name, all[at + 4..at + 4 + m].to_vec()))
+        at += 4 + m
+    }
+    out
+}
+
+priv fn four_bytes(b: [u8], at: u64) -> u64 { b[at].to_u64() + b[at + 1].to_u64() * 256 + b[at + 2].to_u64() * 65536 + b[at + 3].to_u64() * 16777216 }
+
+// ── Files ───────────────────────────────────────────────────────────────────
+
+/// Renames a file. A virus scanner may hold a new one for a moment, so it gets six seconds.
+priv fn rename_soon(from: str, to: str) needs { std.sys.Host } fails { std.sys.IoError } {
+    for i in 0..30u64 {
+        if try { std.sys.Fs.rename(from, to)? } is .Ok(_) { return }
+        std.sys.Clock.sleep(std.time.millis(200))
+    }
+    std.sys.Fs.rename(from, to)?
+}
+
+/// Puts `bytes` where `path` is, also if that is a program that runs.
+priv fn replace(path: str, move bytes: Vec<u8>) needs { std.sys.Host } fails { std.sys.IoError } {
+    let fresh = "$path.new"
+    std.sys.Fs.write(fresh, bytes)?
+    if std.sys.Fs.exists(path)? {
+        let old = "$path.old"
+        for i in 2..10u64 {
+            let _ = try { std.sys.Fs.remove(old)? }
+            if !std.sys.Fs.exists(old)? { break }
+            old = "$path.old$i"
+        }
+        rename_soon(path, old)?
+        let moved = try { rename_soon(fresh, path)? }
+        if move moved is .Err(e) { rename_soon(old, path)?; fail e }
+        // A program that runs keeps its old file until it ends.
+        let _ = try { std.sys.Fs.remove(old)? }
+        return
+    }
+    rename_soon(fresh, path)?
+}
+
+/// Removes what an earlier update left beside this program.
+pub fn tidy(me: str) needs { std.sys.Host } {
+    let _ = try { std.sys.Fs.remove("$me.old")? }
+    for i in 2..10u64 { let _ = try { std.sys.Fs.remove("$me.old$i")? } }
+    let _ = try { std.sys.Fs.remove("$me.new")? }
+}
+
+priv fn folder_of(path: str) -> str {
+    let at = path.len
+    for i in 0..path.len { let c = path[i..i + 1]; if c == "\\" || c == "/" { at = i } }
+    if at == path.len { "." } else { path[0..at].clone() }
+}
+
+priv fn here(path: str) -> bool needs { std.sys.Host } { std.sys.Fs.exists(path) catch { _ => false } }
+
+// ── Blender ─────────────────────────────────────────────────────────────────
+
+/// A Blender on this computer: its version, its program, where its add-ons go, and the version of ours that it has.
+pub struct Home { pub version: str, pub program: str, pub addons: str, pub have: str }
+
+/// The version a copy of the add-on gives itself, or nothing.
+pub fn addon_version(text: str) -> str {
+    let key = "\"version\": ("
+    let at = text.find(key) catch { _ => return "" }
+    let rest = text[at + key.len..text.len].clone()
+    let end = rest.find(")") catch { _ => return "" }
+    let out = ""
+    for c in rest[0..end].chars() { if c == ',' { out.push(".") } else if c != ' ' { out.push_char(c) } }
+    if version_of(out) is .None { "" } else { out }
+}
+
+priv fn addon_in(folder: str) -> str needs { std.sys.Host } {
+    addon_version(std.sys.Fs.read_text("$folder\\__init__.py") catch { _ => return "" })
+}
+
+/// Text that Windows keeps in its registry under the kinds of file.
+priv fn registered(key: str) -> str needs { Around } {
+    let to: Vec<u16> = Vec.filled(1024, 0u16)
+    let size: u32 = 2048
+    // `HKEY_CLASSES_ROOT`, `RRF_RT_REG_SZ`
+    if Around.registry(0xffffffff80000000, std.sys.utf8_to_utf16_nul(key), 0, 2u32, 0, mut to, mut size) != 0i32 || size < 4u32 { return "" }
+    std.sys.utf16_slice_to_utf8(to[0..size.to_u64() / 2 - 1]) catch { _ => "" }
+}
+
+/// Every folder that may hold a `blender.exe`.
+priv fn places() -> Vec<str> needs { Around, std.sys.Host } {
+    let out: Vec<str> = []
+    for v in ["ProgramFiles", "ProgramFiles(x86)"] {
+        let .Some(root) = std.sys.Env.var(v) else { continue }
+        for e in std.sys.Fs.list("$root\\Blender Foundation") catch { _ => [] } { out.push("$root\\Blender Foundation\\${e.name}") }
+        // Steam, with the other drives it keeps games on.
+        out.push("$root\\Steam\\steamapps\\common\\Blender")
+        let text = std.sys.Fs.read_text("$root\\Steam\\steamapps\\libraryfolders.vdf") catch { _ => "" }
+        for l in text.split("\n") {
+            let bits: Vec<str> = []
+            for b in l.split("\"") { bits.push(b.clone()) }
+            if bits.len() >= 4 && bits[1] == "path" { out.push("${bits[3].replace("\\\\", "\\")}\\steamapps\\common\\Blender") }
+        }
+    }
+    // Whatever opens `.blend` files, which may be a Blender that was only unpacked.
+    let kind = registered(".blend")
+    if kind != "" {
+        let command = registered("$kind\\shell\\open\\command")
+        let bits: Vec<str> = []
+        for b in command.split("\"") { bits.push(b.clone()) }
+        if bits.len() >= 2 { out.push(folder_of(bits[1])) }
+    }
+    out
+}
+
+/// The Blenders on this computer that the add-on runs in, the newest first.
+pub fn blenders() -> Vec<Home> needs { Around, std.sys.Host } {
+    let out: Vec<Home> = []
+    let base = std.sys.Env.var("BLOODBLENDER_APPDATA") ?? std.sys.Env.var("APPDATA") ?? ""
+    for p in places() {
+        let program = "$p\\blender.exe"
+        if !here(program) { continue }
+        for e in std.sys.Fs.list(p) catch { _ => [] } {
+            let .Some(v) = version_of(e.name) else { continue }
+            if later(OLDEST, v) || !here("$p\\${e.name}\\scripts") { continue }
+            // A Blender that keeps everything in its own folder looks there.
+            let user = if here("$p\\portable") { "$p\\portable" } else { "$base\\Blender Foundation\\Blender\\${e.name}" }
+            let addons = "$user\\scripts\\addons\\bloodblender"
+            let known = false
+            for h in out { if h.addons.lower() == addons.lower() { known = true } }
+            if !known { out.push(Home { version: e.name.clone(), program: program.clone(), addons: addons.clone(), have: addon_in(addons) }) }
+        }
+    }
+    out.sort_by(|a: Home, b: Home| if later(version_of(a.version) ?? (0, 0, 0), version_of(b.version) ?? (0, 0, 0)) { std.Ordering.Less } else { std.Ordering.Greater })
+    out
+}
+
+priv fn blender_is_open() -> bool needs { Around, Programs } {
+    // `TH32CS_SNAPPROCESS`
+    let list = Around.snapshot(2u32, 0u32)
+    if list == 0xffffffffffffffff { return true }
+    defer { let _ = Programs.close(list) }
+    let entry: Vec<u8> = Vec.filled(568, 0u8)
+    entry[0] = 56u8
+    entry[1] = 2u8
+    let more = Around.first(list, mut entry)
+    while more != 0i32 {
+        let name: Vec<u16> = []
+        for i in 0..260u64 {
+            let c = entry[44 + i * 2].to_u16() + entry[45 + i * 2].to_u16() * 256u16
+            if c == 0u16 { break }
+            name.push(c)
+        }
+        let text = std.sys.utf16_slice_to_utf8(name[0..name.len()]) catch { _ => "" }
+        if text.lower() == "blender.exe" { return true }
+        more = Around.next(list, mut entry)
+    }
+    false
+}
+
+/// Writes the add-on into a folder. Blender reads `__init__.py` first, so that comes last.
+priv fn put_addon(folder: str, files: Vec<(str, Vec<u8>)>, program: str) needs { std.sys.Host } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(folder)?
+    if program != "" { replace("$folder\\$PROGRAM", std.sys.Fs.read(program)?)? }
+    for (name, bytes) in files { replace("$folder\\$name", bytes.clone())? }
+}
+
+/// Puts the add-on into one Blender and switches it on. The answer is what to tell the user, and whether it worked.
+pub fn install(version: str) -> (bool, str) needs { Around, OwnFile, Programs, std.sys.Host } {
+    let files = carried()
+    if files.len() == 0 { return (false, "This build has no add-on inside. Use BloodBlender-addon.zip") }
+    for h in blenders() {
+        if h.version != version { continue }
+        let done = try { put_addon(h.addons, files, own_path())? }
+        if done is .Err(_) { return (false, "The add-on could not be written to ${h.addons}") }
+        if h.have != "" { return (true, "Blender $version now has $VERSION") }
+        // An open Blender writes its own settings when it closes, over ours.
+        let by_hand = "In Blender, open Preferences, Add-ons, and tick BloodBlender"
+        if blender_is_open() { return (true, "Installed. $by_hand") }
+        let ask = "\"${h.program}\" -b --python-exit-code 3 --python-expr \"import addon_utils, bpy; assert addon_utils.enable('bloodblender', default_set=True, persistent=True); bpy.ops.wm.save_userpref()\""
+        let run_ = start_quiet(ask)
+        if run_ == 0 { return (true, "Installed. $by_hand") }
+        defer { let _ = Programs.close(run_) }
+        if Programs.wait(run_, 90000u32) != 0u32 { let _ = Programs.stop(run_, 1u32); return (true, "Installed. $by_hand") }
+        let code: u32 = 1
+        let _ = Programs.code(run_, mut code)
+        return (true, if code == 0u32 { "Installed. Open Blender: it is in the sidebar, tab Blood" } else { "Installed. $by_hand" })
+    }
+    (false, "Blender $version was not found")
+}
+
+/// The first thing a new version does: its add-on goes beside it and into every Blender that has an older one.
+pub fn settle() -> bool needs { Around, OwnFile, std.sys.Host } {
+    let files = carried()
+    if files.len() == 0 { return false }
+    let me = own_path()
+    let mine = folder_of(me)
+    let well = true
+    if addon_in(mine) != "" { if try { put_addon(mine, files, "")? } is .Err(_) { well = false } }
+    for h in blenders() {
+        if h.have == "" || !newer(VERSION, h.have) || h.addons.lower() == mine.lower() { continue }
+        if try { put_addon(h.addons, files, me)? } is .Err(_) { well = false }
+    }
+    well
+}
+
+// ── The update ──────────────────────────────────────────────────────────────
+
+priv fn state_folder() -> str needs { std.sys.Host } { "${std.sys.Env.var("LOCALAPPDATA") ?? "."}\\BloodBlender" }
+
+/// Whether this copy may look for updates by itself. Not from the folder it is built in.
+pub fn updates_itself(me: str) -> bool needs { std.sys.Host } {
+    if std.sys.Env.var("BLOODBLENDER_UPDATE_URL") is .Some(_) { return true }
+    let up = folder_of(me)
+    for i in 0..3u64 { if here("$up\\.git") { return false }; up = folder_of(up) }
+    wants_updates()
+}
+
+pub fn wants_updates() -> bool needs { std.sys.Host } { !here("${state_folder()}\\no-updates") }
+
+pub fn want_updates(yes: bool) needs { std.sys.Host } {
+    let _ = try {
+        std.sys.Fs.make_dir_all(state_folder())?
+        if yes { std.sys.Fs.remove("${state_folder()}\\no-updates")? } else { std.sys.Fs.write("${state_folder()}\\no-updates", [])? }
+    }
+}
+
+/// Where a helper says how far it is.
+pub fn say_file() -> str needs { std.sys.Host } {
+    let _ = try { std.sys.Fs.make_dir_all(state_folder())? }
+    "${state_folder()}\\say-${std.perf.now_ns()}.txt"
+}
+
+priv fn say(to: str, words: str) needs { std.sys.Host } { let _ = try { std.sys.Fs.write(to, std.bytes.of_str(words))? } }
+
+priv fn megabytes(n: u64) -> str { if n < 1000000 { "${n / 1000 + 1} KB" } else { "${n / 1000000}.${n / 100000 % 10} MB" } }
+
+/// The new program, by a patch if there is one from exactly this file.
+priv fn gather(r: Release, tag: str, me: [u8], to: str) -> Vec<u8> needs { Web, std.sys.Host } fails { Trouble } {
+    let .Some(i) = r.asset(PROGRAM) else { fail Trouble.Broken("The release has no program") }
+    let size = r.assets[i].size
+    let .Some(listed) = r.assets[i].digest else { fail Trouble.Broken("The release has no checksum") }
+    if !listed.starts_with("sha256:") { fail Trouble.Broken("The release has no checksum") }
+    let want = listed[7..listed.len].lower()
+    let short = try { by_patch(r, tag, me, size, to)? }
+    if move short is .Ok(b) { if sha(b) == want { return b } }
+    say(to, "Getting $tag, ${megabytes(size)}")
+    let b = fetch(r.assets[i].browser_download_url, size)?
+    if sha(b) != want { fail Trouble.Broken("The download was damaged, so nothing was changed") }
+    b
+}
+
+priv fn by_patch(r: Release, tag: str, me: [u8], size: u64, to: str) -> Vec<u8> needs { Web, std.sys.Host } fails { Trouble } {
+    let .Some(i) = r.asset("patches.json") else { fail Trouble.Broken("No patches") }
+    let list = std.json.decode<Vec<Patch>>(fetch_text(r.assets[i].browser_download_url)?) catch { _ => fail Trouble.Broken("No patches") }
+    let mine = sha(me)
+    for p in list {
+        if p.from_sha256 != mine { continue }
+        say(to, "Getting $tag, ${megabytes(p.size)}")
+        return patched(me, fetch(p.url, most_u64(p.size, 1))?, size)?
+    }
+    fail Trouble.Broken("No patch from this version")
+}
+
+/// Looks for a newer version and swaps it in. 0: nothing newer, 1: it did not work, `RESTART`: it is in place.
+/// The file `to` then has the words for it, or the new version.
+pub fn update(to: str) -> u8 needs { OwnFile, Programs, Web, std.sys.Host } {
+    say(to, "Looking for updates")
+    let me = own_path()
+    let made = try {
+        let text = fetch_text(std.sys.Env.var("BLOODBLENDER_UPDATE_URL") ?? RELEASES)?
+        let list = std.json.decode<Vec<Release>>(text) catch { _ => fail Trouble.Broken("GitHub's answer could not be read") }
+        let .Some(i) = newest(list) else { say(to, "This is the newest version"); return 0u8 }
+        if !newer(list[i].tag_name, VERSION) { say(to, "This is the newest version"); return 0u8 }
+        let tag = if list[i].tag_name.starts_with("v") { list[i].tag_name[1..list[i].tag_name.len].clone() } else { list[i].tag_name.clone() }
+        let own = std.sys.Fs.read(me) catch { _ => fail Trouble.Broken("This program could not read itself") }
+        let b = gather(list[i], tag, own, to)?
+        if b.len() < 2 || b[0] != 77u8 || b[1] != 90u8 { fail Trouble.Broken("The download is not a program") }
+        let put = try { replace(me, move b)? }
+        if put is .Err(_) { fail Trouble.Broken("The new version could not be written beside this one") }
+        tag
+    }
+    match move made {
+        .Err(t) => { say(to, t.words()); 1u8 }
+        .Ok(tag) => {
+            let next = start_quiet("\"$me\" --settle")
+            if next != 0 { let _ = Programs.wait(next, 60000u32); let _ = Programs.close(next) }
+            say(to, tag)
+            RESTART
+        }
+    }
+}
+
+test "versions compare by number, and words are none" {
+    assert newer("v1.10.0", "1.9.9") && newer("2", "1.9") && !newer("v1.0.0", "1.0.0") && !newer("0.9.9", "1.0.0")
+    assert !newer("nightly", "1.0.0") && version_of("1.2.3.4") is .None && version_of("") is .None
+}
+
+test "the newest release with the program counts, drafts do not" {
+    let have = "\"assets\":[{\"name\":\"BloodBlender.exe\",\"size\":3,\"digest\":\"sha256:ab\",\"browser_download_url\":\"x\",\"id\":9}]"
+    let list = std.json.decode<Vec<Release>>("[{\"tag_name\":\"v3.0.0\",\"draft\":true,$have},{\"tag_name\":\"v2.0.0\",\"assets\":[]},{\"tag_name\":\"v1.2.0\",$have,\"body\":null},{\"tag_name\":\"v1.10.0\",$have}]") catch { _ => [] }
+    assert list.len() == 4 && newest(list) == Option<u64>.Some(3)
+    assert newest([]) is .None
+}
+
+test "the add-on's own version is read from its text" {
+    assert addon_version("bl_info = {\n    \"version\": (1, 2, 30),\n}") == "1.2.30"
+    assert addon_version("nothing") == "" && addon_version("\"version\": (x)") == ""
+}
+
+test "the files inside come out as they went in, and a cut end is left out" {
+    let b: Vec<u8> = [2u8, 0, 0, 0, 97, 98, 3, 0, 0, 0, 7, 8, 9, 1, 0, 0, 0, 99, 0, 0, 0, 0]
+    let out = unpacked(b)
+    assert out.len() == 2 && out[0].0 == "ab" && out[0].1 == [7u8, 8, 9] && out[1].0 == "c" && out[1].1.len() == 0
+    assert unpacked(b[0..12]).len() == 0
+}
+
+test "a patch makes the new file, and not from another old one" {
+    let old: Vec<u8> = []
+    let x: u32 = 1
+    for i in 0..300000u64 { x = x.wrapping_mul(1664525u32).wrapping_add(1013904223u32); old.push((x >> 24u32).to_u8()) }
+    let new_ = old.clone()
+    new_[1000] = 1u8
+    new_[299000] = 2u8
+    new_.push(3u8)
+    let patch = std.compress.zstd.compress_with_dict(new_, std.compress.zstd.Dict.raw_content(old))
+    let made = try { patched(old, patch, new_.len())? }
+    assert made is .Ok(b) && b == new_
+}

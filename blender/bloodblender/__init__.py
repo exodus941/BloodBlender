@@ -11,6 +11,7 @@ import json
 import math
 import os
 import queue
+import re
 import select
 import shutil
 import socket
@@ -38,7 +39,7 @@ bl_info = {
     "name": "BloodBlender",
     "description": "Ray traced preview beside Blender, with .blood, video and EXE export",
     "author": "BloodBlender",
-    "version": (0, 1, 0),
+    "version": (1, 0, 0),
     "blender": (4, 2, 0),
     "location": "View3D > Sidebar > Blood",
     "category": "3D View",
@@ -752,7 +753,7 @@ def settings(o):
             if where and i != "use_dof" and not d.dof.use_dof:
                 continue
             v = getattr(owner, i)
-            row = {"id": where + i, "label": p.name, "kind": p.type, "value": 0.0, "low": 0.0, "high": 1.0, "items": []}
+            row = {"id": where + i, "label": p.name if "_" not in p.name else p.name.replace("_", " ").capitalize(), "round": p.unit == "ROTATION", "kind": p.type, "value": 0.0, "low": 0.0, "high": 1.0, "items": []}
             if p.type == "ENUM":
                 row["items"] = [e.name for e in p.enum_items]
                 row["value"] = float(next((k for k, e in enumerate(p.enum_items) if e.identifier == v), 0))
@@ -1310,14 +1311,45 @@ class Placement(ctypes.Structure):
     _fields_ = [("length", ctypes.c_uint), ("flags", ctypes.c_uint), ("show", ctypes.c_uint), ("least", ctypes.c_long * 2), ("most", ctypes.c_long * 2), ("normal", ctypes.c_long * 4)]
 
 
+# What the preview ends with when it wants to be started again, after an update.
+RESTART = 20
+
+
 def place_file():
     return os.path.join(bpy.utils.user_resource("CONFIG", create=True), "bloodblender_window.json")
 
 
+def version_on_disk():
+    """The version of the add-on's file, which an update may have changed under Blender."""
+    try:
+        with open(os.path.join(HERE, "__init__.py"), encoding="utf-8") as f:
+            found = re.search(r'"version": \((\d+), (\d+), (\d+)\)', f.read())
+    except OSError:
+        return bl_info["version"]
+    return tuple(int(x) for x in found.groups()) if found else bl_info["version"]
+
+
+def renew(reopen):
+    """Takes up the add-on's new files without a restart of Blender."""
+    me = sys.modules[__name__]
+    me.unregister()
+    importlib.reload(me)
+    me.register()
+    if reopen:
+        bpy.ops.blood.preview()
+
+
 def remember(last=[None]):
-    """Keeps where the user has the preview, so that it opens there again."""
+    """Keeps where the user has the preview, so that it opens there again. Takes up an update once it is closed."""
     running = BLOOD_OT_preview.running
     if running is None or running.poll() is not None:
+        reopen = running is not None and running.poll() == RESTART
+        BLOOD_OT_preview.running = None
+        if version_on_disk() != bl_info["version"]:
+            bpy.app.timers.register(lambda: renew(reopen))
+            return None
+        if reopen:
+            bpy.ops.blood.preview()
         return 1.0
     user = ctypes.windll.user32
     h = next((h for h in windows_of(running.pid) if user.IsWindowVisible(ctypes.c_void_p(h)) and not user.IsIconic(ctypes.c_void_p(h))), None)
@@ -1430,6 +1462,8 @@ def register():
     global link, drawn, desk
     bpy.utils.register_class(BLOOD_OT_preview)
     bpy.utils.register_class(BLOOD_PT_link)
+    if bpy.app.background:  # A Blender without a window has no one to show a preview to.
+        return
     bpy.app.handlers.depsgraph_update_post.append(changed)
     bpy.app.handlers.load_post.append(loaded)
     bpy.app.handlers.undo_post.append(stepped)
@@ -1445,6 +1479,10 @@ def register():
 
 def unregister():
     global link, baker, desk
+    if bpy.app.background:
+        bpy.utils.unregister_class(BLOOD_PT_link)
+        bpy.utils.unregister_class(BLOOD_OT_preview)
+        return
     # An updated add-on must not find the old one still at work.
     if bpy.app.timers.is_registered(tick):
         bpy.app.timers.unregister(tick)

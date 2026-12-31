@@ -1,4 +1,4 @@
-"""python stamp.py program.exe: puts icon.ico into a Windows program. Copies of it, exported EXEs too, keep it."""
+"""python stamp.py program.exe: puts icon.ico and the Blender add-on into a Windows program. Copies of it keep both."""
 import ctypes, pathlib, struct, sys
 from ctypes import wintypes as w
 k = ctypes.WinDLL('kernel32', use_last_error=True)
@@ -9,10 +9,16 @@ ico = (pathlib.Path(__file__).resolve().parent / 'icon.ico').read_bytes()
 n = struct.unpack_from('<HHH', ico)[2]
 h = k.BeginUpdateResourceW(sys.argv[1], False)
 if not h: sys.exit(f'cannot open it: {ctypes.get_last_error()}')
+# The add-on's files, each name and content behind its length. `carried` in update.blood reads them.
+addon, parts = pathlib.Path(__file__).resolve().parents[2] / 'blender' / 'bloodblender', b''
+for name in ('ai.py', 'bake.py', 'NOTICES.txt', '__init__.py'):
+    data = (addon / name).read_bytes()
+    parts += struct.pack('<I', len(name)) + name.encode() + struct.pack('<I', len(data)) + data
+if not k.UpdateResourceW(h, 10, 100, 1033, parts, len(parts)): sys.exit(f'add-on: {ctypes.get_last_error()}')
 group = struct.pack('<HHH', 0, 1, n)
 for i in range(n):
     size, at = struct.unpack_from('<II', ico, 6 + i * 16 + 8)
     group += ico[6 + i * 16:6 + i * 16 + 8] + struct.pack('<IH', size, i + 1)
     if not k.UpdateResourceW(h, 3, i + 1, 1033, ico[at:at + size], size): sys.exit(f'icon {i}: {ctypes.get_last_error()}')
 if not k.UpdateResourceW(h, 14, 1, 1033, group, len(group)) or not k.EndUpdateResourceW(h, False): sys.exit(f'not written: {ctypes.get_last_error()}')
-print('stamped', n, 'sizes')
+print('stamped', n, 'sizes and', len(parts), 'bytes of add-on')

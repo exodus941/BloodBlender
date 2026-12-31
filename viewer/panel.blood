@@ -61,6 +61,10 @@ pub enum Job { None, Code, Program, Film, Still, Stop }
 @derive(Copy, Eq)
 pub enum Drawer { Shut, Settings, Export }
 
+/// What the window asks of a copy of itself, or of the loop.
+@derive(Copy, Eq)
+pub enum Ask { None, Update, Install(u64), Renew(bool), Restart }
+
 @derive(Copy, Eq)
 pub enum Msg {
     Grab(f32, f32, bool), Drag(f32, f32, bool), Let, Zoom(f32)
@@ -68,6 +72,7 @@ pub enum Msg {
     Frame, Do(Job), Open(Drawer), Bar, Play, Seek(f32)
     AddCamera, AddLight(u64), SetLamp(u64, f32), Studio, Focus(bool), SeatLens(f32), Side(u64, u32), Shape(u32), Set(u64, f32), Hands(bool)
     Tool(u32), Master(u32), Back, Again, Escape, Hush(u64)
+    Ask(Ask), Tab(u64)
 }
 
 /// Everything the window draws from.
@@ -77,9 +82,23 @@ pub struct Look {
     pub high: f32 = 800.0
     /// The shape of what is shown, if it is not the window's: a video being rendered.
     pub shape: f32 = 0.0
+    /// The Blenders on this computer, and what came of installing the add-on.
+    pub homes: Vec<Home> = []
+    pub told: str = ""
+    /// How the search for updates stands, the version that waits for a restart, and whether it looks by itself.
+    pub news: str = ""
+    pub ready: str = ""
+    pub renews: bool = true
+    pub ask: Ask = .None
+    pub busy: bool = false
+    /// Nothing has come from Blender yet.
+    pub empty: bool = true
     /// A packaged scene has no Blender and no drawer.
     pub alone: bool = false
     pub drawer: Drawer = .Shut
+    /// The settings on show: a place in `TABS`.
+    pub tab: u64 = 0
+    pub skin: u64 = 0
     pub bar: bool = true
     /// The view was set beforehand, by a rehearsal.
     pub fixed: bool = false
@@ -326,6 +345,7 @@ priv fn stage(s: Look, mut v: ui.View<Msg>) {
             let (w, h) = s.picture_size()
             v.image("picture", ui.Size { w, h }, ui.ImageId.external(ui.ExternalSlot { raw: SLOT }))
         }
+        if s.empty && !s.connected && !s.alone { welcome(s, mut v) }
         if s.hands() && s.place is .Some(m) {
             v.canvas("handles", ui.Size { w: s.wide, h: s.high }) { mut c, _ => s.pane().handles(m, s.tool, if s.grip > 0u32 { s.grip } else { s.near }, mut c) }
         }
@@ -338,6 +358,42 @@ priv fn stage(s: Look, mut v: ui.View<Msg>) {
         .Wheel { dy, .. } => .Send(Msg.Zoom(dy))
         _ => .Pass
     })
+}
+
+/// What to do while no Blender is linked.
+priv fn welcome(s: Look, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let card = v.style(ui.Style { bg: .Some(t.surface), radius: 8.0, pad: ui.Insets.xy(24.0, 24.0) })
+    v.col("welcome", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        v.col("card", ui.Box { style: card, w: .Fixed { pt: INNER + 48.0 }, gap: 16.0 }) { mut v => homes(s, mut v) }
+    }
+}
+
+/// The Blenders on this computer, each with what can be done about the add-on.
+priv fn homes(s: Look, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let (muted, bright) = (ink(mut v, 12.0, 0u8, t.muted), ink(mut v, 12.0, 0u8, t.text))
+    heading(mut v, "Blender add-on")
+    if s.homes.len() == 0 { v.text_box("none", "No Blender 4.2 or later was found. In Blender: Preferences, Add-ons, Install from Disk, BloodBlender-addon.zip", .Fill, .Hug, muted) }
+    for i in 0..s.homes.len() {
+        let h = s.homes[i]
+        v.row("home$i", ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, gap: 8.0, align: .Center }) { mut v =>
+            v.text("name", "Blender ${h.version}", bright)
+            v.text_box("have", if h.have == "" { "" } else { h.have }, .Fill, .Hug, muted)
+            if h.have != "" && !newer(VERSION, h.have) { v.text("done", "Installed", muted) } else if !s.busy { press(mut v, "put", if h.have == "" { "Install" } else { "Update" }, ICON_DOWNLOAD, false, .Hug, Msg.Ask(.Install(i))) }
+        }
+    }
+    if s.told != "" { v.text_box("told", s.told, .Fill, .Hug, muted) }
+}
+
+priv fn updates(s: Look, mut v: ui.View<Msg>) {
+    let muted = ink(mut v, 12.0, 0u8, ui.Theme.dark().muted)
+    v.col("updates", ui.Box { gap: 12.0 }) { mut v =>
+        heading(mut v, "BloodBlender $VERSION")
+        if s.news != "" { v.text_box("news", s.news, .Fill, .Hug, muted) }
+        if s.ready != "" { press(mut v, "restart", "Restart to update", ICON_REFRESH, true, .Fill, Msg.Ask(.Restart)) } else if !s.busy { press(mut v, "look", "Look for updates", ICON_REFRESH, false, .Fill, Msg.Ask(.Update)) }
+        ui.kit.checkbox(mut v, "renews", "Update by itself", if s.renews { .Checked } else { .Unchecked }, Msg.Ask(.Renew(!s.renews)), .Dark)
+    }
 }
 
 /// A lamp that says what is linked, lit if it is.
@@ -368,6 +424,7 @@ priv fn top_bar(s: Look, mut v: ui.View<Msg>) {
             small(mut v, "back", "Undo", ICON_ARROW_BACK_UP, Msg.Back)
             small(mut v, "again", "Redo", ICON_ARROW_FORWARD_UP, Msg.Again)
         }
+        if s.ready != "" { press(mut v, "restart", "Restart to update", ICON_REFRESH, false, .Hug, Msg.Ask(.Restart)) }
         press(mut v, "settings", "Settings", ICON_ADJUSTMENTS_HORIZONTAL, false, .Hug, Msg.Open(if s.drawer is .Settings { .Shut } else { .Settings }))
         press(mut v, "export", "Export", ICON_FILE_EXPORT, true, .Hug, Msg.Open(if s.drawer is .Export { .Shut } else { .Export }))
     }
@@ -376,16 +433,135 @@ priv fn top_bar(s: Look, mut v: ui.View<Msg>) {
 priv fn drawer(s: Look, mut v: ui.View<Msg>) {
     let t = ui.Theme.dark()
     let side = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.xy(PAD, PAD) })
-    v.scroll("drawer", ui.Box { style: side, w: .Fixed { pt: PANEL }, h: .Fill, gap: 24.0 }) { mut v =>
-        if s.drawer is .Settings { settings(s, mut v) } else { exports(s, mut v) }
+    if s.drawer is .Settings {
+        let back = v.style(ui.Style { bg: .Some(t.surface) })
+        v.col("settings", ui.Box { style: back, w: .Fixed { pt: PANEL }, h: .Fill }) { mut v =>
+            tab_strip(s, mut v)
+            // A tab fits a window of the usual height. Only a smaller one scrolls.
+            v.scroll("tab${s.shown_tab()}", ui.Box { style: side, w: .Fill, h: .Fill, gap: 24.0 }) { mut v => settings(s, mut v) }
+        }
+        return
+    }
+    v.scroll("drawer", ui.Box { style: side, w: .Fixed { pt: PANEL }, h: .Fill, gap: 24.0 }) { mut v => exports(s, mut v) }
+}
+
+priv const TABS: [str; 15] = ["View", "Look", "Frame", "Cameras", "Lens", "Sensor", "Focus", "Guides", "Display", "Lights", "Power", "Shape", "Influence", "Shadow", "App"]
+priv const TAB_LENS: u64 = 4
+priv const TAB_LIGHTS: u64 = 9
+priv const TAB_APP: u64 = 14
+/// The least a tab is wide, which the longest name fits.
+priv const TAB_WIDE: f32 = 64.0
+
+/// The tab that one of Blender's settings is under. One that a later Blender adds goes with the lens or the power.
+pub fn tab_of(id: str, lamp: bool) -> u64 {
+    if lamp {
+        if id.contains("factor") || id.contains("distance") && !id.contains("shadow") { return 12 }
+        if id == "shadow_soft_size" { return 11 }
+        if id.contains("shadow") || id == "use_absolute_resolution" { return 13 }
+        if id == "shape" || id == "spread" || id == "angle" || id == "use_square" || id == "show_cone" || id == "use_soft_falloff" || id.starts_with("size") || id.starts_with("spot") { return 11 }
+        return 10
+    }
+    if id.starts_with("dof.") { return 6 }
+    if id.starts_with("show_composition") { return 7 }
+    if id.starts_with("show_") || id.starts_with("passepartout") || id == "display_size" { return 8 }
+    if id.starts_with("sensor") || id.starts_with("shift") || id.starts_with("clip") { return 5 }
+    TAB_LENS
+}
+
+/// Whether there is anything under a tab now: a camera's five while one is looked through, a light's four while one is
+/// selected.
+priv fn Look.has_tab(s: Look, i: u64) -> bool {
+    if i >= TAB_LENS && i < TAB_LIGHTS { return s.connected && s.master != 0u32 && s.knobs.eye == 2u32 && s.settings.len() > 0 }
+    if i > TAB_LIGHTS && i < TAB_APP { return s.connected && s.master != 0u32 && s.lamp.len() > 0 }
+    true
+}
+
+/// The tab on show. One that has gone gives way to the list it belongs to.
+pub fn Look.shown_tab(s: Look) -> u64 { if s.has_tab(s.tab) { s.tab } else if s.tab > TAB_LIGHTS { TAB_LIGHTS } else { 3 } }
+
+/// The tabs, in as many rows as the width needs, with the rows about as long as each other.
+priv fn tab_strip(s: Look, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let tabs: Vec<u64> = []
+    for i in 0..TABS.len { if s.has_tab(i) { tabs.push(i) } }
+    let most_ = most_u64((PANEL / (TAB_WIDE + 4.0)).to_u64(), 1)
+    let rows = (tabs.len() + most_ - 1) / most_
+    let gap: f32 = [1.0f32, 4.0, 2.0][s.skin]
+    let around = v.style(ui.Style { bg: .Some(t.bg), pad: [ui.Insets { bottom: 1.0 }, ui.Insets.xy(PAD, 12.0), ui.Insets.xy(8.0, 8.0)][s.skin] })
+    v.col("rows", ui.Box { style: around, w: .Fill, gap }) { mut v =>
+        let at: u64 = 0
+        for r in 0..rows {
+            // The first rows take what does not divide evenly.
+            let n = tabs.len() / rows + if r < tabs.len() % rows { 1 } else { 0 }
+            // Whole widths, as a divider that falls between two pixels does not show.
+            let room = PANEL - [0.0f32, PAD * 2.0, 16.0][s.skin] - gap * (n - 1).to_f32()
+            let (each, left) = (room.to_u64() / n, room.to_u64() % n)
+            v.row("row$r", ui.Box { w: .Fill, gap }) { mut v =>
+                for c in 0..n {
+                    let i = tabs[at + c]
+                    let on_ = i == s.shown_tab()
+                    let fill = if s.skin == 0 { if on_ { t.surface } else { ui.Color.from_rgb(0x222226u32, 1.0) } } else if s.skin == 1 { if on_ { t.accent } else { t.border } } else if on_ { ui.Color.from_rgb(0x3a3a40u32, 1.0) } else { t.surface }
+                    let high: f32 = if s.skin == 0 { 30.0 } else { 28.0 }
+                    let st = v.style(ui.Style {
+                        bg: .Some(fill), hover_bg: if on_ { .None } else { .Some(ui.Color.from_rgb(0x3f3f46u32, 1.0)) }
+                        radius: [0.0f32, 6.0, 4.0][s.skin], text_align: .Some(.Center), pad: ui.Insets.xy(4.0, high / 2.0 - 8.0)
+                        font: ui.Font.sized(12.0, 0u8), color: .Some(if on_ { t.text } else { t.muted })
+                    })
+                    let mark = v.style(ui.Style { bg: .Some(if on_ { t.accent } else { fill }) })
+                    v.col("cell$i", ui.Box { w: .Fixed { pt: (each + if c < left { 1 } else { 0 }).to_f32() } }) { mut v =>
+                        if s.skin == 0 { v.rect("mark", ui.Box { style: mark, w: .Fill, h: .Fixed { pt: 2.0 } }) }
+                        v.button_box("tab$i", TABS[i], .Fill, .Fixed { pt: high }, st, Msg.Tab(i))
+                        v.describe(if on_ { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+                    }
+                }
+            }
+            at += n
+        }
     }
 }
 
+/// Why a tab about Blender's own things has nothing to set right now, if so.
+priv fn out_of_hand(s: Look, mut v: ui.View<Msg>) -> bool {
+    if s.connected && s.master != 0u32 { return false }
+    let muted = ink(mut v, 12.0, 0u8, ui.Theme.dark().muted)
+    v.text_box("why", if s.connected { "Blender leads. Set the switch at the bottom to Both to change things from here." } else { "These belong to Blender. Link one to change them from here." }, .Fill, .Hug, muted)
+    true
+}
+
 priv fn settings(s: Look, mut v: ui.View<Msg>) {
+    let tab = s.shown_tab()
+    if tab == 2 { if !out_of_hand(s, mut v) { frame_settings(s, mut v) }; return }
+    if tab == 3 {
+        v.col("list", ui.Box { gap: 12.0 }) { mut v =>
+            heading(mut v, "Cameras")
+            camera_list(s, mut v)
+            if s.connected { press(mut v, "add", "Add camera here", ICON_VIDEO, false, .Fill, Msg.AddCamera) }
+        }
+        return
+    }
+    if tab >= TAB_LENS && tab < TAB_LIGHTS { camera_settings(s, tab, mut v); return }
+    if tab == TAB_LIGHTS { if !out_of_hand(s, mut v) { light_settings(s, mut v) }; return }
+    if tab > TAB_LIGHTS && tab < TAB_APP {
+        v.col("light", ui.Box { gap: 12.0 }) { mut v => heading(mut v, s.picked); setting_rows(mut v, s.lamp, true, tab) }
+        return
+    }
+    if tab == TAB_APP {
+        v.col("homes", ui.Box { gap: 12.0 }) { mut v => homes(s, mut v) }
+        updates(s, mut v)
+        return
+    }
+    if tab == 1 {
+        v.col("look", ui.Box { gap: 12.0 }) { mut v =>
+            heading(mut v, "Look")
+            dial(mut v, s, "sky", "Sky", .Sky, 0.0, 4.0, "")
+            dial(mut v, s, "exposure", "Exposure", .Exposure, -5.0, 5.0, " EV")
+            choice(mut v, "tone", "Tone", ["Filmic", "Neutral", "Plain"], s.knobs.tone, INNER, |i| Msg.Tone(i.to_u32()))
+        }
+        return
+    }
     v.col("view", ui.Box { gap: 12.0 }) { mut v =>
         heading(mut v, "Preview")
         choice(mut v, "eye", "Look through", ["Free", "3D view", "Camera"], s.knobs.eye, INNER, |i| Msg.Eye(i.to_u32()))
-        if s.knobs.eye == 2u32 { camera_list(s, mut v) }
         if s.connected {
             if s.knobs.eye != 0u32 { ui.kit.checkbox(mut v, "moves", if s.knobs.eye == 2u32 { "Dragging moves the camera" } else { "Dragging turns Blender's view" }, if s.moves { .Checked } else { .Unchecked }, Msg.Hands(!s.moves), .Dark) }
             if s.knobs.eye == 1u32 && s.master != 0u32 {
@@ -398,21 +574,11 @@ priv fn settings(s: Look, mut v: ui.View<Msg>) {
                     ui.kit.slider(mut v, "slide", "Focal length", s.seat_lens, ui.kit.SliderSpec { min: 1.0, max: 250.0, step: 1.0, width: INNER }, .Dark, |x| Msg.SeatLens(x))
                 }
             }
-            press(mut v, "add", "Add camera here", ICON_VIDEO, false, .Fill, Msg.AddCamera)
         }
         choice(mut v, "quality", "Quality", ["Fast", "Balanced", "Full"], s.knobs.quality, INNER, |i| Msg.Quality(i.to_u32()))
         // Every pixel drawn leaves nothing to enlarge.
         if s.knobs.quality != 2u32 { choice(mut v, "enlarge", "Upscaler", ["Built-in", "FSR 3"], s.knobs.enlarge, INNER, |i| Msg.Enlarge(i.to_u32())) }
         press(mut v, "frame", "Show everything", ICON_FOCUS, false, .Fill, Msg.Frame)
-    }
-    if s.connected && s.master != 0u32 { frame_settings(s, mut v) }
-    if s.connected && s.knobs.eye == 2u32 && s.settings.len() > 0 && s.master != 0u32 { camera_settings(s, mut v) }
-    if s.connected && s.master != 0u32 { light_settings(s, mut v) }
-    v.col("look", ui.Box { gap: 12.0 }) { mut v =>
-        heading(mut v, "Look")
-        dial(mut v, s, "sky", "Sky", .Sky, 0.0, 4.0, "")
-        dial(mut v, s, "exposure", "Exposure", .Exposure, -5.0, 5.0, " EV")
-        choice(mut v, "tone", "Tone", ["Filmic", "Neutral", "Plain"], s.knobs.tone, INNER, |i| Msg.Tone(i.to_u32()))
     }
 }
 
@@ -444,14 +610,16 @@ priv fn frame_settings(s: Look, mut v: ui.View<Msg>) {
 }
 
 /// Blender's own settings of the camera in use, whatever they are.
-priv fn camera_settings(s: Look, mut v: ui.View<Msg>) {
+priv fn camera_settings(s: Look, tab: u64, mut v: ui.View<Msg>) {
     let muted = ink(mut v, 12.0, 0u8, ui.Theme.dark().muted)
     v.col("camera", ui.Box { gap: 12.0 }) { mut v =>
         heading(mut v, s.active)
-        v.text_box("focus", if s.focus == "" { "Focuses at a distance" } else { "Focuses on ${s.focus}" }, .Fill, .Hug, muted)
-        if s.focus != "" { press(mut v, "unfocus", "Focus at a distance", ICON_X, false, .Fill, Msg.Focus(false)) }
-        else if s.picked != "" && s.picked != s.active { press(mut v, "refocus", "Focus on ${s.picked}", ICON_FOCUS, false, .Fill, Msg.Focus(true)) }
-        setting_rows(mut v, s.settings, false)
+        if tab == 6 {
+            v.text_box("focus", if s.focus == "" { "Focuses at a distance" } else { "Focuses on ${s.focus}" }, .Fill, .Hug, muted)
+            if s.focus != "" { press(mut v, "unfocus", "Focus at a distance", ICON_X, false, .Fill, Msg.Focus(false)) }
+            else if s.picked != "" && s.picked != s.active { press(mut v, "refocus", "Focus on ${s.picked}", ICON_FOCUS, false, .Fill, Msg.Focus(true)) }
+        }
+        setting_rows(mut v, s.settings, false, tab)
     }
 }
 
@@ -467,22 +635,19 @@ priv fn light_settings(s: Look, mut v: ui.View<Msg>) {
             }
         }
         press(mut v, "studio", "Add studio lights", ICON_BULB, false, .Fill, Msg.Studio)
-        if s.lamp.len() > 0 {
-            heading(mut v, s.picked)
-            setting_rows(mut v, s.lamp, true)
-        }
     }
 }
 
 priv fn turn_to(lamp: bool, i: u64, x: f32) -> Msg { if lamp { Msg.SetLamp(i, x) } else { Msg.Set(i, x) } }
 
 /// A control for each setting, whatever it is.
-priv fn setting_rows(mut v: ui.View<Msg>, list: Vec<Setting>, lamp: bool) {
+priv fn setting_rows(mut v: ui.View<Msg>, list: Vec<Setting>, lamp: bool, tab: u64) {
     let t = ui.Theme.dark()
     let (muted, bright) = (ink(mut v, 12.0, 0u8, t.muted), ink(mut v, 12.0, 0u8, t.text))
     {
         for i in 0..list.len() {
             let x = list[i]
+            if tab_of(x.id, lamp) != tab { continue }
             let key = "set$i"
             if x.kind == "BOOLEAN" { ui.kit.checkbox(mut v, key, x.label, if x.value > 0.5 { .Checked } else { .Unchecked }, turn_to(lamp, i, 1.0 - x.value), .Dark); continue }
             if x.kind == "ENUM" {
@@ -500,7 +665,7 @@ priv fn setting_rows(mut v: ui.View<Msg>, list: Vec<Setting>, lamp: bool) {
             v.col(key, ui.Box { gap: 4.0 }) { mut v =>
                 v.row("words", ui.Box { justify: .SpaceBetween }) { mut v =>
                     v.text("name", x.label, muted)
-                    v.text("value", if x.kind == "INT" { "${std.f32.round(x.value).to_i64()}" } else { fine(x.value) }, bright)
+                    v.text("value", if x.kind == "INT" { "${std.f32.round(x.value).to_i64()}" } else if x.round { "${figure(x.value * 57.29578)}°" } else { fine(x.value) }, bright)
                 }
                 ui.kit.slider(mut v, "slide", x.label, at, ui.kit.SliderSpec { min: low, max: high, step: if x.kind == "INT" { 1.0 } else { (high - low) / 400.0 }, width: INNER }, .Dark, |q| turn_to(lamp, i, if wide { std.f32.pow(10.0, q) } else { q }))
             }
@@ -649,6 +814,8 @@ priv fn play_bar(s: Look, mut v: ui.View<Msg>) {
 
 pub fn on(mut s: Look, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
     match msg {
+        .Ask(a) => s.ask = a
+        .Tab(i) => s.tab = i
         .Grab(x, y, slide) => {
             s.x = x
             s.y = y
@@ -802,6 +969,16 @@ priv fn Look.take_over(mut s: Look) {
     s.knobs.eye = 0
     s.knobs.lens = most(12.0, least(200.0, 18.0 / most(s.shot.half * most(s.wide / s.high, 1.0), 0.0001)))
     s.knobs.set_orbit(orbit_from(s.shot))
+}
+
+test "each setting has one tab, and a tab that goes leaves its list" {
+    assert tab_of("lens", false) == TAB_LENS && tab_of("dof.use_dof", false) == 6 && tab_of("show_name", false) == 8 && tab_of("show_composition_thirds", false) == 7
+    assert tab_of("energy", true) == 10 && tab_of("shadow_soft_size", true) == 11 && tab_of("shadow_cascade_max_distance", true) == 13 && tab_of("cutoff_distance", true) == 12
+    let s = Look { connected: true }
+    let _ = on(mut s, Msg.Tab(10), ui.Cmds.new())
+    assert s.shown_tab() == TAB_LIGHTS
+    s.lamp = [Setting { id: "energy" }]
+    assert s.shown_tab() == 10
 }
 
 test "a drag turns the camera, and takes it from Blender where it stood" {

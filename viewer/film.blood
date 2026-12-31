@@ -21,6 +21,20 @@ pub fn keep_hooks_out() needs { Programs } {
     let _ = Programs.guard(8i32, [1u32], 4)
 }
 
+/// Starts a program without a window. The answer is its handle, or 0.
+pub fn start_quiet(line: str) -> u64 needs { Programs } {
+    let command = std.sys.utf8_to_utf16_nul(line)
+    // `STARTUPINFOW` is 104 bytes that start with their own number; `PROCESS_INFORMATION` is two handles and two ids.
+    let startup: Vec<u8> = Vec.filled(104, 0u8)
+    startup[0] = 104u8
+    let info: Vec<u8> = Vec.filled(24, 0u8)
+    // `CREATE_NO_WINDOW`
+    if Programs.create(0, mut command, 0, 0, 0i32, 0x08000000u32, 0, 0, mut startup, mut info) == 0i32 { return 0 }
+    let handles = bgpu.to_u64s(info[0..16])
+    let _ = Programs.close(handles[1])
+    handles[0]
+}
+
 /// Starts this program again without the guard, for a graphics driver that the guard keeps out.
 pub fn start_unguarded(program: str, args: Vec<str>) -> bool needs { Programs } {
     let line = "\"$program\" --unguarded"
@@ -75,17 +89,8 @@ pub fn Pipe.start(mut p: Pipe, ffmpeg: str, codec: u32, wide: u64, high: u64, fp
     let _ = try { std.sys.Net.set_nonblocking(fd, true)? }
     p.listener.push(move fd)
     if port == 0u16 { return false }
-    let command = std.sys.utf8_to_utf16_nul(film_command(ffmpeg, port, codec, wide, high, fps, sound, seconds, to))
-    // `STARTUPINFOW` is 104 bytes that start with their own number; `PROCESS_INFORMATION` is two handles and two ids.
-    let startup: Vec<u8> = Vec.filled(104, 0u8)
-    startup[0] = 104u8
-    let info: Vec<u8> = Vec.filled(24, 0u8)
-    // `CREATE_NO_WINDOW`
-    if Programs.create(0, mut command, 0, 0, 0i32, 0x08000000u32, 0, 0, mut startup, mut info) == 0i32 { return false }
-    let handles = bgpu.to_u64s(info)
-    let _ = Programs.close(handles[1])
-    p.process = handles[0]
-    true
+    p.process = start_quiet(film_command(ffmpeg, port, codec, wide, high, fps, sound, seconds, to))
+    p.process != 0
 }
 
 /// Whether ffmpeg has rung back yet.

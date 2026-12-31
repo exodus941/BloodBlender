@@ -8,6 +8,8 @@
 /// `BloodBlender.exe --windowed copy.exe` writes a copy of itself that opens no console, to ship.
 /// `BloodBlender.exe --film scene.bb01 name.mp4 [settings.json]` renders the video, and `--still scene.bb01 name.png
 /// [settings.json]` a picture.
+/// `BloodBlender.exe --update say.txt` swaps in a newer version, `--settle` renews the add-on beside it and in Blender,
+/// and `--install 5.3 say.txt` puts the add-on into that Blender. The window starts these by itself, unseen.
 namespace bloodblender
 
 priv fn number(args: Vec<str>, i: u64, other: u64) -> u64 {
@@ -16,8 +18,15 @@ priv fn number(args: Vec<str>, i: u64, other: u64) -> u64 {
 }
 
 pub fn main() -> u8 {
-    provide { std.Unsafe } { provide { bgpu.Gpu, std.Log.Null, ui.WindowHost, OwnFile, Programs, std.sys.Host } {
+    provide { std.Unsafe } { provide { bgpu.Gpu, std.Log.Null, ui.WindowHost, OwnFile, Programs, Web, Around, std.sys.Host } {
         let args = std.os.args()
+        if args.len() >= 2 && args[0] == "--update" { return update(args[1]) }
+        if args.len() >= 1 && args[0] == "--settle" { return if settle() { 0u8 } else { 1u8 } }
+        if args.len() >= 3 && args[0] == "--install" {
+            let (well, words) = install(args[1])
+            let _ = try { std.sys.Fs.write(args[2], std.bytes.of_str(words))? }
+            return if well { 0u8 } else { 1u8 }
+        }
         if args.len() > 0 && args[0] == "--unguarded" {
             let rest: Vec<str> = []
             for i in 1..args.len() { rest.push(args[i].clone()) }
@@ -40,7 +49,10 @@ pub fn main() -> u8 {
         if args.len() >= 3 && args[0] == "--film" {
             return window(.Some(Rehearsal { scene: args[1].clone(), picture: args[2].clone(), wide: 960.0, high: 600.0, frames: 1000000000, settings: if args.len() > 3 { args[3].clone() } else { "" }, film: true }), false)
         }
-        let code = window(.None, args.len() > 0 && args[0] == "--beside")
+        let beside = args.len() > 0 && args[0] == "--beside"
+        let code = window(.None, beside)
+        // The add-on starts the new version itself.
+        if code == RESTART && !beside { let _ = Programs.close(start_quiet("\"${own_path()}\"")); return 0u8 }
         // 4 and 5 are a card that is missing or cannot trace rays. The guard may be why, once.
         if (code == 4u8 || code == 5u8) && std.os.args().len() == args.len() && start_unguarded(own_path(), args) { return 0u8 }
         code

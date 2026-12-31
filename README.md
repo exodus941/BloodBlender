@@ -1,75 +1,104 @@
+<img src="viewer/icon/icon.png" width="96" alt="">
+
 # BloodBlender
 
-A ray traced preview in a window beside Blender, with exports. Written in Blood.
+**The missing two-way bridge between Blender and [Blood](https://github.com/anomalyco/blood).**
 
-## Use
+Move something in Blender and it moves in a live, ray traced window. Move it in that window and it moves in Blender.
+People and AIs work on the same scene, with the same parts, at the same time.
 
-1. In Blender: Preferences, Add-ons, Install from Disk, `BloodBlender-addon.zip`. The program is inside it.
-2. In the 3D view's sidebar, tab Blood: **Open preview**. It opens beside Blender the first time, and after that where you last had it.
+![Blender's scene in BloodBlender's window](docs/window.png)
 
-Plasticity: connect its own bridge to Blender. Its meshes then arrive here too.
+## Why
 
-| In the preview | Does |
-|---|---|
-| Drag, right drag, wheel | Turn, slide, zoom. This takes the view over from Blender |
-| Settings, Look through | Blender's 3D view, any camera in the file, or a view of your own |
-| Settings, Quality | How large it draws before it enlarges the picture: half, two thirds, or all |
-| Settings, Upscaler | How it enlarges: AMD's FSR 3, or its own way. An EXE keeps the choice |
+An AI can write a scene in code, but code is hard to adjust by hand. A person can shape a scene in Blender, but an AI
+only gets to look at it. BloodBlender puts both on one scene:
 
-| Click a thing, drag its handles | Moves, rotates or scales it in Blender too. G, R, S and Ctrl Z work as in Blender |
-| Blender / Both / BloodBlender | Who leads. The other one follows |
-| Settings, Look through | Free is this window's own view. 3D view and Camera are shared: a drag turns or moves them in Blender |
-| Settings, Lights | Adds a point, sun, spot or area light, or the studio, in Blender. The selected light has all its settings here |
-| Settings, Frame | The picture's size and shape, in Blender too. Blender's view marks the frame in red |
+- **More control over the result, for both.** Every object, light, camera, modifier and keyframe stays a separate,
+  editable thing. Nothing arrives as one finished block that you can only take or leave.
+- **One standard format that works both ways.** An AI links over MCP and animates with Blender's own objects,
+  modifiers, nodes and keyframes. You open them in Blender like anything you made yourself, and the AI reads your
+  changes back.
+- **Your hand wins.** What you changed stays, unless you ask the AI to change it.
+- **One history.** Undo is the same undo in both windows, for your steps and for the AI's.
 
-A scene without lights gets a studio when the window links: a real sun and world in Blender, which says so.
-There is one history, Blender's: undo in either window is the same undo.
+## Install
 
-## AI
+Windows, Blender 4.2 or later, and a graphics card with hardware ray tracing and Vulkan.
 
-While the add-on is on, an AI on this computer can link over MCP:
+1. Get `BloodBlender.exe` from the [newest release](https://github.com/exodus941/BloodBlender/releases/latest) and start it.
+2. It lists the Blenders it finds. Press **Install** beside yours. Close Blender first, and it is switched on for you.
+3. In Blender's 3D view, open the sidebar, tab **Blood**, and press **Open preview**.
+
+Or by hand, in Blender: Preferences, Add-ons, Install from Disk, `BloodBlender-addon.zip`. The program is inside it.
+
+The program is not signed, so Windows may warn at the first start: More info, Run anyway.
+
+## Link an AI
+
+While the add-on is on, any AI on this computer that speaks MCP can link. For Claude Code:
 
     claude mcp add --transport http bloodblender http://127.0.0.1:9798/mcp
 
-It builds with Blender's own objects, modifiers, nodes and keyframes. It cannot run code or open files. Each change is
-one step of undo. What you changed by hand stays, unless you ask for it. The window names the AI that is linked.
+| Tool | Does |
+|---|---|
+| `read_scene` | Lists what is there, how it is animated, and what you changed by hand |
+| `find_parts` | Lists the objects, modifiers and nodes of your Blender, with every setting and its range |
+| `change` | Builds, sets and animates. All steps work or none do, and it is one step of undo |
+| `see` | Shows the AI the ray traced picture you see |
+| `undo` | Takes back the AI's last change |
+
+The AI cannot run code or open files, and only programs on this computer can link. The window shows the name of the AI
+that is linked.
+
+## Use
+
+| In the window | Does |
+|---|---|
+| Click a thing, drag its handles | Moves, rotates or scales it in Blender too. G, R, S and Ctrl Z work as in Blender |
+| Drag, right drag, wheel | Turns, slides and zooms, for Blender's view or camera too |
+| Blender / Both / BloodBlender | Sets who leads. The other one follows |
+| Settings, View | Looks through Blender's 3D view, any camera, or a view of your own |
+| Settings, Frame | Sets the picture's size and shape, in Blender too. Blender's view marks the frame in red |
+| Settings, Cameras and Lights | Adds them in Blender. The one in use gets tabs with all its Blender settings |
+
+A scene without lights gets a studio: a real sun and world in Blender, which says so. A notice shows when something
+can only cross one way.
 
 | Export | Gives |
 |---|---|
-| Picture | A PNG of what is shown, 16 bits a colour, in Blender's size or up to 8K |
-| Video | The timeline as H.264, H.265 or ProRes 422 HQ. Needs ffmpeg installed, or beside the program |
+| Picture | A PNG with 16 bits a colour, in Blender's size or up to 8K |
+| Video | The timeline as H.264, H.265 or ProRes 422 HQ, with sound. Needs ffmpeg installed, or beside the program |
 | Playable EXE | The scene with its timeline and cameras, in one file |
-| Blood scene | The scene as code, with its models in a GLB beside it |
+| Blood scene | The scene as Blood code, with its models in a GLB beside it |
 
-Exports go to `Documents\BloodBlender`. Nothing there is written over. "Blender's active camera" follows
-cuts made with timeline markers.
+Exports go to `Documents\BloodBlender`. Nothing there is written over.
 
-An EXE enlarges a smaller picture and draws pictures in between by itself, as much as the card needs.
+Plasticity: connect its own bridge to Blender. Its meshes then arrive here too.
+
+## Updates
+
+At its start the program asks GitHub for a newer version, and sends nothing about you or your work. It downloads only
+what changed, checks it against GitHub's checksum, and renews itself and the add-on. Switch it off under Settings, App.
 
 ## Limits
 
-- Materials: Principled and Emission shaders with pictures plugged straight in show at once. Anything else, such as
-  MaterialWorks, is baked by a second Blender, unseen, once you pause. Until then a plain version stands in.
-  Clear coat and glass get one strength for each material. Baked materials do not animate.
-- Videos have the sound of the timeline: sequencer strips and speakers. EXEs are silent.
-- A `.glb` or `.blood` file holds one pose.
-- Needs a graphics card with hardware ray tracing and Vulkan.
-- RivaTuner's overlay does not show on it. The overlay lost memory with every frame, so it is kept out.
+- Principled and Emission shaders with pictures plugged straight in show at once. Other materials are baked by a second
+  Blender, unseen, once you pause. Until then a plain version stands in. Baked materials do not animate.
+- Clear coat and glass get one strength for each material.
+- Sky strength, exposure and tone, under Settings, Look, belong to this window only.
+- A `.blood` file holds one pose. Videos and EXEs hold the whole animation. EXEs are silent.
+- RivaTuner's overlay is kept out, because it lost memory with every frame.
 
 ## Build
 
-LLVM and Blood 0.0.28 on PATH, then:
-
-    blood build bloodblender.main --release -o BloodBlender.exe
-    python viewer\icon\stamp.py BloodBlender.exe
-    BloodBlender.exe --windowed blender\bloodblender\BloodBlender.exe
-
-Then zip `blender\bloodblender` for the add-on.
+LLVM, Python 3.14 and Blood 0.0.28 on PATH, then `python tools\release.py`. The program and the add-on land in
+`preview\release`.
 
 ## Licence
 
 AGPL-3.0, see `LICENSE`. An exported EXE contains this program, so it is under the AGPL too. Your models are not.
 
-`vendor/bgpu` is bgpu at e347f0c (MIT), with the change in its `CHANGES.md`. Icons are Tabler (MIT). The letters of the red frame are Five-Pixel-Font (public domain).
-`viewer/fsr_shaders.blood` is AMD's FSR 3.1 upscaler (MIT, `vendor/fsr3/LICENSE.txt`), made from FidelityFX SDK v1.1.4
-by `vendor/fsr3/build.py`.
+`vendor/bgpu` is bgpu at e347f0c (MIT), with the change in its `CHANGES.md`. Icons are Tabler (MIT). The letters of the
+red frame are Five-Pixel-Font (public domain). `viewer/fsr_shaders.blood` is AMD's FSR 3.1 upscaler (MIT,
+`vendor/fsr3/LICENSE.txt`), made from FidelityFX SDK v1.1.4 by `vendor/fsr3/build.py`.
