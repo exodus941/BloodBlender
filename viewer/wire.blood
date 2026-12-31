@@ -15,6 +15,9 @@ pub const SETTINGS: u32 = 7
 pub const MOTION: u32 = 8
 /// What is heard along the timeline, as a FLAC file.
 pub const SOUND: u32 = 9
+/// Smoke and fire as they are now, and the same for one frame of a timeline.
+pub const MIST: u32 = 11
+pub const MISTS: u32 = 12
 /// Asks Blender for its timeline, and for the scene as it stands.
 pub const RECORD: u32 = 22
 pub const AGAIN: u32 = 23
@@ -161,6 +164,11 @@ priv const LONGEST: u64 = 1500000000
 
 @derive(std.Json) pub struct Seat { pub matrix: Vec<f32> = [], pub lens: f32 = 50.0, pub distance: f32 = 5.0, pub through: bool = false, pub flat: bool = false, pub high: f32 = 0.0, pub wide: f32 = 0.0 }
 
+/// Smoke or fire. `matrix` takes its box, from 0 to 1 each way, to the world. `thick` is how much a metre of the thickest
+/// smoke stops, `color` what of that it scatters, `glow` what a metre of flame gives off in 32 steps of heat, and `lamp`
+/// what stands for all its flames: middle, radius, and strength in three colours.
+@derive(std.Json) pub struct Cloud { pub matrix: Vec<f32> = [], pub size: Vec<u32> = [], pub cell: f32 = 0.1, pub thick: f32 = 0.0, pub color: Vec<f32> = [], pub glow: Vec<f32> = [], pub lamp: Vec<f32> = [] }
+
 // ── What the window keeps ───────────────────────────────────────────────────
 
 pub struct Mesh {
@@ -189,6 +197,10 @@ pub fn Mesh.measure(mut m: Mesh) {
     }
 }
 
+/// Two bytes a cell, how thick and how hot.
+pub struct Mist { pub name: str, pub cloud: Cloud, pub cells: Vec<u8> }
+pub fn Mist.burns(m: Mist) -> bool { m.cloud.lamp.len() == 7 && m.cloud.lamp[4] + m.cloud.lamp[5] + m.cloud.lamp[6] > 0.0 }
+
 pub struct Picture { pub name: str, pub wide: u32, pub high: u32, pub rgba: Vec<u8>, pub age: u64 = 1 }
 
 pub struct Stage {
@@ -196,6 +208,10 @@ pub struct Stage {
     pub scene: Scene = Scene {}
     pub meshes: Vec<Mesh> = []
     pub pictures: Vec<Picture> = []
+    pub mists: Vec<Mist> = []
+    /// Counts changes in them. A timeline has them as messages, each with its frame.
+    pub fogs: u64 = 0
+    pub tape: Vec<(u64, Vec<u8>)> = []
     /// How often a picture was asked for.
     pub wanted: u64 = 0
     /// For videos. An EXE does not play it, so `record` leaves it out.
@@ -271,12 +287,53 @@ priv fn read_picture(b: [u8]) -> Picture fails { Bad } {
     Picture { name, wide, high, rgba: b[at + 8..b.len].to_vec() }
 }
 
+priv fn read_mist(b: [u8]) -> Mist fails { Bad } {
+    let (name, at) = name_at(b)?
+    if b.len < at + 4 { fail Bad.CutShort }
+    let from = at + 4 + u32_at(b, at).to_u64()
+    if from > b.len { fail Bad.CutShort }
+    let cloud = std.json.decode<Cloud>(text(b[at + 4..from])?) catch { _ => fail Bad.NotJson }
+    if cloud.size.len() != 3 || cloud.matrix.len() != 12 || cloud.color.len() != 3 || cloud.glow.len() != 96 { fail Bad.NotJson }
+    for n in cloud.size { if n == 0 || n > 1024 { fail Bad.TooLong } }
+    if b.len - from != cloud.size[0].to_u64() * cloud.size[1].to_u64() * cloud.size[2].to_u64() * 2 { fail Bad.CutShort }
+    Mist { name, cloud, cells: b[from..b.len].to_vec() }
+}
+
+/// Puts smoke in the place of what has its name.
+priv fn Stage.cloud(mut s: Stage, move m: Mist) {
+    s.fogs += 1
+    s.places += 1
+    for i in 0..s.mists.len() {
+        if s.mists[i].name == m.name {
+            // A fire that starts or ends is a lamp more or less.
+            if s.mists[i].burns() != m.burns() { s.looks += 1 }
+            s.mists[i] = move m
+            return
+        }
+    }
+    s.looks += 1
+    s.mists.push(move m)
+}
+
+/// The smoke of one frame of the timeline, and none of any other.
+pub fn Stage.air(mut s: Stage, frame: u64) {
+    if s.tape.len() == 0 { return }
+    let now: Vec<Mist> = []
+    for (f, b) in s.tape { if f == frame { if (try read_mist(b)) is .Ok(m) { now.push(move m) } } }
+    let same = now.len() == s.mists.len()
+    if same { for i in 0..now.len() { if now[i].burns() != s.mists[i].burns() { same = false } } }
+    if !same { s.looks += 1 }
+    s.mists = move now
+    s.fogs += 1
+    s.places += 1
+}
+
 /// Takes one message in. A kind this version does not know is skipped.
 pub fn Stage.take(mut s: Stage, kind: u32, b: [u8]) fails { Bad } {
     if kind == HELLO {
         // A new Blender starts from nothing.
         let hello = std.json.decode<Hello>(text(b)?) catch { _ => fail Bad.NotJson }
-        s = Stage { hello, shapes: s.shapes + 1, looks: s.looks + 1, paints: s.paints + 1, places: s.places + 1 }
+        s = Stage { hello, shapes: s.shapes + 1, looks: s.looks + 1, paints: s.paints + 1, places: s.places + 1, fogs: s.fogs + 1 }
     } else if kind == MESH {
         let m = read_mesh(b)?
         m.measure()
@@ -315,12 +372,27 @@ pub fn Stage.take(mut s: Stage, kind: u32, b: [u8]) fails { Bad } {
         s.pictures.push(move p)
     } else if kind == DROP {
         let gone = text(b)?
+        for i in 0..s.mists.len() {
+            if s.mists[i].name != gone { continue }
+            let last = s.mists.pop() catch { _ => return }
+            if i < s.mists.len() { s.mists[i] = move last }
+            s.fogs += 1
+            s.looks += 1
+            return
+        }
         if s.mesh(gone) is .Some(i) {
             // The last one takes its place; order means nothing here.
             let last = s.meshes.pop() catch { _ => return }
             if i < s.meshes.len() { s.meshes[i] = move last }
             s.shapes += 1
         }
+    } else if kind == MIST {
+        let m = read_mist(b)?
+        s.cloud(move m)
+    } else if kind == MISTS {
+        // The first one of a timeline has no smoke in it, and clears what the one before had.
+        if b.len < 4 { fail Bad.CutShort }
+        if b.len == 4 { s.tape = [] } else { s.tape.push((u32_at(b, 0).to_u64(), b[4..b.len].to_vec())) }
     } else if kind == WANT {
         s.wanted += 1
     } else if kind == SOUND {
@@ -385,6 +457,22 @@ pub fn Stage.record(s: Stage) -> std.bytes.Bytes {
         out.push_bytes(message(MESH, b.view_of()).view_of())
     }
     out.push_bytes(message(SCENE, std.bytes.of_str(std.json.encode(s.scene))).view_of())
+    for m in s.mists {
+        let b = std.bytes.Bytes.with_capacity(m.cells.len() + 4096)
+        let words = std.json.encode(m.cloud)
+        put_u32(mut b, m.name.len().to_u32())
+        b.push_str(m.name)
+        put_u32(mut b, words.len().to_u32())
+        b.push_str(words)
+        b.push_bytes(m.cells)
+        out.push_bytes(message(MIST, b.view_of()).view_of())
+    }
+    for (f, body) in s.tape {
+        let b = std.bytes.Bytes.with_capacity(body.len() + 4)
+        put_u32(mut b, f.to_u32())
+        b.push_bytes(body)
+        out.push_bytes(message(MISTS, b.view_of()).view_of())
+    }
     if s.motion.frames > 0 { out.push_bytes(message(MOTION, s.motion.raw).view_of()) }
     out
 }
@@ -406,8 +494,13 @@ test "a scene survives being recorded and played back" {
     s.pictures.push(Picture { name: "dot", wide: 1, high: 1, rgba: [1u8, 2, 3, 4] })
     s.scene.objects.push(Thing { name: "Star", mesh: "m:Étoile", matrix: [1.0, 0.0, 0.0, 2.5, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0], materials: [0u32] })
     s.scene.materials.push(Material { name: "Red", color: [1.0, 0.0, 0.0] })
+    let glow: Vec<f32> = Vec.filled(96, 0.5)
+    s.mists.push(Mist { name: "v:Fire", cloud: Cloud { matrix: s.scene.objects[0].matrix.clone(), size: [1u32, 1, 2], color: [0.2, 0.2, 0.2], glow, lamp: [0.0, 0.0, 1.0, 0.2, 5.0, 2.0, 1.0] }, cells: [9u8, 8, 7, 6] })
     let back = Stage {}
     back.replay(s.record().view_of())?
+    assert back.mists.len() == 1 && back.mists[0].cells == s.mists[0].cells && back.mists[0].burns()
+    back.take(DROP, std.bytes.of_str("v:Fire"))?
+    assert back.mists.len() == 0
     assert back.meshes.len() == 1 && back.meshes[0].corners == s.meshes[0].corners && back.meshes[0].name == "m:Étoile"
     assert back.pictures[0].rgba == s.pictures[0].rgba
     assert back.scene.objects[0].matrix[3] == 2.5 && back.scene.materials[0].name == "Red"

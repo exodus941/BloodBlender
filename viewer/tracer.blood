@@ -100,6 +100,8 @@ priv struct Built { name: str, age: u64, count: u64, blas: bgpu.Blas }
     mixed: bgpu.Buffer, mixed_paint: bgpu.Buffer
     kept: bgpu.Buffer, kept_paint: bgpu.Buffer, kept_guide: bgpu.Buffer
     old: bgpu.Buffer, old_paint: bgpu.Buffer
+    /// Smoke and fire in front of each pixel.
+    haze: bgpu.Buffer
 }
 
 /// Buffers that hold the scene.
@@ -121,6 +123,14 @@ pub struct Tracer {
     /// For rehearsals: how many times over the card has to do its work, as if it were that much slower.
     pub slow: u64 = 1
     priv trace: bgpu.ComputePipeline
+    priv veil: bgpu.ComputePipeline
+    /// Smoke and fire: all their cells in one texture, one on top of the other, and what is known of each.
+    priv fog: Vec<bgpu.Texture> = []
+    priv fog_size: [u64; 3] = [0, 0, 0]
+    priv mists: Vec<bgpu.Buffer> = []
+    priv fogs: u64 = 0
+    /// Whether the last picture had any, and its grain can be averaged with this one's.
+    priv misty: bool = false
     priv carry: bgpu.ComputePipeline
     priv blur: bgpu.ComputePipeline
     priv finish: bgpu.ComputePipeline
@@ -175,6 +185,8 @@ priv const CARRIED: f32 = 64.0
 /// How much of a moving picture is new each time.
 priv const NEW_PART: f32 = 0.2
 priv const PER_PIXEL: u64 = 16
+/// Smoke and fire at once.
+priv const MOST_MISTS: u64 = 16
 
 pub fn open_graphics() -> bgpu.Instance needs { Card, std.sys.Env } {
     let want = bgpu_types.InstanceDescriptor { backends: bgpu_types.Backends.VULKAN }
@@ -218,6 +230,7 @@ pub fn Tracer.new(d: bgpu.Device) -> Tracer needs { Card, std.Unsafe } {
     for _ in 0..STEPS { steps.push(d.create_buffer(size: 32, usage: small)) }
     Tracer {
         trace: d.create_compute_pipeline(label: "trace", module: trace, entry_point: "trace")
+        veil: d.create_compute_pipeline(label: "veil", module: trace, entry_point: "veil")
         carry: d.create_compute_pipeline(label: "carry", module: carry, entry_point: "carry")
         blur: d.create_compute_pipeline(label: "smooth", module: blur, entry_point: "smooth_pass")
         finish: d.create_compute_pipeline(label: "finish", module: finish, entry_point: "finish")
@@ -402,10 +415,55 @@ priv fn light_numbers(l: Light, mut out: Vec<f32>) {
     ] { out.push(x) }
 }
 
+/// Puts smoke and fire on the card. The answer is whether there is a new texture or buffer.
+priv fn Tracer.load_mists(mut t: Tracer, d: bgpu.Device, s: Stage) -> bool needs { Card } {
+    if t.fog.len() > 0 && t.fogs == s.fogs { return false }
+    t.fogs = s.fogs
+    let need: [u64; 3] = [16, 16, 16]
+    let high: u64 = 0
+    let n = least_u64(s.mists.len(), MOST_MISTS)
+    for i in 0..n {
+        for k in 0..2u64 { need[k] = most_u64(need[k], (s.mists[i].cloud.size[k].to_u64() + 15) / 16 * 16) }
+        high += s.mists[i].cloud.size[2].to_u64()
+    }
+    need[2] = most_u64(need[2], (high + 31) / 32 * 32)
+    let fresh = t.fog.len() == 0 || need[0] > t.fog_size[0] || need[1] > t.fog_size[1] || need[2] > t.fog_size[2]
+    if fresh {
+        // It only grows: smoke that spreads would ask for a new one on every frame.
+        for old in t.fog { d.destroy(old) }
+        for old in t.mists { d.destroy(old) }
+        for k in 0..3u64 { t.fog_size[k] = most_u64(t.fog_size[k], need[k]) }
+        let size = bgpu_types.Extent3d { width: t.fog_size[0].to_u32(), height: t.fog_size[1].to_u32(), depth_or_array_layers: t.fog_size[2].to_u32() }
+        t.fog = [d.create_texture(label: "fog", size: size, dimension: .D3, format: .Rg8Unorm, usage: bgpu_types.TextureUsages.TEXTURE_BINDING | bgpu_types.TextureUsages.COPY_DST)]
+        t.mists = [storage(d, "mists", 16 + MOST_MISTS * 608)]
+    }
+    let about: Vec<u8> = []
+    for x in [n.to_u32(), 0u32, 0, 0] { about.push_u32_le(x) }
+    let first: u64 = 0
+    for i in 0..n {
+        let c = s.mists[i].cloud
+        let one: [f32; 12] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+        for x in way_back(one, c.matrix) { about.push_u32_le(x.to_bits()) }
+        for x in [first.to_f32(), c.size[0].to_f32(), c.size[1].to_f32(), c.size[2].to_f32(), c.color[0], c.color[1], c.color[2], c.thick, most(c.cell, 0.00001), 0.0f32, 0.0, 0.0] { about.push_u32_le(x.to_bits()) }
+        for k in 0..32u64 { for x in [c.glow[k * 3], c.glow[k * 3 + 1], c.glow[k * 3 + 2], 0.0f32] { about.push_u32_le(x.to_bits()) } }
+        let to = t.fog[0].as_image_copy()
+        to.origin = .{ z: first.to_u32() }
+        d.write_texture(to, s.mists[i].cells, .{ bytes_per_row: .Some(c.size[0] * 2), rows_per_image: .Some(c.size[1]) }, .{ width: c.size[0], height: c.size[1], depth_or_array_layers: c.size[2] })
+        first += c.size[2].to_u64()
+    }
+    d.write_buffer(t.mists[0], 0, about)
+    fresh
+}
+
 /// The lights to use: Blender's or the studio's, and the panel's own sun.
 priv fn all_lights(s: Stage, l: Lighting) -> Vec<f32> {
     let out: Vec<f32> = []
     if !l.studio { for x in s.scene.lights { light_numbers(x, mut out) } }
+    for m in s.mists {
+        if !m.burns() { continue }
+        let q = m.cloud.lamp
+        for x in [q[0], q[1], q[2], 4.0f32, 0.0, 0.0, 1.0, q[3], q[4], q[5], q[6], 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] { out.push(x) }
+    }
     let sun = l.sun + if l.studio { 2.4 } else { 0.0 }
     if sun > 0.0 {
         let to = sun_toward(l.sun_turn, l.sun_high)
@@ -557,6 +615,8 @@ priv fn Tracer.tie(mut t: Tracer, d: bgpu.Device) needs { Card } {
         .{ binding: 15, resource: q.soft.as_entire_binding() },
         .{ binding: 16, resource: q.kept_paint.as_entire_binding() },
         .{ binding: 17, resource: q.kept_guide.as_entire_binding() },
+        .{ binding: 18, resource: t.mists[0].as_entire_binding() },
+        .{ binding: 19, resource: .TextureView(d.create_view(t.fog[0], .{ dimension: .Some(.D3) })) },
     ]))
     groups.push(d.create_bind_group(layout: d.get_bind_group_layout(t.carry, 0u32), entries: [
         .{ binding: 0, resource: t.carrying.as_entire_binding() },
@@ -593,11 +653,29 @@ priv fn Tracer.tie(mut t: Tracer, d: bgpu.Device) needs { Card } {
         .{ binding: 6, resource: q.last.as_entire_binding() },
         .{ binding: 7, resource: q.shown.as_entire_binding() },
     ]))
+    groups.push(d.create_bind_group(layout: d.get_bind_group_layout(t.veil, 0u32), entries: [
+        .{ binding: 0, resource: t.frame.as_entire_binding() },
+        .{ binding: 1, resource: t.tlas[0].as_binding() },
+        .{ binding: 2, resource: t.parts[0].corners.as_entire_binding() },
+        .{ binding: 3, resource: t.parts[0].slots.as_entire_binding() },
+        .{ binding: 4, resource: t.parts[0].things.as_entire_binding() },
+        .{ binding: 5, resource: t.parts[0].palette.as_entire_binding() },
+        .{ binding: 6, resource: t.parts[0].materials.as_entire_binding() },
+        .{ binding: 7, resource: t.parts[0].lights.as_entire_binding() },
+        .{ binding: 9, resource: q.guide.as_entire_binding() },
+        .{ binding: 11, resource: .TextureView(view_) },
+        .{ binding: 12, resource: .Sampler(t.sampler) },
+        .{ binding: 18, resource: t.mists[0].as_entire_binding() },
+        .{ binding: 19, resource: .TextureView(d.create_view(t.fog[0], .{ dimension: .Some(.D3) })) },
+        .{ binding: 20, resource: q.haze.as_entire_binding() },
+        .{ binding: 21, resource: q.one.as_entire_binding() },
+        .{ binding: 22, resource: q.mixed_paint.as_entire_binding() },
+    ]))
     t.groups = move groups
 }
 
 priv fn Tracer.lay_sheets(mut t: Tracer, d: bgpu.Device, wide: u64, high: u64, out_wide: u64, out_high: u64) needs { Card } {
-    for q in t.sheets { for b in [q.total, q.guide, q.paint, q.one, q.two, q.out, q.back, q.other, q.track, q.soft, q.shown, q.last, q.mixed, q.mixed_paint, q.kept, q.kept_paint, q.kept_guide, q.old, q.old_paint] { d.destroy(b) } }
+    for q in t.sheets { for b in [q.total, q.guide, q.paint, q.one, q.two, q.out, q.back, q.other, q.track, q.soft, q.shown, q.last, q.mixed, q.mixed_paint, q.kept, q.kept_paint, q.kept_guide, q.old, q.old_paint, q.haze] { d.destroy(b) } }
     let n = wide * high
     let m = out_wide * out_high
     t.sheets = [Sheets {
@@ -606,7 +684,7 @@ priv fn Tracer.lay_sheets(mut t: Tracer, d: bgpu.Device, wide: u64, high: u64, o
         one: storage(d, "one", n * PER_PIXEL), two: storage(d, "two", n * PER_PIXEL), out: storage(d, "out", m * 8)
         track: storage(d, "track", n * PER_PIXEL), soft: storage(d, "soft", n * PER_PIXEL), shown: storage(d, "shown", m * PER_PIXEL), last: storage(d, "last", m * PER_PIXEL), mixed: storage(d, "mixed", n * PER_PIXEL), mixed_paint: storage(d, "mixed paint", n * PER_PIXEL)
         kept: storage(d, "kept", n * PER_PIXEL), kept_paint: storage(d, "kept paint", n * PER_PIXEL), kept_guide: storage(d, "kept guide", n * PER_PIXEL)
-        old: storage(d, "old", n * PER_PIXEL), old_paint: storage(d, "old paint", n * PER_PIXEL)
+        old: storage(d, "old", n * PER_PIXEL), old_paint: storage(d, "old paint", n * PER_PIXEL), haze: storage(d, "haze", n * PER_PIXEL)
         back: d.create_buffer(label: "back", size: m * 8, usage: bgpu_types.BufferUsages.COPY_DST | bgpu_types.BufferUsages.MAP_READ)
         other: d.create_buffer(label: "other", size: m * 8, usage: bgpu_types.BufferUsages.COPY_DST | bgpu_types.BufferUsages.MAP_READ)
     }]
@@ -672,6 +750,7 @@ pub fn Tracer.draw(mut t: Tracer, d: bgpu.Device, s: Stage, shot: Shot, light: L
     // Nor is light that fell on what now looks different.
     if t.paints != s.paints { t.past = false }
     t.paints = s.paints
+    if t.load_mists(d, s) { tie = true }
     if t.looks != s.looks || t.light != light {
         t.load_pictures(d, s)
         t.place(d, s, light, mut early)
@@ -731,7 +810,7 @@ pub fn Tracer.draw(mut t: Tracer, d: bgpu.Device, s: Stage, shot: Shot, light: L
         shot.up[0], shot.up[1], shot.up[2], 1.0f32,
         shot.ahead[0], shot.ahead[1], shot.ahead[2], shot.half,
         wide.to_f32(), high.to_f32(), (t.turn % 65536).to_f32(), t.samples.to_f32(),
-        light.bounces.to_f32(), each.to_f32(), t.parts[0].light_count.to_f32(), 0.0f32,
+        light.bounces.to_f32(), each.to_f32(), t.parts[0].light_count.to_f32(), if carried && t.misty && was == shot { 1.0f32 } else { 0.0f32 },
         sky[0], sky[1], sky[2], sky[3],
         ground[0], ground[1], ground[2], 0.0f32,
         colour(w.seen, 0), colour(w.seen, 1), colour(w.seen, 2), if w.seen.len() == 3 && !light.studio { 1.0f32 } else { 0.0f32 },
@@ -782,6 +861,11 @@ pub fn Tracer.draw(mut t: Tracer, d: bgpu.Device, s: Stage, shot: Shot, light: L
         pass.set_bind_group(0, t.groups[2 + i])
         pass.dispatch_workgroups(x, y)
     }
+    if s.mists.len() > 0 {
+        pass.set_pipeline(t.veil)
+        pass.set_bind_group(0, t.groups[3 + STEPS])
+        pass.dispatch_workgroups(x, y)
+    }
     if !amd {
         pass.set_pipeline(t.finish)
         pass.set_bind_group(0, t.groups[2 + STEPS])
@@ -795,6 +879,7 @@ pub fn Tracer.draw(mut t: Tracer, d: bgpu.Device, s: Stage, shot: Shot, light: L
         t.fsr[0].draw(d, mut encoder, shot.half, [shot.cx, shot.cy], shift)
     }
     t.fsr_was = amd
+    t.misty = s.mists.len() > 0
     if look.stock > 0u32 {
         let q = t.sheets[0]
         t.lab[0].draw(d, mut encoder, q.shown, q.out, take.out_wide, take.out_high, stock(look.stock.to_u64() - 1).at(look.film), if take.alone { look.grain.to_u64() } else { t.turn }, take.deep)

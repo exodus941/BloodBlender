@@ -229,8 +229,8 @@ def order(scene, o, kind, n):
         boom = kind == "Explosion"
         tall = size * (8.0 if boom else n["height"])
         floor = floor_under(o, lo, hi, size)
-        side = size * 0.6 + tall * (0.5 if boom else 0.3)
-        low, high = np.array((lo[0] - side, lo[1] - side, max(floor, lo[2] - side))), hi + (side, side, tall * (0.8 if boom else 1.3))
+        side = size * 0.6 + tall * (0.65 if boom else 0.35)
+        low, high = np.array((lo[0] - side, lo[1] - side, max(floor, lo[2] - side))), hi + (side, side, tall * (1.4 if boom else 1.7))
         cell = max(size / n["detail"], float(np.prod(high - low) / 3e6) ** (1 / 3))
         a |= {"what": "smoke" if kind == "Smoke" else "fire", "low": flat(low), "high": flat(high), "cell": cell, "solids": solids(scene, o, first, first, (low, high), (lo, hi, size)),
               "height": tall, "rise": 0.8 * math.sqrt(size * 2), "wild": n.get("wild", 1.2), "smoke": n["smoke"]} | ({"burst": n["burst"], "lasts": 0.25} if boom else {})
@@ -659,14 +659,20 @@ def take_gas(scene, o, k, data):
     lx, ly, lz, cell = (float(v) for v in np.frombuffer(data, "<f4", 4, 16))
     cells = np.frombuffer(data, np.uint8, offset=32).reshape(count, nz, ny, nx, 4)
     place = openvdb.createLinearTransform([[cell, 0, 0, 0], [0, cell, 0, 0], [0, 0, cell, 0], [lx + cell / 2, -(lz + nz * cell) + cell / 2, ly + cell / 2, 1]])
-    # It thins out towards the sides and the top of the room it was worked out in, or the room itself shows as a flat cut.
-    away = lambda size, both: (lambda t: t * t * (3 - 2 * t))(np.clip((np.minimum(np.arange(size), size - 1 - np.arange(size)) if both else size - 1 - np.arange(size)) / (0.18 * size), 0, 1))
-    fade = (away(nx, True)[:, None, None] * away(nz, True)[None, :, None] * away(ny, False)[None, None, :]).astype(np.float32)
+    # The room it was worked out in must not show as a flat cut: smoke wears away over the upper half and by the sides,
+    # from its thinnest parts on. What an explosion leaves thins out with time, as there is nothing to feed it.
+    ease = lambda t: (lambda q: q * q * (3 - 2 * q))(np.clip(t, 0, 1))
+    x, z, y = (np.abs((np.arange(nx) + 0.5) / nx * 2 - 1), np.abs((np.arange(nz) + 0.5) / nz * 2 - 1), (np.arange(ny) + 0.5) / ny)
+    side = (x[:, None] ** 4 + z[None, :] ** 4) ** 0.25
+    fade = (ease((0.98 - side) / 0.25)[:, :, None] * ease((0.98 - y) / 0.5)[None, None, :]).astype(np.float32)
+    second = scene.render.fps / scene.render.fps_base
     for j in range(count):
+        thin = np.float32(math.exp(-max(j / second - 0.6, 0.0) / 0.9)) if kind == "Explosion" else np.float32(1)
         grids = []
         for name, c, most in (("density", 0, 3.0), ("flame", 1, 1.0)):
             g = openvdb.FloatGrid()
-            g.copyFromArray(np.ascontiguousarray(cells[j, ::-1, :, :, c].transpose(2, 0, 1).astype(np.float32) * fade * (most / 255.0)), tolerance=0.006)
+            v = cells[j, ::-1, :, :, c].transpose(2, 0, 1).astype(np.float32) * (most / 255.0)
+            g.copyFromArray(np.ascontiguousarray(np.maximum(v * fade * thin - (0.06 * most) * (1 - fade * thin), 0.0)), tolerance=0.006)
             g.name, g.transform = name, place
             grids.append(g)
         openvdb.write(os.path.join(folder, f"{kind.lower()}_{scene.frame_start + j:04d}.vdb"), grids=grids)
@@ -695,14 +701,25 @@ def take_river(scene, o, k, data):
         hit = tree.ray_cast(Vector((lo[0] + (q[1] + 0.5) * cell, lo[1] + (q[0] + 0.5) * cell, high)), Vector((0, 0, -1)))[0]
         if hit:
             bed[q] = hit.z
+    # Stones stand in the water: beside one it is as deep as further off.
+    free = (a[0, ..., 1] - bed < 0.5 * cell).astype(np.float64)
+    # On a steep bank a film that has run up is no water's edge. The level beside it is.
+    steep = np.hypot(*np.gradient(a[0, ..., 1].astype(np.float64), cell))
     # Between two corners the ground may dip, so it goes under the lowest ground next to it.
     around = np.pad(bed, 1, mode="edge")
     bed = np.min([around[1 + i:n + 1 + i, 1 + j:n + 1 + j] for i in (-1, 0, 1) for j in (-1, 0, 1)], 0) - 0.5 * cell
     middle = o.matrix_world.translation.copy()
     y, x = np.mgrid[0:n, 0:n]
+
+    def blurred(v):
+        for axis in (0, 1, 0, 1):
+            e = np.pad(v, [(2, 2) if q == axis else (0, 0) for q in (0, 1)], mode="edge")
+            v = sum(c * np.take(e, np.arange(n) + i, axis) for i, c in enumerate((0.0625, 0.25, 0.375, 0.25, 0.0625)))
+        return v
+
     thin, frames = 0.002 * cell * n * 0.5, []
     for f in a:
-        wet = f[..., 0] > thin
+        wet = f[..., 0] > np.maximum(thin, 0.7 * cell * np.minimum(steep, 2.0))
         stage = np.where(wet, f[..., 1] + f[..., 0], 0.0)
         # The surface goes on under the bank, so that the ground cuts it off where it should.
         known = wet.copy()
@@ -714,9 +731,17 @@ def take_river(scene, o, k, data):
                 total += np.where(near, edge_stage[y_:y_ + n, x_:x_ + n], 0)
                 number += near
             new = ~known & (number > 0)
-            stage = np.where(new, np.minimum(total / np.maximum(number, 1), f[..., 1] - 0.02 * cell), stage)
+            stage = np.where(new, total / np.maximum(number, 1), stage)
             known |= new
-        z = np.where(known, stage, bed)
+        # A softened depth sets where the water ends, so that its edge runs between the cells and not along them. By the
+        # edge the level is softened too: a film that has run up the bank is no level.
+        soft = blurred(f[..., 0] * free) / np.maximum(blurred(free), 0.05)
+        share = blurred(known.astype(np.float64))
+        level = blurred(np.where(known, stage, 0.0)) / np.maximum(share, 1e-6)
+        inside = np.clip((blurred(wet.astype(np.float64)) - 0.75) * 4.0, 0.0, 1.0)
+        stage = np.where(known, stage * inside + level * (1.0 - inside), stage)
+        # Its last bit dives. Water and ground that nearly touch weave through each other, one tooth for each cell.
+        z = np.where(known, np.minimum(stage, f[..., 1] + 4.0 * (soft - thin)), bed)
         frames.append(np.stack([lo[0] + (x + 0.5) * cell - middle.x, lo[1] + (y + 0.5) * cell - middle.y, z - middle.z], -1).reshape(-1, 3))
     folder = folder_for(o)
     path = os.path.join(folder, "river.pc2")

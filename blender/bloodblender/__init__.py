@@ -31,10 +31,10 @@ from gpu_extras.batch import batch_for_shader
 from mathutils import Matrix, Vector
 
 # After an update the old parts are still in memory. A part that is new has nothing to be read again.
-for _part in ("film", "grip", "sims", "foley", "ai"):
+for _part in ("film", "grip", "sims", "foley", "mist", "ai"):
     if f"{__name__}.{_part}" in sys.modules:
         importlib.reload(sys.modules[f"{__name__}.{_part}"])
-from . import ai, film, foley, grip, sims
+from . import ai, film, foley, grip, mist, sims
 
 bl_info = {
     "name": "BloodBlender",
@@ -48,7 +48,7 @@ bl_info = {
 
 HOST, PORT = "127.0.0.1", 9797
 MAGIC = b"BB01"
-HELLO, MESH, SCENE, IMAGE, DROP, VIEW, MOTION, SOUND = 1, 2, 3, 4, 5, 6, 8, 9
+HELLO, MESH, SCENE, IMAGE, DROP, VIEW, MOTION, SOUND, MIST, MISTS = 1, 2, 3, 4, 5, 6, 8, 9, 11, 12
 RECORD, AGAIN, EDIT, PICK, MASTER, UNDO, REDO, CAMERA, LOOK, PICTURE, FOCUS = 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32
 WANT = 10  # Asks the window for the picture it shows.
 TICK = 0.03
@@ -118,10 +118,13 @@ class Sent:
 
     def __init__(self):
         self.meshes, self.images, self.scene, self.view = {}, {}, None, None
+        self.mists = {}  # For each volume what decided its look, its file first, and whether there was anything in it.
 
 
 link, sent = None, Sent()
 dirty_meshes, dirty_images, dirty_scene = set(), set(), True
+# Goes up when a material may look different.
+looks = 0
 
 
 # ── Reading Blender ──────────────────────────────────────────────────────────
@@ -1070,7 +1073,7 @@ def lead():
 def one_way(deps):
     """What the window shows only in a made-up or fixed state, in words for a person."""
     kinds = {"VOLUME": "volumes", "CURVES": "hair", "GREASEPENCIL": "Grease Pencil", "POINTCLOUD": "point clouds", "LATTICE": None, "ARMATURE": None, "EMPTY": None, "CAMERA": None, "SPEAKER": None}
-    missing = sorted({kinds[o.type] for o in bpy.context.view_layer.objects if kinds.get(o.type) and o.visible_get()} | {"fire and smoke" for o in bpy.context.view_layer.objects if o.type == "MESH" and gassy(o) and o.visible_get()})
+    missing = sorted({kinds[o.type] for o in bpy.context.view_layer.objects if kinds.get(o.type) and o.visible_get() and not sent.mists.get(mist.key(o), (("",),))[0][0]} | {"fire and smoke" for o in bpy.context.view_layer.objects if o.type == "MESH" and gassy(o) and o.visible_get()})
     out = []
     if baker and (baker.done or baker.wanted):
         n = len(set(baker.done) | set(baker.wanted))
@@ -1101,13 +1104,26 @@ def helper(o):
     return o.display_type in {"WIRE", "BOUNDS"} and o.hide_render or gassy(o)
 
 
+def puff(o, matrix):
+    """Sends a volume if it is another one than the window has, which one that moves is on every frame."""
+    key, seal, had = mist.key(o), mist.seal(o, matrix, looks), sent.mists.get(mist.key(o), (None, False))
+    if had[0] == seal:
+        return
+    data = mist.read(o, o, matrix)
+    sent.mists[key] = (seal, data is not None)
+    if data is not None:
+        link.send(MIST, data)
+    elif had[1]:
+        link.send(DROP, key.encode())
+
+
 def push():
     """Sends whatever differs from what the window has."""
     global dirty_scene
     again = False
     deps = bpy.context.evaluated_depsgraph_get()
     scene = bpy.context.scene
-    mats, index, objects, lights, live = [], {}, [], [], set()
+    mats, index, objects, lights, live, airy = [], {}, [], [], set(), set()
 
     def slot(m):
         name = m.name if m else ""
@@ -1122,6 +1138,11 @@ def push():
             continue
         if o.type == "LIGHT":
             lights.append(light(o, inst.matrix_world))
+            continue
+        if o.type == "VOLUME":
+            if mist.key(o) not in airy:
+                airy.add(mist.key(o))
+                puff(o, inst.matrix_world)
             continue
         if o.type not in {"MESH", "CURVE", "SURFACE", "FONT", "META"} or helper(o):
             continue
@@ -1167,6 +1188,9 @@ def push():
     for key in [k for k in sent.meshes if k not in live]:
         link.send(DROP, key.encode())
         del sent.meshes[key]
+    for key in [k for k in sent.mists if k not in airy]:
+        if sent.mists.pop(key)[1]:
+            link.send(DROP, key.encode())
     active = bpy.context.view_layer.objects.active
     text = json.dumps({"edit": hand.edit, "picked": active.name if active and active.select_get() else "", "word": hand.note, "one_way": one_way(deps),
                        "grip": grip_of(scene.camera), "film": film_of(scene), "sounds": foley.told(scene), "heard": hand.heard, "sim": sims.told(active) if active and active.select_get() else None, "sims": [[k, v[0], "" if k in sims.NATIVE else "Bloodshot"] for k, v in sims.KINDS.items()], "lamp": settings(active) if active and active.type == "LIGHT" and active.select_get() else [], "name": scene.name, "objects": objects, "materials": mats, "lights": lights, "world": world(scene), "cameras": [camera(o, deps) for o in cameras()], "active": scene.camera.name if scene.camera else "", "ai": desk.linked() if desk else "", "doing": desk.doing if desk else "", "focus": scene.camera.data.dof.focus_object.name if scene.camera and scene.camera.type == "CAMERA" and scene.camera.data.dof.focus_object else "", "settings": settings(scene.camera) if scene.camera and scene.camera.type == "CAMERA" else [],
@@ -1206,6 +1230,10 @@ def record():
     smooth = set()  # Without a flat face or a sharp edge.
     lamps = [o["name"] for o in json.loads(sent.scene)["lights"]] if sent.scene else []
     eyes, active = cameras(), []
+    # Smoke is large, so a long timeline has it in fewer cells: no more than 1.2 GB in all.
+    airs, drift = [o for o in scene.objects if o.type == "VOLUME" and o.visible_get()], {}
+    most = min(mist.MOST, int(6e8 / max(1, (last - first + 1) * len(airs))))
+    link.send(MISTS, struct.pack("<I", 0))
     try:
         for f in range(first, last + 1):
             scene.frame_set(f)
@@ -1224,6 +1252,12 @@ def record():
             dark = {"matrix": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0], "power": 0.0, "color": [0, 0, 0]}
             extras.append(row + [[*x["matrix"], x["power"], *x["color"]] for x in (lit.get(n, dark) for n in lamps)])
             glows.append([material(bpy.data.materials[n])["emission"] for n in mats])
+            for o in airs:
+                e = o.evaluated_get(deps)
+                drift.setdefault(o.name, set()).add(mist.seal(e, e.matrix_world, looks))
+                data = mist.read(e, e, e.matrix_world, most)
+                if data is not None:
+                    link.send(MISTS, struct.pack("<I", f - first), data)
             for key, o in bends.items():
                 e = o.evaluated_get(deps)
                 m = e.to_mesh()
@@ -1256,7 +1290,7 @@ def record():
         hand.note = "Too fine to play along the whole timeline, so it stands still in the preview's exports: " + ", ".join(sorted(bends[k].name for k in heavy)) + "."
     good = [k for k in good if k not in heavy]
     same = lambda x: all(np.array_equal(x[0], y) for y in x[1:])
-    still = same(places) and same(glows) and same(extras) and len(set(active)) == 1 and not loose and all(same(shapes[k]) for k in good)
+    still = same(places) and same(glows) and same(extras) and len(set(active)) == 1 and not loose and all(same(shapes[k]) for k in good) and all(len(d) == 1 for d in drift.values())
     head = json.dumps({"cameras": [o.name for o in eyes], "active": active, "lights": lamps, "still": still, "fps": scene.render.fps / scene.render.fps_base, "first": first, "frames": len(places), "objects": names, "materials": mats,
                        "marks": [{"name": m.name, "frame": m.frame} for m in sorted(scene.timeline_markers, key=lambda m: m.frame) if first <= m.frame <= last],
                        "bends": [{"mesh": k, "verts": max(len(c) for c in shapes[k]), "corners": max(len(c) for c in corners[k]), "loose": k in loose, "smooth": bends[k].name in smooth} for k in good]}).encode()
@@ -1319,6 +1353,7 @@ def hear(kind, data):
         return
     if kind == AGAIN:
         sent.scene = None
+        sent.mists.clear()
         dirty_meshes.update(sent.meshes)
         sent.meshes = {k: b"" for k in sent.meshes}
         changed_scene()
@@ -1379,13 +1414,14 @@ def changed_scene():
 
 @persistent
 def changed(scene, deps):
-    global dirty_scene
+    global dirty_scene, looks
     if deps.updates:
         hand.steps += 1
         if baker:
             baker.since = time.monotonic()
     for u in deps.updates:
         dirty_scene = True
+        looks += isinstance(u.id, (bpy.types.Material, bpy.types.NodeTree))
         if isinstance(u.id, (bpy.types.Material, bpy.types.NodeTree, bpy.types.Image)) and baker:
             baker.kinds.clear()
         if u.is_updated_geometry:
@@ -1408,6 +1444,9 @@ def framed(scene, deps):
     steps = hand.steps
     changed(scene, deps)
     hand.steps = steps
+    # A volume has another file on each frame, and that is no update to Blender.
+    if any(o.type == "VOLUME" for o in scene.objects):
+        changed_scene()
 
 
 desk = None

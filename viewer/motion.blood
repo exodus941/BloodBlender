@@ -147,6 +147,7 @@ pub fn Stage.pose(mut s: Stage, time: f32) {
         }
         at += s.motion.heading.bends[b].size(s.motion.frames)
     }
+    s.air(f)
     // Only places and glows are different, which is much less work than a new scene.
     s.places += 1
 }
