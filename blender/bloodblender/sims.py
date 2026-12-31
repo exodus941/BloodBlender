@@ -134,17 +134,70 @@ def closed(tri):
     return np.array_equal(np.sort(e[:, 0] * n + e[:, 1]), np.sort(e[:, 1] * n + e[:, 0]))
 
 
-def solids(scene, target, first, last, near, body):
-    """Everything else that is solid here: its shape round its own middle, and where it is on each frame."""
+def shut(own, tri, down):
+    """Ground that is open below, such as a terrain, with a copy of itself `down` below it and walls between the two."""
+    n, t = len(own), tri.reshape(-1, 3).astype(np.int64)
+    e = np.concatenate([t[:, [0, 1]], t[:, [1, 2]], t[:, [2, 0]]])
+    there = set(map(tuple, e.tolist()))
+    rim = np.array([(a, b) for a, b in there if (b, a) not in there], np.int64).reshape(-1, 2)
+    a, b = rim[:, 0], rim[:, 1]
+    return np.concatenate([own, own + down]), np.concatenate([t.reshape(-1), (t[:, ::-1] + n).reshape(-1), np.stack([b, a, a + n, b, a + n, b + n], -1).reshape(-1)])
+
+
+def within(co, tri, near, room, whole):
+    """The corners and triangles of a large ground that anything in `near` can reach, or nothing if that is not much less.
+    Of a `whole` body only its upper side."""
+    t = tri.reshape(-1, 3)
+    p = co[t]
+    up = np.cross(p[:, 1] - p[:, 0], p[:, 2] - p[:, 0])[:, 2]
+    keep = ((p[..., :2].max(1) > near[0][:2] - room) & (p[..., :2].min(1) < near[1][:2] + room)).all(1)
+    if whole:
+        keep &= up > 1e-12
+    if not keep.any() or keep.sum() > 0.7 * len(t):
+        return None
+    t = t[keep]
+    # The faces of an open ground may look down. What is on it is above all the same.
+    if up[keep].sum() < 0:
+        t = t[:, ::-1]
+    used, new = np.unique(t, return_inverse=True)
+    return used, new.reshape(-1)
+
+
+def boxy(own, tri, half):
+    """Whether something fills most of the box round it, so that the box can stand for it."""
+    a, b, c = (own[tri.reshape(-1, 3)[:, k]] for k in range(3))
+    return abs(float(np.einsum("ij,ij->i", a, np.cross(b, c)).sum())) / 6 > 0.85 * 8 * float(np.prod(half))
+
+
+def columns(co, tri, near, count):
+    """The top of something uneven as `count` columns each way: middle and half size of each, where it is near."""
+    from mathutils.bvhtree import BVHTree
+    tree = BVHTree.FromPolygons(co.tolist(), tri.reshape(-1, 3).tolist())
+    lo, hi = np.maximum(co.min(0), near[0]), np.minimum(co.max(0), near[1])
+    foot, top = float(min(co[:, 2].min(), near[0][2])) - 0.1 * float((hi - lo).max()), float(co[:, 2].max()) + 1.0
+    step, out = (hi - lo)[:2] / count, []
+    for i in range(count):
+        for j in range(count):
+            x, y = float(lo[0] + (i + 0.5) * step[0]), float(lo[1] + (j + 0.5) * step[1])
+            hit = tree.ray_cast(Vector((x, y, top)), Vector((0, 0, -1)))[0]
+            if hit and hit.z > foot:
+                out += [x, y, (hit.z + foot) / 2, float(step[0]) / 2, float(step[1]) / 2, (hit.z - foot) / 2]
+    return flat(out)
+
+
+def solids(scene, target, first, last, near, body, fine=8):
+    """Everything else that is solid here: its shape round its own middle, and where it is on each frame. What is uneven
+    and stays where it is comes as columns too, `fine` each way."""
     deps = bpy.context.evaluated_depsgraph_get()
     out, moving = [], []
     lo, hi = near
     for o in bpy.context.view_layer.objects:
-        if o == target or o.type != "MESH" or MADE in o or kept(o) or not o.visible_get() or not o.data.polygons:
+        if o == target or o.type != "MESH" or MADE in o or gone_soft(o) or not o.visible_get() or not o.data.polygons:
             continue
         e = o.evaluated_get(deps)
         co, tri = world_mesh(o, deps)
-        if not len(tri) or len(co) > 60000 or (co.max(0) < lo).any() or (co.min(0) > hi).any():
+        whole = tri
+        if not len(tri) or len(co) > 200000 or (co.max(0) < lo).any() or (co.min(0) > hi).any():
             continue
         place, turn, _ = e.matrix_world.decompose()
         box = np.array([c[:] for c in e.bound_box])
@@ -162,10 +215,18 @@ def solids(scene, target, first, last, near, body):
                 axis = int(np.argmax(thin))
                 down = r[:, axis] * (-1.0 if r[2, axis] > 0 else 1.0) * half[axis]
                 middle = e.matrix_world.inverted() @ Vector((centre + down).tolist())
-            if thin.any() or not closed(tri):
+            if thin.any():
                 own, tri = slab(half)
+            else:
+                whole_, still = closed(tri), not (o.animation_data or o.parent or o.constraints or o.rigid_body)
+                part = within(co, tri, near, body[2], whole_) if still and len(tri) > 6000 else None
+                if part:
+                    own, tri = own[part[0]], part[1]
+                if part or not whole_:
+                    own, tri = shut(own, tri, np.array((0, 0, -max(0.3 * body[2], 0.02 * float(half.max())))) @ r)
         round_ = (o.rigid_body and o.rigid_body.collision_shape == "SPHERE") or (len(co) > 20 and np.std(np.linalg.norm(own, axis=1)) < 0.02 * half.max() and np.ptp(half) < 0.05 * half.max())
-        out.append({"shape": "plane" if level else "sphere" if round_ else "box", "half": flat(half), "verts": flat(own), "tris": tri.tolist(), "path": [], "friction": min(max(o.rigid_body.friction, 0.0), 2.0) if o.rigid_body else 0.5})
+        uneven = not level and not round_ and not thin.any() and not boxy((co - centre) @ r, whole, half)
+        out.append({"columns": columns(co, whole, near, fine) if uneven else [], "shape": "plane" if level else "sphere" if round_ else "box", "half": flat(half), "verts": flat(own), "tris": tri.tolist(), "path": [], "friction": min(max(o.rigid_body.friction, 0.0), 2.0) if o.rigid_body else 0.5})
         moving.append((o, middle))
     # Only what moves needs more than one place.
     now = scene.frame_current
@@ -183,6 +244,9 @@ def solids(scene, target, first, last, near, body):
     for s in out:
         if all(np.allclose(p, s["path"][0], atol=1e-6) for p in s["path"]):
             s["path"] = s["path"][:1]
+        else:
+            # Columns stand still, and a box moves.
+            s["columns"] = []
     return out
 
 
@@ -232,7 +296,7 @@ def order(scene, o, kind, n):
         side = size * 0.6 + tall * (0.65 if boom else 0.35)
         low, high = np.array((lo[0] - side, lo[1] - side, max(floor, lo[2] - side))), hi + (side, side, tall * (1.4 if boom else 1.7))
         cell = max(size / n["detail"], float(np.prod(high - low) / 3e6) ** (1 / 3))
-        a |= {"what": "smoke" if kind == "Smoke" else "fire", "low": flat(low), "high": flat(high), "cell": cell, "solids": solids(scene, o, first, first, (low, high), (lo, hi, size)),
+        a |= {"what": "smoke" if kind == "Smoke" else "fire", "low": flat(low), "high": flat(high), "cell": cell, "solids": solids(scene, o, first, first, (low, high), (lo, hi, size), 48),
               "height": tall, "rise": 0.8 * math.sqrt(size * 2), "wild": n.get("wild", 1.2), "smoke": n["smoke"]} | ({"burst": n["burst"], "lasts": 0.25} if boom else {})
     elif kind == "River":
         a |= river_ground(o, lo, hi, n)
@@ -331,20 +395,40 @@ def river_ground(o, lo, hi, n):
 
 # ── What comes back ──────────────────────────────────────────────────────────
 
+# What has one of these is itself as it was: a river's bed, a burning log, a head with hair.
+STAYS = {"River", "Fire", "Smoke", "Lightning", "Frost", "Hair"}
+
+
+def gone_soft(o):
+    """Whether a simulation moves the thing itself or stands in its place, so that nothing can rest on it."""
+    k = kept(o)
+    return bool(k) and k["kind"] not in STAYS
+
+
 def others(o):
-    return [x for x in bpy.context.view_layer.objects if x.type == "MESH" and x != o and MADE not in x and not kept(x) and x.visible_get() and x.data.polygons]
+    return [x for x in bpy.context.view_layer.objects if x.type == "MESH" and x != o and MADE not in x and not gone_soft(x) and x.visible_get() and x.data.polygons]
 
 
 def floor_under(o, lo, hi, size):
-    """How high the ground is: the top of the highest thing below that is clearly wider than it. A ball below is none."""
+    """How high the ground is that is clearly wider than the thing on it. A ball below is none. Uneven ground counts by
+    its lowest place round about, so that things can run down to it."""
+    from mathutils.bvhtree import BVHTree
     deps, under = bpy.context.evaluated_depsgraph_get(), []
     for x in others(o):
-        c, _ = world_mesh(x, deps)
+        c, t = world_mesh(x, deps)
         if not len(c):
             continue
         a, b = c.min(0), c.max(0)
-        if wider(a, b, lo, hi, size) and b[2] <= lo[2] + 1e-3:
+        if not wider(a, b, lo, hi, size) or a[2] > lo[2] + 1e-3:
+            continue
+        if b[2] <= lo[2] + 1e-3 and b[2] - a[2] < 0.02 * size:
             under.append(float(b[2]))
+            continue
+        tree = BVHTree.FromPolygons(c.tolist(), t.reshape(-1, 3).tolist())
+        mid, reach = (lo + hi) / 2, (hi - lo) / 2 + size
+        hits = [tree.ray_cast(Vector((mid[0] + u * reach[0], mid[1] + v * reach[1], lo[2] + 1e-3)), Vector((0, 0, -1)))[0] for u in np.linspace(-1, 1, 9) for v in np.linspace(-1, 1, 9)]
+        if tree.ray_cast(Vector((mid[0], mid[1], lo[2] + 1e-3)), Vector((0, 0, -1)))[0]:
+            under.append(min(h.z for h in hits if h))
     return max(under) if under else float(lo[2]) - 2.0 * size
 
 
@@ -609,11 +693,22 @@ def take_grains(scene, o, k, data):
     hide(o, k)
 
 
+def new_folder(o, name):
+    """An empty folder that had no other name before. Blender knows a volume by its file, and would go on to show the
+    one from before in a file that was written over."""
+    root = folder_for(o)
+    old = [f for f in os.listdir(root) if f == name or f.startswith(name + " ") and f[len(name) + 1:].isdigit()]
+    n = max([int(f[len(name) + 1:] or 0) for f in old], default=0) + 1
+    for f in old:
+        shutil.rmtree(os.path.join(root, f), ignore_errors=True)
+    folder = os.path.join(root, f"{name} {n}")
+    os.makedirs(folder)
+    return folder
+
+
 def take_dust(scene, o, k, data):
     import openvdb
-    folder = os.path.join(folder_for(o), "dust")
-    shutil.rmtree(folder, ignore_errors=True)
-    os.makedirs(folder)
+    folder = new_folder(o, "dust")
     head, i = np.frombuffer(data, "<u4"), 1
     f = head.view("<f4")
     for j in range(int(head[0])):
@@ -652,9 +747,7 @@ def take_dust(scene, o, k, data):
 def take_gas(scene, o, k, data):
     import openvdb
     kind = k["kind"]
-    folder = os.path.join(folder_for(o), kind.lower())
-    shutil.rmtree(folder, ignore_errors=True)
-    os.makedirs(folder)
+    folder = new_folder(o, kind.lower())
     count, nx, ny, nz = (int(v) for v in np.frombuffer(data, "<u4", 4))
     lx, ly, lz, cell = (float(v) for v in np.frombuffer(data, "<f4", 4, 16))
     cells = np.frombuffer(data, np.uint8, offset=32).reshape(count, nz, ny, nx, 4)
@@ -1292,6 +1385,16 @@ def ocean(scene, o, k, n):
     m.geometry_mode, m.spectrum, m.spatial_size, m.size = "GENERATE", "PHILLIPS", int(n["across"]), 1.0
     m.viewport_resolution = m.resolution = 12
     m.wind_velocity, m.wave_scale, m.wave_scale_min, m.choppiness, m.depth, m.damping, m.wave_alignment = n["wind"], 1.31 * n["height"], 0.01, 1.0, 200.0, 0.5, 0.0
+    if not any(s.material for s in o.material_slots):
+        # Waves of plain grey look like dunes. A look of the person's own stays.
+        w = plain_material("Open water", (0.012, 0.045, 0.07), 0.06)
+        w.node_tree.nodes[next(q.name for q in w.node_tree.nodes if q.type == "BSDF_PRINCIPLED")].inputs["IOR"].default_value = 1.33
+        k["dressed"] = len(o.data.materials) == 0
+        if k["dressed"]:
+            o.data.materials.append(w)
+        else:
+            o.material_slots[0].material = w
+        k["materials"] = [w.name]
     rate = scene.render.fps / scene.render.fps_base
     for f in (scene.frame_start, scene.frame_end):
         m.time = (f - scene.frame_start) / rate
@@ -1588,6 +1691,12 @@ def take_off(scene, o):
                 t.links.new(source, e)
         if k.get("was", "") in bpy.data.materials:
             next(s for s in o.material_slots if s.material == m).material = bpy.data.materials[k["was"]]
+    if "dressed" in k:
+        at = next((i for i, s in enumerate(o.material_slots) if s.material and s.material.name in k["materials"]), None)
+        if at is not None and k["dressed"]:
+            o.data.materials.pop(index=at)
+        elif at is not None:
+            o.material_slots[at].material = None
     for name in k.get("materials", ()):
         x = bpy.data.materials.get(name)
         if x and not x.users:

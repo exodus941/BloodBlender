@@ -101,7 +101,7 @@ priv struct Built { name: str, age: u64, count: u64, blas: bgpu.Blas }
     kept: bgpu.Buffer, kept_paint: bgpu.Buffer, kept_guide: bgpu.Buffer
     old: bgpu.Buffer, old_paint: bgpu.Buffer
     /// Smoke and fire in front of each pixel.
-    haze: bgpu.Buffer
+    haze: bgpu.Buffer, sheen: bgpu.Buffer
 }
 
 /// Buffers that hold the scene.
@@ -415,6 +415,12 @@ priv fn light_numbers(l: Light, mut out: Vec<f32>) {
     ] { out.push(x) }
 }
 
+/// Whether anything glows that one can see through.
+priv fn Stage.gleams(s: Stage) -> bool {
+    for m in s.scene.materials { if (m.alpha < 1.0 || m.alpha_image != "") && (m.emission_image != "" || colour(m.emission, 0) + colour(m.emission, 1) + colour(m.emission, 2) > 0.0) { return true } }
+    false
+}
+
 /// Puts smoke and fire on the card. The answer is whether there is a new texture or buffer.
 priv fn Tracer.load_mists(mut t: Tracer, d: bgpu.Device, s: Stage) -> bool needs { Card } {
     if t.fog.len() > 0 && t.fogs == s.fogs { return false }
@@ -670,12 +676,13 @@ priv fn Tracer.tie(mut t: Tracer, d: bgpu.Device) needs { Card } {
         .{ binding: 20, resource: q.haze.as_entire_binding() },
         .{ binding: 21, resource: q.one.as_entire_binding() },
         .{ binding: 22, resource: q.mixed_paint.as_entire_binding() },
+        .{ binding: 23, resource: q.sheen.as_entire_binding() },
     ]))
     t.groups = move groups
 }
 
 priv fn Tracer.lay_sheets(mut t: Tracer, d: bgpu.Device, wide: u64, high: u64, out_wide: u64, out_high: u64) needs { Card } {
-    for q in t.sheets { for b in [q.total, q.guide, q.paint, q.one, q.two, q.out, q.back, q.other, q.track, q.soft, q.shown, q.last, q.mixed, q.mixed_paint, q.kept, q.kept_paint, q.kept_guide, q.old, q.old_paint, q.haze] { d.destroy(b) } }
+    for q in t.sheets { for b in [q.total, q.guide, q.paint, q.one, q.two, q.out, q.back, q.other, q.track, q.soft, q.shown, q.last, q.mixed, q.mixed_paint, q.kept, q.kept_paint, q.kept_guide, q.old, q.old_paint, q.haze, q.sheen] { d.destroy(b) } }
     let n = wide * high
     let m = out_wide * out_high
     t.sheets = [Sheets {
@@ -684,7 +691,7 @@ priv fn Tracer.lay_sheets(mut t: Tracer, d: bgpu.Device, wide: u64, high: u64, o
         one: storage(d, "one", n * PER_PIXEL), two: storage(d, "two", n * PER_PIXEL), out: storage(d, "out", m * 8)
         track: storage(d, "track", n * PER_PIXEL), soft: storage(d, "soft", n * PER_PIXEL), shown: storage(d, "shown", m * PER_PIXEL), last: storage(d, "last", m * PER_PIXEL), mixed: storage(d, "mixed", n * PER_PIXEL), mixed_paint: storage(d, "mixed paint", n * PER_PIXEL)
         kept: storage(d, "kept", n * PER_PIXEL), kept_paint: storage(d, "kept paint", n * PER_PIXEL), kept_guide: storage(d, "kept guide", n * PER_PIXEL)
-        old: storage(d, "old", n * PER_PIXEL), old_paint: storage(d, "old paint", n * PER_PIXEL), haze: storage(d, "haze", n * PER_PIXEL)
+        old: storage(d, "old", n * PER_PIXEL), old_paint: storage(d, "old paint", n * PER_PIXEL), haze: storage(d, "haze", n * PER_PIXEL), sheen: storage(d, "sheen", n * PER_PIXEL)
         back: d.create_buffer(label: "back", size: m * 8, usage: bgpu_types.BufferUsages.COPY_DST | bgpu_types.BufferUsages.MAP_READ)
         other: d.create_buffer(label: "other", size: m * 8, usage: bgpu_types.BufferUsages.COPY_DST | bgpu_types.BufferUsages.MAP_READ)
     }]
@@ -861,7 +868,7 @@ pub fn Tracer.draw(mut t: Tracer, d: bgpu.Device, s: Stage, shot: Shot, light: L
         pass.set_bind_group(0, t.groups[2 + i])
         pass.dispatch_workgroups(x, y)
     }
-    if s.mists.len() > 0 {
+    if s.mists.len() > 0 || s.gleams() {
         pass.set_pipeline(t.veil)
         pass.set_bind_group(0, t.groups[3 + STEPS])
         pass.dispatch_workgroups(x, y)

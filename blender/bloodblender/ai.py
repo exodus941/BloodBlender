@@ -23,6 +23,7 @@ PORT = 9798
 VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26")
 MINE = "bloodblender_ai"  # On what an AI made or set: each setting with the value it gave.
 WAIT = 60.0
+CLOSED = "The preview is not open, so there is no picture. The person can open it from Blender's sidebar, tab Blood."
 
 ABOUT = """You share a live Blender scene with a person, who sees every change at once in Blender and in the BloodBlender preview.
 Start with read_scene. Build only with parts that find_parts lists, so that all of it stays editable. Prefer modifiers, node inputs and keyframes over many fixed objects.
@@ -79,8 +80,28 @@ def settings_of(x):
     return out
 
 
+def ports(sockets):
+    """A node's inputs or outputs by name. Of several with one name, as a Math node has, the later ones get a number."""
+    out, seen = {}, {}
+    for s in sockets:
+        if s.enabled:
+            seen[s.name] = seen.get(s.name, 0) + 1
+            out[s.name if seen[s.name] == 1 else f"{s.name} {seen[s.name]}"] = s
+    return out
+
+
+def port(sockets, name):
+    """One of them by that name, or by its place, counted from 0."""
+    all_ = ports(sockets)
+    if name in all_:
+        return all_[name]
+    if str(name).isdigit() and int(name) < len(all_):
+        return list(all_.values())[int(name)]
+    return None
+
+
 def inputs_of(n):
-    return {s.name: {"kind": s.type.lower(), "value": plain(getattr(s, "default_value", None)), "linked": s.is_linked} for s in n.inputs if s.enabled}
+    return {k: {"kind": s.type.lower(), "value": plain(getattr(s, "default_value", None)), "linked": s.is_linked} for k, s in ports(n.inputs).items()}
 
 
 def node_classes(prefix):
@@ -111,7 +132,7 @@ def find_parts(kind, name=""):
     t = bpy.data.node_groups.new("find", tree)
     try:
         n = t.nodes.new(name)
-        return {"settings": settings_of(n), "inputs": inputs_of(n), "outputs": [s.name for s in n.outputs if s.enabled]}
+        return {"settings": settings_of(n), "inputs": inputs_of(n), "outputs": list(ports(n.outputs))}
     except RuntimeError as e:
         raise Wrong(f"There is no {kind} {name}. {e}")
     finally:
@@ -187,9 +208,12 @@ def one(o):
 def read_scene(names=None):
     s = bpy.context.scene
     r = s.render
+    gone = [n for n in names or () if n not in s.objects]
+    if gone:
+        raise Wrong(f"There is no {' and no '.join(gone)}. The scene has {', '.join(o.name for o in s.objects) or 'no objects'}.")
     objects = [o for o in s.objects if not names or o.name in names]
     out = {"scene": {"frames": [s.frame_start, s.frame_end], "now": s.frame_current, "fps": r.fps / r.fps_base, "picture": [r.resolution_x, r.resolution_y], "camera": s.camera.name if s.camera else None, "film": film.on(s)},
-           "objects": [one(o) for o in objects[:200]], "materials": [m.name for m in bpy.data.materials if m.users]}
+           "objects": [one(o) for o in objects[:200]], "materials": sorted({x.material.name for o in objects for x in o.material_slots if x.material})}
     if foley.strips(s):
         out["sounds"] = foley.told(s)
     if len(objects) > 200:
@@ -223,8 +247,8 @@ def owner_of(x, path):
             if from_ is None or name not in from_:
                 raise Wrong(f"There is no {head[:-1]} {name} on {x.name}.")
             x = from_[name]
-            if head == "nodes" and ".".join(parts) in x.inputs:
-                return x.inputs[".".join(parts)], "default_value"
+            if head == "nodes" and port(x.inputs, ".".join(parts)):
+                return port(x.inputs, ".".join(parts)), "default_value"
         elif head in {"data", "dof", "node_group", "world"}:
             x = getattr(x, head, None)
             if x is None:
@@ -437,17 +461,16 @@ def nodes(c):
         for a, v in n.get("settings", {}).items():
             write(x, a, v)
         for a, v in n.get("inputs", {}).items():
-            s = next((s for s in x.inputs if s.name == a and s.enabled), None)
+            s = port(x.inputs, a)
             if s is None:
-                raise Wrong(f"{n['name']} has no input {a}. It has {[s.name for s in x.inputs if s.enabled]}.")
+                raise Wrong(f"{n['name']} has no input {a}. It has {list(ports(x.inputs))}.")
             s.default_value = [*v, 1.0] if isinstance(v, list) and len(v) == 3 and s.type == "RGBA" else v
     for a, out, b, into in c.get("links", []):
         if a not in t.nodes or b not in t.nodes:
             raise Wrong(f"There is no node {a if a not in t.nodes else b}. There are {[n.name for n in t.nodes]}.")
-        x = next((s for s in t.nodes[a].outputs if s.name == out and s.enabled), None)
-        y = next((s for s in t.nodes[b].inputs if s.name == into and s.enabled), None)
+        x, y = port(t.nodes[a].outputs, out), port(t.nodes[b].inputs, into)
         if x is None or y is None:
-            raise Wrong(f"{a} gives {[s.name for s in t.nodes[a].outputs if s.enabled]}; {b} takes {[s.name for s in t.nodes[b].inputs if s.enabled]}.")
+            raise Wrong(f"{a} gives {list(ports(t.nodes[a].outputs))}; {b} takes {list(ports(t.nodes[b].inputs))}.")
         t.links.new(x, y)
 
 
@@ -577,12 +600,12 @@ add: kind, name, location, rotation, scale, smooth, settings (of the shape, or o
 set: object or material, values {path: value}. Paths: location, rotation, scale, data.lens, data.dof.use_dof, data.energy, modifiers.NAME.setting, and for a material nodes.NAME.Input
 modifier: object, name, type, settings, group (for type NODES)
 material: name, principled {"Base Color": [r,g,b], "Roughness": 0.2}, on [objects]
-nodes: material, group or world true; add [{type, name, settings, inputs, at}], links [[from, output, to, input]], inputs [{name, type, value}] that a group shows as sliders
+nodes: material, group or world true; add [{type, name, settings, inputs, at}], links [[from, output, to, input]], inputs [{name, type, value}] that a group shows as sliders. Where a node has two inputs of one name, the second is called Value 2 and so on
 keyframes: object, path, keys [[frame, value]], interpolation (BEZIER, LINEAR, CONSTANT, ...). They replace that path's keys
 parent: object, to
 delete: object
 sound: kind (""" + ", ".join(foley.SOUNDS) + """) with frame, where it lands, or with hits_of [objects], which finds every hit in their motion and sounds each as hard as it is. Also pitch (1), seconds (for """ + ", ".join(foley.LONG) + """), room (0 to 1), volume (1). With the name of one that is there it is made another way, or removed with remove true
-scene: values {frames: [first, last], fps, picture: [w, h], camera, now, world_color, film: {look, amount}}. film grades the preview and Blender's render alike, as a node group in the compositor: """ + ", ".join(film.LOOKS) + ". amount is 0 to 2",
+scene: values {frames: [first, last], fps, picture: [w, h], camera, now, world_color, film: {look, amount}}. film grades the preview and Blender's render alike, as a node group in the compositor. Its looks: """ + "; ".join(f'"{k}"' for k in film.LOOKS) + ". amount is 0 to 2",
      "inputSchema": schema(["label", "steps"], label={"type": "string", "description": "What this does, in a few words the person will read."}, steps={**LIST, "items": {"type": "object"}},
                            over_hand_edits={"type": "boolean", "description": "Only if the person asked to change what they had set by hand."})},
     {"name": "camera_move", "description": """Films with weight: BloodGrip works out how a camera with a real body behind it makes a move, and writes it as keyframes. Prefer it to bare camera keyframes. It answers with a report. A FAULT means this support cannot make that move, and says what to change; do that and call again.
@@ -673,7 +696,7 @@ class Desk:
                     heads["Mcp_Session_Id"] = key
                     desk.base.changed_scene()
                     want = p.get("protocolVersion")
-                    result = {"protocolVersion": want if want in VERSIONS else VERSIONS[0], "capabilities": {"tools": {}}, "serverInfo": {"name": "bloodblender", "title": "BloodBlender", "version": "0.1.0"}, "instructions": ABOUT}
+                    result = {"protocolVersion": want if want in VERSIONS else VERSIONS[0], "capabilities": {"tools": {}}, "serverInfo": {"name": "bloodblender", "title": "BloodBlender", "version": ".".join(map(str, desk.base.bl_info["version"]))}, "instructions": ABOUT}
                 elif key not in desk.sessions:
                     return self.reply(404 if key else 400, {"jsonrpc": "2.0", "id": m["id"], "error": {"code": -32600, "message": "Start with initialize."}})
                 elif m["method"] == "ping":
@@ -691,6 +714,9 @@ class Desk:
             daemon_threads = True
             # Two Blenders must not share the port, which Windows would otherwise allow.
             allow_reuse_address = False
+
+            def handle_error(self, *_):
+                """An AI that hangs up in the middle is nothing to report in Blender's console."""
 
         try:
             self.server = Server(("127.0.0.1", PORT), Handler)
@@ -734,7 +760,7 @@ class Desk:
             if time.monotonic() - job.setdefault("since", time.monotonic()) < 20:
                 self.asked.put(job)
                 return False
-            answer = said("The preview is not open, so there is no picture. The person can open it from Blender's sidebar, tab Blood.", True)
+            answer = said("The preview sent no picture in time. It may be busy with an export. Try again in a moment." if self.base.link.connected else CLOSED, True)
         job["answer"] = answer
         job["done"].set()
         return True
@@ -751,6 +777,10 @@ class Desk:
             return said(json.dumps(find_parts(a["kind"], a.get("name", ""))))
         if name == "see":
             if not job.get("sent"):
+                if not b.link.connected:
+                    raise Wrong(CLOSED)
+                if not any(o.type in {"MESH", "CURVE", "SURFACE", "FONT", "META", "CURVES"} and o.visible_get() for o in bpy.context.view_layer.objects):
+                    raise Wrong("There is nothing in the scene to see yet.")
                 self.show("is looking")
                 self.picture, job["sent"] = None, time.monotonic()
                 b.link.send(b.WANT)

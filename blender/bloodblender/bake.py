@@ -437,7 +437,8 @@ def main(job):
         top = {}
 
         def save(name, rgba):
-            (np.clip(rgba, 0, 1) * 255 + 0.5).astype(np.uint8).tofile(inside(name))
+            # Rounded up or down by chance, or a soft fade would come out as rings.
+            (np.clip(rgba, 0, 1) * 255 + np.random.default_rng(1).random(rgba.shape, np.float32) * 0.999).astype(np.uint8).tofile(inside(name))
         read = {k: pixels(v) for k, v in images.items()}
         ones = np.ones((PAGE, PAGE), np.float32)
         if "color" in read or "alpha" in read:

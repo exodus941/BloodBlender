@@ -404,8 +404,8 @@ class Baker:
                         print("BloodBlender: could not bake", name, "see", os.path.join(self.folder, "log.txt"))
                 self.asked = {}
             return came
-        playing = any(w.screen.is_animation_playing for w in bpy.context.window_manager.windows)
-        if self.wanted and not playing and time.monotonic() - self.since > CALM:
+        # The steps of a timeline that plays are no edits, so that goes on meanwhile.
+        if self.wanted and time.monotonic() - self.since > CALM:
             self.start()
         return False
 
@@ -1347,8 +1347,16 @@ def hear(kind, data):
         w, h = struct.unpack_from("<II", data)
         px = np.frombuffer(data, np.uint8, offset=8).reshape(h, w, 4)
         # An AI sees no more in a larger one.
-        k = max(1, -(-max(w, h) // 1280))
-        px = px[::k, ::k, 2::-1]
+        px = px[:, :, 2::-1]
+        if max(w, h) > 1280:
+            # Each new row and column between the two it falls between.
+            for axis, n in ((0, h), (1, w)):
+                m = max(1, round(n * 1280 / max(w, h)))
+                at = np.clip((np.arange(m) + 0.5) * n / m - 0.5, 0, n - 1)
+                lo = at.astype(int)
+                part = (at - lo).astype(np.float32).reshape((-1, 1, 1) if axis == 0 else (1, -1, 1))
+                px = np.take(px, lo, axis) * (1 - part) + np.take(px, np.minimum(lo + 1, n - 1), axis) * part
+            px = np.rint(px).astype(np.uint8)
         if desk:
             desk.picture = ai.png(px.shape[1], px.shape[0], px.tobytes())
         return
@@ -1472,10 +1480,12 @@ def changed(scene, deps):
 @persistent
 def framed(scene, deps):
     """The timeline was moved or plays. Blender says so here only, and nothing was edited by it."""
-    steps = hand.steps
+    steps, since = hand.steps, baker.since if baker else 0.0
     hand.playing = True
     changed(scene, deps)
     hand.steps, hand.playing = steps, False
+    if baker:
+        baker.since = since
     # A volume has another file on each frame, and that is no update to Blender.
     if any(o.type == "VOLUME" for o in scene.objects):
         changed_scene()

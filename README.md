@@ -58,6 +58,11 @@ While the add-on is on, any AI on this computer that speaks MCP can link. For Cl
 The AI cannot run code or open files, and only programs on this computer can link. The window shows the name of the AI
 that is linked.
 
+![A lighthouse at dusk with a turning beam and a small fire](docs/ai.png)
+
+Claude built this over the link, with these tools alone: rocks from geometry nodes, a sea, a beam that turns, a fire, a
+crane shot, a film look and sound. Every part of it is an ordinary Blender thing.
+
 ## Use
 
 | In the window | Does |
@@ -107,7 +112,7 @@ what changed, checks it against GitHub's checksum, and renews itself and the add
 ## Limits
 
 - Principled and Emission shaders with pictures plugged straight in show at once. Other materials are baked by a second
-  Blender, unseen, once you pause. Until then a plain version stands in. Baked materials do not animate.
+  Blender, unseen, a moment after you stop editing. Until then a plain version stands in. Baked materials do not animate.
 - Clear coat and glass get one strength for each material.
 - Cloth on a mesh of more than 5,000 faces is worked out on a simpler copy, which your full mesh follows. The Simulate
   tab tells you when that happens.

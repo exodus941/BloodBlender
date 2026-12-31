@@ -75,6 +75,7 @@ struct Mists { count: vec4u, ones: array<Mist> }
 @group(0) @binding(20) var<storage, read_write> haze: array<vec4f>;
 @group(0) @binding(21) var<storage, read_write> bare: array<vec4f>;
 @group(0) @binding(22) var<storage, read> bare_paint: array<vec4f>;
+@group(0) @binding(23) var<storage, read_write> sheen: array<vec4f>;
 
 // Whether the last picture has light for the surface a pixel shows now.
 fn known(i: u32) -> bool {
@@ -121,19 +122,27 @@ fn sky(d: vec3f) -> vec3f {
     return mix(F.ground.rgb, F.sky.rgb, smoothstep(-0.25, 0.35, d.z));
 }
 
-struct Hit { t: f32, thing: u32, at: vec3f, n: vec3f, face: vec3f, color: vec3f, metal: f32, rough: f32, glow: vec3f, ior: f32, clear: f32, coat: f32, coat_rough: f32, inside: bool, gap: f32, paint: u32 }
+struct Hit { t: f32, thing: u32, at: vec3f, n: vec3f, face: vec3f, color: vec3f, metal: f32, rough: f32, glow: vec3f, ior: f32, clear: f32, coat: f32, coat_rough: f32, inside: bool, gap: f32, paint: u32,
+    before: vec3f, // the glow of half see-through things on the way, which every ray gets its share of
+}
 
 fn corner(i: u32) -> vec3f { return vec3f(corners[i], corners[i + 1u], corners[i + 2u]); }
 
-// How solid a surface is where a ray met it, by its picture. Anything is there from `bar` up.
+// How solid a surface is where a ray met it, by its number and its picture. Anything is there from `bar` up. So what is
+// half see-through is half as bright too, and what is behind it is not bent, as in Blender.
 var<private> bar: f32 = 0.5;
+fn material_of(x: RayIntersection) -> u32 { let first = things[x.instance_custom_data].first; return palette[first.z + slots[first.y + x.primitive_index]]; }
+// Its place in its pictures.
+fn spot_of(x: RayIntersection) -> vec2f {
+    let i = (things[x.instance_custom_data].first.x + x.primitive_index * 3u) * 8u; let b = x.barycentrics;
+    return vec2f(corners[i + 6u], corners[i + 7u]) * (1.0 - b.x - b.y) + vec2f(corners[i + 14u], corners[i + 15u]) * b.x + vec2f(corners[i + 22u], corners[i + 23u]) * b.y;
+}
+fn glow_by_picture(layer: f32, uv: vec2f, glow: vec3f) -> vec3f { return linear(picture(layer, uv).rgb) * max(max(glow.r, glow.g), max(glow.b, 1.0)); }
 fn there(x: RayIntersection) -> f32 {
     let first = things[x.instance_custom_data].first;
-    let layer = materials[palette[first.z + slots[first.y + x.primitive_index]]].more.z;
-    if (layer < 0.0) { return 1.0; }
-    let i = (first.x + x.primitive_index * 3u) * 8u; let b = x.barycentrics;
-    let uv = vec2f(corners[i + 6u], corners[i + 7u]) * (1.0 - b.x - b.y) + vec2f(corners[i + 14u], corners[i + 15u]) * b.x + vec2f(corners[i + 22u], corners[i + 23u]) * b.y;
-    return picture(layer, uv).a;
+    let m = palette[first.z + slots[first.y + x.primitive_index]]; let layer = materials[m].more.z; let solid = materials[m].body.z;
+    if (layer < 0.0) { return solid; }
+    return picture(layer, spot_of(x)).a * solid;
 }
 
 // The nearest surface along a ray, with its material worked out. `t` is negative for the sky.
@@ -141,14 +150,19 @@ fn look(o: vec3f, d: vec3f) -> Hit {
     var h: Hit;
     h.t = -1.0;
     // Past the holes in decals and the like, a few at most.
-    var x: RayIntersection; var near = 0.0;
+    var x: RayIntersection; var near = 0.0; var shared_ = false;
     for (var i = 0; i < 8; i++) {
         var q: ray_query;
         rayQueryInitialize(&q, world, RayDesc(0u, 0xFFu, near, 100000.0, o, d));
         rayQueryProceed(&q);
         x = rayQueryGetCommittedIntersection(&q);
         if (x.kind == RAY_QUERY_INTERSECTION_NONE) { return h; }
-        if (there(x) >= bar) { break; }
+        let solid = there(x); let gives = materials[material_of(x)];
+        shared_ = solid < 1.0;
+        if (shared_ && solid > 0.0) { if (gives.more.y < 0.0) { h.before += gives.glow.rgb * solid; } else { h.before += glow_by_picture(gives.more.y, spot_of(x), gives.glow.rgb) * solid; } }
+        if (solid >= bar) { break; }
+        // The next layer is another throw, but for the first ray, which must not jump about.
+        if (bar != 0.5) { bar = max(fract(bar * 97.31 + 0.6180339), 0.004); }
         near = x.t + 0.000002 + 0.00001 * x.t;
     }
     h.t = x.t;
@@ -171,11 +185,11 @@ fn look(o: vec3f, d: vec3f) -> Hit {
     h.paint = m;
     let color = materials[m].color; let glow = materials[m].glow; let body = materials[m].body; let maps = materials[m].maps; let more = materials[m].more;
     h.color = color.rgb; h.metal = color.w; h.glow = glow.rgb; h.rough = glow.w;
-    h.ior = body.x; h.clear = max(body.y, 1.0 - body.z); h.coat = body.w; h.coat_rough = maps.x;
+    h.ior = body.x; h.clear = body.y; h.coat = body.w; h.coat_rough = maps.x;
     if (maps.y >= 0.0) { h.color = linear(picture(maps.y, uv).rgb); }
     if (maps.z >= 0.0) { h.rough = picture(maps.z, uv).g; }
     if (maps.w >= 0.0) { h.metal = picture(maps.w, uv).b; }
-    if (more.y >= 0.0) { h.glow = linear(picture(more.y, uv).rgb) * max(max(glow.r, glow.g), max(glow.b, 1.0)); }
+    if (more.y >= 0.0) { h.glow = glow_by_picture(more.y, uv, glow.rgb); }
     if (more.x >= 0.0) {
         let e1 = turn * (b - a); let e2 = turn * (c - a); let d1 = ub - ua; let d2 = uc - ua;
         let k = d1.x * d2.y - d2.x * d1.y;
@@ -186,6 +200,7 @@ fn look(o: vec3f, d: vec3f) -> Hit {
             h.n = normalize(flat_t * bump.x + cross(h.n, flat_t) * bump.y * sign(k) + h.n * max(bump.z, 0.05));
         }
     }
+    if (shared_) { h.glow = vec3f(0.0); }
     h.inside = dot(h.face, d) > 0.0;
     if (h.inside) { h.face = -h.face; }
     if (dot(h.n, h.face) < 0.0) { h.n = -h.n; }
@@ -258,7 +273,7 @@ fn poured(p: vec3f, whose: u32) -> vec3f {
 fn open_way(o: vec3f, d: vec3f, far: f32, smoky: bool) -> vec3f {
     var from_ = o; var left = far; var pass_ = vec3f(1.0);
     if (smoky && mists.count.x > 0u) { pass_ *= mist_way(o, d, far); if (pass_.x < 0.002) { return vec3f(0.0); } }
-    for (var i = 0; i < 4; i++) {
+    for (var i = 0; i < 8; i++) {
         var q: ray_query;
         rayQueryInitialize(&q, world, RayDesc(0u, 0xFFu, 0.0, left, from_, d));
         rayQueryProceed(&q);
@@ -267,7 +282,7 @@ fn open_way(o: vec3f, d: vec3f, far: f32, smoky: bool) -> vec3f {
         let first = things[x.instance_custom_data].first;
         let m = palette[first.z + slots[first.y + x.primitive_index]];
         let hole = 1.0 - there(x);
-        let clear = max(max(materials[m].body.y * (1.0 - materials[m].color.w), 1.0 - materials[m].body.z), hole);
+        let clear = max(materials[m].body.y * (1.0 - materials[m].color.w), hole);
         if (clear < 0.01) { return vec3f(0.0); }
         if (hole > 0.0) { pass_ *= hole; } else { pass_ *= mix(vec3f(1.0), materials[m].color.rgb, 0.5) * clear * 0.92; }
         from_ += d * (x.t + 0.000005 + 0.00001 * x.t + 0.000001 * (abs(from_.x) + abs(from_.y) + abs(from_.z))); left -= x.t;
@@ -411,7 +426,9 @@ fn follow(o_: vec3f, d_: vec3f, first: Hit) -> vec3f {
             let far = select(100000.0, h.t, h.t >= 0.0);
             if (mirror) { let g = gas(o, d, far, 24.0); light += keep * g.rgb; keep *= g.w; } else { keep *= mist_way(o, d, far); }
         }
-        if (h.t < 0.0) { if (b == 0 && F.seen.w > 0.5) { light += F.seen.rgb; } else { light += keep * sky(d); } break; }
+        // `veil` adds what the eye itself sees of it.
+        if (b > 0) { light += keep * h.before; }
+        if (h.t < 0.0) { if (b == 0 && F.seen.w > 0.5) { light += keep * F.seen.rgb; } else { light += keep * sky(d); } break; }
         light += keep * h.glow;
         if (b == i32(F.opts.x)) { break; }
         light += keep * lamp(h, -d);
@@ -485,22 +502,51 @@ fn trace(@builtin(global_invocation_id) id: vec3u) {
     soft[i] = select(vec4f(0.0), soft[i], F.size.w > 0.0) + vec4f(gentle, 0.0);
 }
 
-// Smoke and fire in front of the finished light. They have no surface to carry light along with, so they come after
+// The glow of half see-through things in front of what is solid, each dimmed by those before it. No chance is in it.
+fn gleam(o: vec3f, d: vec3f) -> vec3f {
+    var sum = vec3f(0.0); var keep = 1.0; var near = 0.0;
+    for (var i = 0; i < 12; i++) {
+        var q: ray_query;
+        rayQueryInitialize(&q, world, RayDesc(0u, 0xFFu, near, 100000.0, o, d));
+        rayQueryProceed(&q);
+        let x = rayQueryGetCommittedIntersection(&q);
+        if (x.kind == RAY_QUERY_INTERSECTION_NONE) { break; }
+        let solid = there(x); if (solid >= 0.999) { break; }
+        let gives = materials[material_of(x)];
+        if (gives.more.y < 0.0) { sum += keep * solid * gives.glow.rgb; } else { sum += keep * solid * glow_by_picture(gives.more.y, spot_of(x), gives.glow.rgb); }
+        keep *= 1.0 - solid; if (keep < 0.004) { break; }
+        near = x.t + 0.000002 + 0.00001 * x.t;
+    }
+    return sum;
+}
+fn aim_at(spot: vec2f) -> array<vec3f, 2> {
+    if (F.plane.z > 0.5) { return array<vec3f, 2>(F.eye.xyz + F.right.xyz * spot.x - F.up.xyz * spot.y, normalize(F.ahead.xyz)); }
+    return array<vec3f, 2>(F.eye.xyz, normalize(F.ahead.xyz + F.right.xyz * spot.x - F.up.xyz * spot.y));
+}
+
+// Smoke and fire in front of the finished light, and glow that one sees through. They have no surface to carry light along with, so they come after
 // everything that goes by surfaces.
 @compute @workgroup_size(8, 8)
 fn veil(@builtin(global_invocation_id) id: vec3u) {
     if (f32(id.x) >= F.size.x || f32(id.y) >= F.size.y) { return; }
     let i = id.y * u32(F.size.x) + id.x;
     seed = vec4u(id.x, id.y, u32(F.size.z), 977u);
-    let spot = (vec2f(id.xy) + 0.5 + F.shift.xy - F.size.xy * 0.5) / F.size.y * 2.0 * F.ahead.w + vec2f(F.plane.x, -F.plane.y);
-    var o = F.eye.xyz; var d = normalize(F.ahead.xyz + F.right.xyz * spot.x - F.up.xyz * spot.y);
-    if (F.plane.z > 0.5) { o = F.eye.xyz + F.right.xyz * spot.x - F.up.xyz * spot.y; d = normalize(F.ahead.xyz); }
-    var g = gas(o, d, guide[i].w, 72.0);
-    if (!(g.x + g.y + g.z < 1e9)) { g = vec4f(0.0, 0.0, 0.0, 1.0); }
+    let mid = (vec2f(id.xy) + 0.5 + F.shift.xy - F.size.xy * 0.5) / F.size.y * 2.0 * F.ahead.w + vec2f(F.plane.x, -F.plane.y);
     let had = floor(F.size.w / max(F.opts.y, 1.0) + 0.5);
+    // Drawn at full size, a pixel gets looks at all its parts, spread evenly. Drawn smaller, the upscaler smooths edges.
+    let looks = select(1.0, clamp(F.opts.y, 1.0, 16.0), F.shift.z >= 1.0); let from_ = dice().xy; var shine = vec3f(0.0);
+    for (var k = 0.0; k < looks; k += 1.0) {
+        let off = (fract(from_ + k * vec2f(0.7548777, 0.5698403)) - 0.5) * select(0.0, 1.0, F.shift.z >= 1.0 && (looks > 1.0 || had > 0.0)) / F.size.y * 2.0 * F.ahead.w;
+        let ray = aim_at(mid + off); shine += gleam(ray[0], ray[1]) / looks;
+    }
+    sheen[i] = vec4f(mix(sheen[i].rgb, shine, 1.0 / (had + 1.0)), 0.0);
+    if (had == 0.0) { sheen[i] = vec4f(shine, 0.0); }
+    var g = vec4f(0.0, 0.0, 0.0, 1.0);
+    if (mists.count.x > 0u) { let r = aim_at(mid); g = gas(r[0], r[1], guide[i].w, 72.0); }
+    if (!(g.x + g.y + g.z < 1e9)) { g = vec4f(0.0, 0.0, 0.0, 1.0); }
     if (had > 0.0) { g = mix(haze[i], g, 1.0 / (had + 1.0)); } else if (F.opts.w > 0.5) { g = mix(haze[i], g, 0.45); }
     haze[i] = g;
-    bare[i] = vec4f(bare[i].rgb * g.w + g.rgb / max(bare_paint[i].rgb, vec3f(0.0001)), bare[i].w);
+    bare[i] = vec4f(bare[i].rgb * g.w + (g.rgb + sheen[i].rgb) / max(bare_paint[i].rgb, vec3f(0.0001)), bare[i].w);
 }
 "#
 
