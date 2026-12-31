@@ -14,7 +14,7 @@ Plasticity: connect its own bridge to Blender. Its meshes then arrive here too.
 | Drag, right drag, wheel | Turn, slide, zoom. This takes the view over from Blender |
 | Settings, Look through | Blender's 3D view, any camera in the file, or a view of your own |
 | Settings, Quality | How large it draws before it enlarges the picture: half, two thirds, or all |
-| Settings, Upscaler | How it enlarges: its own way, or AMD's FSR 3. An EXE keeps the choice |
+| Settings, Upscaler | How it enlarges: AMD's FSR 3, or its own way. An EXE keeps the choice |
 
 | Export | Gives |
 |---|---|

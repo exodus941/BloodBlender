@@ -23,7 +23,7 @@ pub struct Knobs {
     /// How large it is drawn before it is enlarged: 0 fast, 1 balanced, 2 every pixel, 3 as fits the card.
     pub quality: u32 = 1
     /// How it is enlarged: 0 this program's own way, 1 AMD's FSR 3.
-    pub enlarge: u32 = 0
+    pub enlarge: u32 = 1
     pub at_x: f32 = 0.0
     pub at_y: f32 = 0.0
     pub at_z: f32 = 0.6
