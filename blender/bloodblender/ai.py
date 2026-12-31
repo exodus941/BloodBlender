@@ -17,7 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import bpy
 from mathutils import Matrix
 
-from . import grip
+from . import film, grip
 
 PORT = 9798
 VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26")
@@ -183,7 +183,7 @@ def read_scene(names=None):
     s = bpy.context.scene
     r = s.render
     objects = [o for o in s.objects if not names or o.name in names]
-    out = {"scene": {"frames": [s.frame_start, s.frame_end], "now": s.frame_current, "fps": r.fps / r.fps_base, "picture": [r.resolution_x, r.resolution_y], "camera": s.camera.name if s.camera else None},
+    out = {"scene": {"frames": [s.frame_start, s.frame_end], "now": s.frame_current, "fps": r.fps / r.fps_base, "picture": [r.resolution_x, r.resolution_y], "camera": s.camera.name if s.camera else None, "film": film.on(s)},
            "objects": [one(o) for o in objects[:200]], "materials": [m.name for m in bpy.data.materials if m.users]}
     if len(objects) > 200:
         out["more"] = f"{len(objects) - 200} more objects. Ask for them by name."
@@ -507,6 +507,13 @@ def change(steps, over):
                         s.camera = get(v)
                     elif k == "now":
                         s.frame_set(int(v))
+                    elif k == "film":
+                        if v.get("look") in film.LOOKS:
+                            film.give(s, v["look"], min(max(float(v.get("amount", 1.0)), 0.0), 2.0))
+                        elif v.get("look") is None:
+                            film.take_off(s)
+                        else:
+                            raise Wrong(f"The film looks are {list(film.LOOKS)}, or null for none.")
                     elif k == "world_color":
                         if s.world is None:
                             s.world = bpy.data.worlds.new("World")
@@ -515,7 +522,7 @@ def change(steps, over):
                             b.inputs[0].default_value = (*v[:3], 1.0)
                         s.world.color = v[:3]
                     else:
-                        raise Wrong(f"The scene has frames, fps, picture, camera, now and world_color, not {k}.")
+                        raise Wrong(f"The scene has frames, fps, picture, camera, now, film and world_color, not {k}.")
             else:
                 raise Wrong(f"There is no step {do}.")
         except Wrong as e:
@@ -549,7 +556,7 @@ nodes: material, group or world true; add [{type, name, settings, inputs, at}], 
 keyframes: object, path, keys [[frame, value]], interpolation (BEZIER, LINEAR, CONSTANT, ...). They replace that path's keys
 parent: object, to
 delete: object
-scene: values {frames: [first, last], fps, picture: [w, h], camera, now, world_color}""",
+scene: values {frames: [first, last], fps, picture: [w, h], camera, now, world_color, film: {look, amount}}. film grades the preview and Blender's render alike, as a node group in the compositor: """ + ", ".join(film.LOOKS) + ". amount is 0 to 2",
      "inputSchema": schema(["label", "steps"], label={"type": "string", "description": "What this does, in a few words the person will read."}, steps={**LIST, "items": {"type": "object"}},
                            over_hand_edits={"type": "boolean", "description": "Only if the person asked to change what they had set by hand."})},
     {"name": "camera_move", "description": """Films with weight: BloodGrip works out how a camera with a real body behind it makes a move, and writes it as keyframes. Prefer it to bare camera keyframes. It answers with a report. A FAULT means this support cannot make that move, and says what to change; do that and call again.
@@ -581,6 +588,7 @@ class Desk:
     def __init__(self, base):
         self.base, self.asked, self.sessions = base, queue.Queue(), {}
         self.doing, self.until, self.last, self.picture = "", 0.0, None, None
+        self.deep = 1  # How many steps of undo lead back over the last change that worked.
         self.server = None
         desk = self
 
@@ -729,7 +737,8 @@ class Desk:
             if self.last is None or self.last != b.hand.steps:
                 raise Wrong("Something has been done since, so that is the person's to undo.")
             self.last = None
-            b.step_back(False)
+            for _ in range(self.deep):
+                b.step_back(False)
             self.show("took back its last change")
             return said("Taken back.")
         if name == "camera_move":
@@ -738,17 +747,24 @@ class Desk:
             raise Wrong(f"There is no tool {name}.")
         label = " ".join(str(a.get("label", "a change")).split())[:80]
         self.show(label)
+        good = self.last is not None and self.last == b.hand.steps
         bpy.ops.ed.undo_push(message="Before an AI's change")
         try:
             made = change(a["steps"], bool(a.get("over_hand_edits")))
         except Wrong:
             # Whatever the steps before did goes with it.
-            bpy.ops.ed.undo_push(message="An AI's change that failed")
-            b.step_back(False)
+            self.back_out(good)
             raise
         bpy.ops.ed.undo_push(message=f"{job['who']}: {label}")
-        self.last = b.hand.steps
+        self.last, self.deep = b.hand.steps, 1
         return said(json.dumps({"done": label, "made": made}))
+
+    def back_out(self, good):
+        """Takes back what a change did before it failed. The change before it, if it was `good`, can still be undone."""
+        bpy.ops.ed.undo_push(message="An AI's change that failed")
+        self.base.step_back(False)
+        if good:
+            self.last, self.deep = self.base.hand.steps, self.deep + 1
 
     def film(self, job, a):
         b, cam = self.base, get(a["camera"])
@@ -757,6 +773,7 @@ class Desk:
         if grip.by_hand(cam) and not a.get("over_hand_edits"):
             raise Wrong(f"The person changed this move of {cam.name} by hand. Change it only if they asked for that, with over_hand_edits.")
         self.show(f"films with a {a['support']}")
+        good = self.last is not None and self.last == b.hand.steps
         bpy.ops.ed.undo_push(message="Before an AI's change")
         try:
             if a.get("take_off"):
@@ -764,11 +781,10 @@ class Desk:
             else:
                 words, _ = grip.give(cam, {k: a[k] for k in ("support", "shake", "seed", "kg", "rough", "ease", "mm", "arm", "lenses") if k in a}, a.get("steps"))
         except grip.NoTake as why:
-            bpy.ops.ed.undo_push(message="An AI's change that failed")
-            b.step_back(False)
+            self.back_out(good)
             raise Wrong(str(why)) from None
         bpy.ops.ed.undo_push(message=f"{job['who']}: {cam.name} on a {a['support']}")
-        self.last = b.hand.steps
+        self.last, self.deep = b.hand.steps, 1
         return said(words)
 
     def close(self):

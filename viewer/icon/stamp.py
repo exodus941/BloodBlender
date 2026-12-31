@@ -11,7 +11,8 @@ h = k.BeginUpdateResourceW(sys.argv[1], False)
 if not h: sys.exit(f'cannot open it: {ctypes.get_last_error()}')
 # The add-on's files, each name and content behind its length. `carried` in update.blood reads them.
 addon, parts = pathlib.Path(__file__).resolve().parents[2] / 'blender' / 'bloodblender', b''
-for name in ('ai.py', 'bake.py', 'grip.py', 'NOTICES.txt', '__init__.py'):
+# Every part of the add-on, the one that starts it last.
+for name in [*sorted(p.name for p in addon.glob('*.py') if p.name != '__init__.py'), 'NOTICES.txt', '__init__.py']:
     data = (addon / name).read_bytes()
     parts += struct.pack('<I', len(name)) + name.encode() + struct.pack('<I', len(data)) + data
 if not k.UpdateResourceW(h, 10, 100, 1033, parts, len(parts)): sys.exit(f'add-on: {ctypes.get_last_error()}')

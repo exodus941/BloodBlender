@@ -302,7 +302,7 @@ priv fn film_step(mut r: Reel, mut pipe: Pipe, mut stage: Stage, k: Knobs, d: bg
     let each = least_u64(r.chunk, r.need - r.samples)
     let last = r.samples + each >= r.need
     let begun = std.perf.now_ns()
-    let look = Finish { exposure: k.exposure, tone: k.tone }
+    let look = Finish { exposure: k.exposure, tone: k.tone, stock: k.stock, film: k.film, grain: r.at.to_u32() + 1u32 }
     let take = Take { each, wide: r.wide, high: r.high, out_wide: r.wide, out_high: r.high, alone: true, deep: true, read: last }
     let pixels = t.draw(d, stage, camera_of(stage, view_, aspect), lighting_of(stage, k, 10u32), look, take)?
     r.samples += each
@@ -337,6 +337,8 @@ priv struct Still {
     shot: Shot = Shot {}
     light: Lighting = Lighting {}
     finish: Finish = Finish {}
+    /// The film look that goes on once the picture is whole.
+    stock: u32 = 0
     tile: u64 = 0
     samples: u64 = 0
     chunk: u64 = 2
@@ -400,6 +402,7 @@ priv fn still_step(mut r: Still, stage: Stage, d: bgpu.Device, mut t: Tracer) ->
     if r.tile < across * down { return .None }
     r.on = false
     let deep = std.mem.take(mut r.deep)
+    if r.stock > 0u32 { deep = t.develop(d, deep, r.wide, r.high, stock(r.stock.to_u64() - 1).at(r.finish.film))? }
     let made = try { std.sys.Fs.write(r.path, deep_png(deep, r.wide, r.high)?)? } catch { _ => return .Some("Could not save the picture. Is the disk full?") }
     let _ = made
     .Some("Saved ${leaf(r.path)} in ${span((std.perf.now_ns() - r.begun).to_f32() / 1000000000.0)}")
@@ -504,6 +507,7 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
                 look.seed = (std.text.parse_u64(look.holder[2]) catch { _ => 1 }).to_u32()
             }
             look.settings = stage.scene.settings.clone()
+            look.follow_film(stage.scene.film)
             if stage.seat is .Some(e) { look.seat_lens = e.lens }
         }
         if heard {
@@ -687,7 +691,9 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
                 let (w, h) = still_size(stage, look)
                 still = Still { on: true, path: "$folder/${free_name(folder, scene_name(stage), [".png"])}.png", wide: w, high: h, light: lighting_of(stage, look.knobs, 10u32), begun: std.perf.now_ns() }
                 still.shot = camera_of(stage, look.knobs, w.to_f32() / h.to_f32())
-                still.finish = Finish { exposure: look.knobs.exposure, tone: look.knobs.tone }
+                // A glow crosses from tile to tile, so the look waits for all of them.
+                still.finish = Finish { exposure: look.knobs.exposure, tone: if look.knobs.stock > 0u32 { 3 } else { look.knobs.tone }, film: look.knobs.film }
+                still.stock = look.knobs.stock
                 look.done = 0.0
                 look.note = "Rendering $w × $h"
                 if rehearsal is .Some(r) { if r.still { still.path = r.picture.clone() } }
@@ -785,7 +791,7 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
             let shot = camera_of(stage, look.knobs, pic_wide / pic_high)
             let light = lighting_of(stage, look.knobs, bounces)
             if look.knobs.enlarge == 1u32 && ratio < 1.0 && !t.fsr_ready(d) { loop { t.warm_fsr(d); if keep == "" || t.fsr_ready(d) { break } } }
-            let new_finish = Finish { exposure: look.knobs.exposure, tone: look.knobs.tone }
+            let new_finish = Finish { exposure: look.knobs.exposure, tone: look.knobs.tone, stock: look.knobs.stock, film: look.knobs.film }
             let resized = new_out_wide != out_wide || new_out_high != out_high || new_wide != wide
             let stale = heard || handled || moved || resized || shot != look.shot || new_finish != finish || !t.lit_by(light)
             if stage.scene.objects.len() > 0 && (stale || (t.gathered < ENOUGH && !playing) || stage.wanted != given) {

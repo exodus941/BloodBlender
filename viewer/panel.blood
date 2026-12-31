@@ -20,6 +20,9 @@ pub struct Knobs {
     pub sky: f32 = 1.0
     pub exposure: f32 = 0.0
     pub tone: u32 = 0
+    /// A film look: its place in `STOCKS` plus one, or 0 for the plain tones above. And how much of it shows.
+    pub stock: u32 = 0
+    pub film: f32 = 1.0
     /// How large it is drawn before it is enlarged: 0 fast, 1 balanced, 2 every pixel, 3 as fits the card.
     pub quality: u32 = 1
     /// How it is enlarged: 0 this program's own way, 1 AMD's FSR 3.
@@ -72,7 +75,7 @@ pub enum Msg {
     Frame, Do(Job), Open(Drawer), Bar, Play, Seek(f32)
     AddCamera, AddLight(u64), SetLamp(u64, f32), Studio, Focus(bool), SeatLens(f32), Side(u64, u32), Shape(u32), Set(u64, f32), Hands(bool)
     Tool(u32), Master(u32), Back, Again, Escape, Hush(u64)
-    Ask(Ask), Tab(u64), Hold(u64), Shake(f32), Retake, LetGo
+    Ask(Ask), Tab(u64), Stock(u64), Film(f32), Filmed(bool), Hold(u64), Shake(f32), Retake, LetGo
 }
 
 /// Everything the window draws from.
@@ -165,6 +168,10 @@ pub struct Look {
     pub shake: f32 = 1.0
     pub seed: u32 = 1
     pub shaken: bool = false
+    /// Whether Blender's own render has the film look too.
+    pub filmed: bool = false
+    /// The look here before Blender's came, to go back to when that is undone.
+    priv before: Option<(u32, f32)> = .None
     /// Who leads: 0 Blender, 1 both alike, 2 this window. And steps to take in Blender's history.
     pub master: u32 = 1
     pub steps: i32 = 0
@@ -186,6 +193,27 @@ pub struct Look {
 pub fn Look.pane(s: Look) -> Pane {
     let (wide, high) = s.picture_size()
     Pane { shot: s.shot, wide, high, x: (s.wide - wide) * 0.5, y: (s.high - high) * 0.5 }
+}
+
+/// Puts the film look on Blender's render as well, or takes it off there.
+priv fn Look.develop(mut s: Look, on: bool) {
+    s.filmed = on
+    s.before = .None
+    s.order = .Some(Order { what: "film", value: s.knobs.film, matrix: if on { [s.knobs.stock.to_f32()] } else { [] } })
+}
+
+/// Takes over the look that is on Blender's render, whoever put it there, and lets go of it when it is gone.
+pub fn Look.follow_film(mut s: Look, film: [f32]) {
+    if film.len == 2 {
+        if !s.filmed { s.before = .Some((s.knobs.stock, s.knobs.film)) }
+        s.knobs.stock = film[0].to_u32()
+        s.knobs.film = film[1]
+    } else if s.before is .Some((stock, much)) {
+        s.knobs.stock = stock
+        s.knobs.film = much
+        s.before = .None
+    }
+    s.filmed = film.len == 2
 }
 
 /// Whether things can be taken hold of now.
@@ -575,7 +603,28 @@ priv fn settings(s: Look, mut v: ui.View<Msg>) {
             heading(mut v, "Look")
             dial(mut v, s, "sky", "Sky", .Sky, 0.0, 4.0, "")
             dial(mut v, s, "exposure", "Exposure", .Exposure, -5.0, 5.0, " EV")
-            choice(mut v, "tone", "Tone", ["Filmic", "Neutral", "Plain"], s.knobs.tone, INNER, |i| Msg.Tone(i.to_u32()))
+            let t = ui.Theme.dark()
+            let (muted, bright) = (ink(mut v, 12.0, 0u8, t.muted), ink(mut v, 12.0, 0u8, t.text))
+            let well = v.style(ui.Style { bg: .Some(t.bg), radius: 8.0, pad: ui.Insets.xy(4.0, 4.0) })
+            v.col("film", ui.Box { gap: 4.0, w: .Fill }) { mut v =>
+                v.text("name", "Film", muted)
+                v.col("stocks", ui.Box { style: well, w: .Fill }) { mut v =>
+                    list_row(mut v, "none", "None", "", s.knobs.stock == 0u32, Msg.Stock(0))
+                    for i in 0..STOCKS.len { list_row(mut v, "stock$i", STOCKS[i], "", s.knobs.stock.to_u64() == i + 1, Msg.Stock(i + 1)) }
+                }
+            }
+            if s.knobs.stock == 0u32 { choice(mut v, "tone", "Tone", ["Filmic", "Neutral", "Plain"], s.knobs.tone, INNER, |i| Msg.Tone(i.to_u32())) }
+            if s.knobs.stock > 1u32 {
+                v.col("much", ui.Box { gap: 4.0 }) { mut v =>
+                    v.row("words", ui.Box { justify: .SpaceBetween }) { mut v =>
+                        v.text("name", "How much it shows", muted)
+                        v.text("value", figure(s.knobs.film), bright)
+                    }
+                    ui.kit.slider(mut v, "slide", "How much it shows", s.knobs.film, ui.kit.SliderSpec { min: 0.0, max: 2.0, step: 0.05, width: INNER }, .Dark, |x| Msg.Film(x))
+                }
+            }
+            if s.knobs.stock > 0u32 && s.connected && s.master != 0u32 { ui.kit.checkbox(mut v, "filmed", "Also in Blender's own render", if s.filmed { .Checked } else { .Unchecked }, Msg.Filmed(!s.filmed), .Dark) }
+            if s.knobs.stock > 0u32 { v.text_box("credit", "The film looks are from Anomaly's Bloodshot", .Fill, .Hug, muted) }
         }
         return
     }
@@ -875,6 +924,15 @@ pub fn on(mut s: Look, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
     match msg {
         .Ask(a) => s.ask = a
         .Tab(i) => s.tab = i
+        .Stock(i) => {
+            s.knobs.stock = i.to_u32()
+            if s.filmed { s.develop(i > 0) }
+        }
+        .Film(x) => {
+            s.knobs.film = std.f32.round(x * 20.0) / 20.0
+            if s.filmed { s.develop(true) }
+        }
+        .Filmed(on) => s.develop(on)
         .Hold(i) => s.hold(SUPPORTS[i])
         .Shake(x) => { s.shake = std.f32.round(x * 10.0) / 10.0; s.shaken = s.holder.len() == 3 }
         .Retake => { s.seed += 1; if s.holder.len() == 3 { s.hold(s.holder[0].clone()) } }
@@ -1042,6 +1100,21 @@ test "each setting has one tab, and a tab that goes leaves its list" {
     assert s.shown_tab() == TAB_LIGHTS
     s.lamp = [Setting { id: "energy" }]
     assert s.shown_tab() == TAB_POWER
+}
+
+test "a film look from Blender is followed, and undoing it brings back the one from before" {
+    let s = Look { connected: true, knobs: Knobs { stock: 3, film: 0.5 } }
+    s.follow_film([5.0, 1.5])
+    assert s.filmed && s.knobs.stock == 5u32 && s.knobs.film == 1.5
+    s.follow_film([6.0, 1.0])
+    s.follow_film([])
+    assert !s.filmed && s.knobs.stock == 3u32 && s.knobs.film == 0.5
+    // One put there from here stays here when it goes.
+    let _ = on(mut s, Msg.Filmed(true), ui.Cmds.new())
+    s.follow_film([3.0, 0.5])
+    let _ = on(mut s, Msg.Stock(2), ui.Cmds.new())
+    s.follow_film([])
+    assert !s.filmed && s.knobs.stock == 2u32
 }
 
 test "a drag turns the camera, and takes it from Blender where it stood" {

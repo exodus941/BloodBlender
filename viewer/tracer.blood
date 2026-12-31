@@ -41,8 +41,12 @@ pub struct Finish {
     pub smooth: bool = true
     /// In stops.
     pub exposure: f32 = 0.0
-    /// 0 filmic, 1 neutral, 2 plain.
+    /// 0 filmic, 1 neutral, 2 plain, 3 none yet: the light as it is, for a film look on the whole picture.
     pub tone: u32 = 0
+    /// A film look: its place in `STOCKS` plus one, or 0. How much of it shows, and which frame's grain.
+    pub stock: u32 = 0
+    pub film: f32 = 1.0
+    pub grain: u32 = 0
 }
 
 /// How one picture is to be made.
@@ -120,6 +124,7 @@ pub struct Tracer {
     priv carry: bgpu.ComputePipeline
     priv blur: bgpu.ComputePipeline
     priv finish: bgpu.ComputePipeline
+    priv lab: Vec<Lab> = []
     priv frame: bgpu.Buffer
     priv steps: Vec<bgpu.Buffer>
     priv ending: bgpu.Buffer
@@ -216,6 +221,7 @@ pub fn Tracer.new(d: bgpu.Device) -> Tracer needs { Card, std.Unsafe } {
         carry: d.create_compute_pipeline(label: "carry", module: carry, entry_point: "carry")
         blur: d.create_compute_pipeline(label: "smooth", module: blur, entry_point: "smooth_pass")
         finish: d.create_compute_pipeline(label: "finish", module: finish, entry_point: "finish")
+        lab: [Lab.new(d, false), Lab.new(d, true)]
         frame: d.create_buffer(size: 240, usage: small)
         steps
         ending: d.create_buffer(size: 48, usage: small)
@@ -746,7 +752,7 @@ pub fn Tracer.draw(mut t: Tracer, d: bgpu.Device, s: Stage, shot: Shot, light: L
     }
     // A still picture owes less and less to the one before it.
     let part: f32 = if !t.steadied { 1.0 } else if larger { most(1.0 / (t.still.to_f32() * 0.5 + 6.0), 0.02) } else { least(most(t.samples.to_f32() / 100.0, NEW_PART), 1.0) }
-    d.write_buffer(t.ending, 0, bgpu.bytes_of([wide.to_f32(), high.to_f32(), std.f32.pow(2.0, look.exposure), look.tone.to_f32(), take.out_wide.to_f32(), take.out_high.to_f32(), shift[0], shift[1], part, if t.still > 6 { 1.0f32 } else { 0.0f32 }, if take.deep { 1.0f32 } else { 0.0f32 }, 0.0f32]))
+    d.write_buffer(t.ending, 0, bgpu.bytes_of([wide.to_f32(), high.to_f32(), std.f32.pow(2.0, look.exposure), if look.stock > 0u32 { 3.0f32 } else { look.tone.to_f32() }, take.out_wide.to_f32(), take.out_high.to_f32(), shift[0], shift[1], part, if t.still > 6 { 1.0f32 } else { 0.0f32 }, if take.deep { 1.0f32 } else { 0.0f32 }, 0.0f32]))
 
     clock = t.lap(1, clock)
     let (x, y) = (((wide + 7) / 8).to_u32(), ((high + 7) / 8).to_u32())
@@ -789,6 +795,10 @@ pub fn Tracer.draw(mut t: Tracer, d: bgpu.Device, s: Stage, shot: Shot, light: L
         t.fsr[0].draw(d, mut encoder, shot.half, [shot.cx, shot.cy], shift)
     }
     t.fsr_was = amd
+    if look.stock > 0u32 {
+        let q = t.sheets[0]
+        t.lab[0].draw(d, mut encoder, q.shown, q.out, take.out_wide, take.out_high, stock(look.stock.to_u64() - 1).at(look.film), if take.alone { look.grain.to_u64() } else { t.turn }, take.deep)
+    }
     let bytes = take.out_wide * take.out_high * if take.deep { 8 } else { 4 }
     // With a picture on its way back in one buffer, this one goes into the other.
     let into: u64 = if t.flight is .Some((k, _)) { 1 - k } else { 0 }
@@ -808,6 +818,9 @@ pub fn Tracer.draw(mut t: Tracer, d: bgpu.Device, s: Stage, shot: Shot, light: L
     let _ = t.lap(3, clock)
     out
 }
+
+/// Puts a film look on a whole picture of light, 16 bits a colour.
+pub fn Tracer.develop(mut t: Tracer, d: bgpu.Device, light: [u8], wide: u64, high: u64, s: Stock) -> Vec<u8> needs { Card } fails { bgpu.Error } { t.lab[1].whole(d, light, wide, high, s)? }
 
 /// Waits for the picture on its way back, if there is one, and takes it.
 priv fn Tracer.land(mut t: Tracer, d: bgpu.Device) -> Vec<u8> needs { Card } fails { bgpu.Error } {

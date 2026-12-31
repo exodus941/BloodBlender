@@ -32,9 +32,10 @@ from mathutils import Matrix, Vector
 
 if "ai" in locals():
     importlib.reload(ai)
+    importlib.reload(film)
     importlib.reload(grip)
 else:
-    from . import ai, grip
+    from . import ai, film, grip
 
 bl_info = {
     "name": "BloodBlender",
@@ -224,6 +225,10 @@ def find_principled(tree, seen=None):
     return next(filter(None, (find_principled(n.node_tree, seen) for n in tree.nodes if n.type == "GROUP" and n.node_tree)), None)
 
 
+# Shaders with no shine of their own.
+MATTE = {"BSDF_DIFFUSE", "BSDF_TRANSLUCENT", "SUBSURFACE_SCATTERING", "BSDF_SHEEN"}
+
+
 def material(m):
     out = {"name": m.name if m else "", "color": [0.8, 0.8, 0.8], "metallic": 0.0, "roughness": 0.5, "ior": 1.45,
            "transmission": 0.0, "alpha": 1.0, "emission": [0.0, 0.0, 0.0], "coat": 0.0, "coat_roughness": 0.03,
@@ -239,8 +244,14 @@ def material(m):
     n = source(top.inputs["Surface"]) if top else None
     if n and n.type == "EMISSION":
         k = number(n, "Strength", 1.0)
-        out["color"] = [0.0, 0.0, 0.0]
+        out["color"], out["ior"] = [0.0, 0.0, 0.0], 1.0
         out["emission"] = [c * k for c in n.inputs["Color"].default_value[:3]]
+        return out
+    if n and n.type in MATTE:
+        out["ior"] = 1.0
+        return out
+    if n and n.type in {"BSDF_GLASS", "BSDF_REFRACTION"}:
+        out["ior"] = number(n, "IOR", 1.45)
         return out
     if n is None or n.type != "BSDF_PRINCIPLED":
         n = find_principled(tree)
@@ -863,6 +874,17 @@ def hear_camera(data):
     if e["what"] == "studio":
         add_studio()
         return
+    if e["what"] == "film":
+        # Which look is in `matrix`, counted from one, and how much of it in `value`. Nothing takes it off.
+        try:
+            if e["matrix"]:
+                film.give(scene, list(film.LOOKS)[int(e["matrix"][0]) - 1], round(e["value"], 2))
+            else:
+                film.take_off(scene)
+        except (ValueError, TypeError) as why:
+            hand.note = str(why)
+        hand.turning = time.monotonic()
+        return
     if e["what"] == "add":
         d = bpy.data.cameras.new("Camera")
         d.lens = min(max(e["value"], 1.0), 5000.0)
@@ -914,6 +936,12 @@ def hear_camera(data):
         space.region_3d.view_perspective = "CAMERA"
     bpy.context.view_layer.update()
     bpy.ops.ed.undo_push(message="Add camera in BloodBlender" if e["what"] == "add" else "Use camera in BloodBlender")
+
+
+def film_of(scene):
+    """The film look on Blender's render as the window counts them."""
+    f = film.on(scene)
+    return [list(film.LOOKS).index(f[0]) + 1, f[1]] if f else []
 
 
 def hear_look(data):
@@ -1065,7 +1093,7 @@ def push():
         del sent.meshes[key]
     active = bpy.context.view_layer.objects.active
     text = json.dumps({"edit": hand.edit, "picked": active.name if active and active.select_get() else "", "word": hand.note, "one_way": one_way(deps),
-                       "grip": grip_of(scene.camera), "lamp": settings(active) if active and active.type == "LIGHT" and active.select_get() else [], "name": scene.name, "objects": objects, "materials": mats, "lights": lights, "world": world(scene), "cameras": [camera(o, deps) for o in cameras()], "active": scene.camera.name if scene.camera else "", "ai": desk.linked() if desk else "", "doing": desk.doing if desk else "", "focus": scene.camera.data.dof.focus_object.name if scene.camera and scene.camera.type == "CAMERA" and scene.camera.data.dof.focus_object else "", "settings": settings(scene.camera) if scene.camera and scene.camera.type == "CAMERA" else [],
+                       "grip": grip_of(scene.camera), "film": film_of(scene), "lamp": settings(active) if active and active.type == "LIGHT" and active.select_get() else [], "name": scene.name, "objects": objects, "materials": mats, "lights": lights, "world": world(scene), "cameras": [camera(o, deps) for o in cameras()], "active": scene.camera.name if scene.camera else "", "ai": desk.linked() if desk else "", "doing": desk.doing if desk else "", "focus": scene.camera.data.dof.focus_object.name if scene.camera and scene.camera.type == "CAMERA" and scene.camera.data.dof.focus_object else "", "settings": settings(scene.camera) if scene.camera and scene.camera.type == "CAMERA" else [],
                        "size": [scene.render.resolution_x, scene.render.resolution_y, scene.render.resolution_percentage],
                        "output": [int(v * scene.render.resolution_percentage / 100) for v in (scene.render.resolution_x, scene.render.resolution_y)]})
     if text != sent.scene:

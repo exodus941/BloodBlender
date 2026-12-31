@@ -1,0 +1,336 @@
+/// Film looks: what light does in a lens, in the film and on the print. After Bloodshot's `CinemaGrade` by Anomaly
+/// (MIT, https://github.com/anomalyco/bloodshot): its stocks with their numbers, its AgX, which is Blender's own view,
+/// its print chemistry and its grain. The glow is two blurs here, where Bloodshot stacks a pyramid of them.
+///
+/// The picture comes as light in stops (`graded` in `TONE_WGSL`, tone 3), because this has to see light, not screen
+/// colours: a lamp glows by how bright it is, not by how white it looks.
+namespace bloodblender
+
+/// One look. Lengths are pixels of a picture 1080 high, and grow with it.
+@derive(Copy)
+pub struct Stock {
+    pub glow_from: f32 = 100.0, pub glow: f32 = 0.0, pub radius: f32 = 14.0
+    pub halo_from: f32 = 100.0, pub halo: f32 = 0.0, pub halo_red: f32 = 0.0
+    pub fringe: f32 = 0.0, pub vignette: f32 = 0.0
+    pub grain: f32 = 0.0, pub grain_size: f32 = 1.6, pub grain_colour: f32 = 0.2
+    pub soft: f32 = 0.0, pub soft_corner: f32 = 0.0, pub barrel: f32 = 0.0
+    pub toe: f32 = 0.0, pub toe_warmth: f32 = 0.0, pub dye: f32 = 0.0, pub warmth: f32 = 0.0
+    pub weave: f32 = 0.0, pub flicker: f32 = 0.0, pub contrast: f32 = 1.0
+}
+
+/// The looks by name. The first is Blender's own view and nothing else.
+pub const STOCKS: [str; 6] = ["AgX, as Blender", "500T, 35 mm", "1980s, 35 mm", "Warm print", "Cool print", "Super 16"]
+
+pub fn stock(i: u64) -> Stock {
+    match i {
+        1 => Stock { glow_from: 2.2, glow: 0.018, radius: 14.0, halo_from: 2.4, halo: 0.032, halo_red: 0.28, fringe: 0.20, vignette: 0.12, grain: 0.020, grain_size: 1.8, grain_colour: 0.28, soft: 0.45, soft_corner: 0.35, barrel: -0.005, toe: 0.018, toe_warmth: 0.16, dye: 0.20, warmth: 0.10, weave: 0.20, flicker: 0.004, contrast: 1.07 }
+        2 => Stock { glow_from: 2.0, glow: 0.028, radius: 18.0, halo_from: 2.1, halo: 0.055, halo_red: 0.42, fringe: 0.38, vignette: 0.16, grain: 0.028, grain_size: 2.2, grain_colour: 0.36, soft: 0.72, soft_corner: 0.60, barrel: -0.009, toe: 0.028, toe_warmth: 0.48, dye: 0.24, warmth: 0.18, weave: 0.30, flicker: 0.006, contrast: 1.04 }
+        3 => Stock { glow_from: 2.3, glow: 0.020, radius: 14.0, halo_from: 2.5, halo: 0.036, halo_red: 0.25, fringe: 0.16, vignette: 0.15, grain: 0.017, grain_size: 1.6, grain_colour: 0.24, soft: 0.35, soft_corner: 0.25, barrel: -0.004, toe: 0.015, toe_warmth: -0.36, dye: 0.30, warmth: 0.26, weave: 0.16, flicker: 0.003, contrast: 1.13 }
+        4 => Stock { glow_from: 2.5, glow: 0.014, radius: 14.0, halo_from: 2.8, halo: 0.022, halo_red: 0.20, fringe: 0.14, vignette: 0.12, grain: 0.016, grain_size: 1.6, grain_colour: 0.20, soft: 0.35, soft_corner: 0.22, barrel: -0.004, toe: 0.016, toe_warmth: -0.48, dye: 0.22, warmth: -0.26, weave: 0.16, flicker: 0.003, contrast: 1.11 }
+        5 => Stock { glow_from: 1.9, glow: 0.032, radius: 18.0, halo_from: 2.0, halo: 0.065, halo_red: 0.48, fringe: 0.48, vignette: 0.20, grain: 0.038, grain_size: 2.8, grain_colour: 0.40, soft: 0.85, soft_corner: 0.75, barrel: -0.012, toe: 0.025, toe_warmth: 0.26, dye: 0.26, warmth: 0.08, weave: 0.45, flicker: 0.008, contrast: 1.05 }
+        _ => Stock {}
+    }
+}
+
+/// The look with its lens and film showing more or less. The tones stay.
+pub fn Stock.at(s: Stock, k: f32) -> Stock {
+    Stock {
+        glow: s.glow * k, halo: s.halo * k, fringe: s.fringe * k, vignette: s.vignette * k, grain: s.grain * k, soft: s.soft * k, soft_corner: s.soft_corner * k, barrel: s.barrel * k
+        toe: s.toe * k, dye: s.dye * k, warmth: s.warmth * k, weave: s.weave * k, flicker: s.flicker * k, contrast: 1.0 + (s.contrast - 1.0) * k, ..s
+    }
+}
+
+/// What both halves of the shader share. `SOURCE` is where the light comes from.
+priv const FILM_WGSL: str = r#"
+struct Film { a: vec4f, b: vec4f, c: vec4f, d: vec4f, e: vec4f, f: vec4f, g: vec4f, h: vec4f }
+@group(0) @binding(0) var<uniform> F: Film;
+
+fn light_of(e: vec3f) -> vec3f { return max(exp2(e * 20.0 - 12.0) - 0.000244140625, vec3f(0.0)); }
+fn texel(q: vec2i) -> vec3f { let s = vec2i(F.a.xy); let p = clamp(q, vec2i(0), s - 1); return light_of(coded(u32(p.y * s.x + p.x))); }
+// Between pixels, `p` in pixels with their middles at one half.
+fn between(p: vec2f) -> vec3f {
+    let q = p - 0.5; let b = floor(q); let f = q - b; let i = vec2i(b);
+    return mix(mix(texel(i), texel(i + vec2i(1, 0)), f.x), mix(texel(i + vec2i(0, 1)), texel(i + vec2i(1, 1)), f.x), f.y);
+}
+"#
+
+priv const GLOW_WGSL: str = r#"
+@group(0) @binding(2) var<storage, read_write> bright: array<vec4f>;
+fn over(c: vec3f, th: f32) -> vec3f {
+    let knee = th * 0.5; let m = max(c.r, max(c.g, c.b));
+    var soft = clamp(m - th + knee, 0.0, 2.0 * knee); soft = soft * soft / (4.0 * knee + 0.00001);
+    return c * (max(soft, m - th) / max(m, 0.00001));
+}
+// What is bright enough to glow, a quarter as large each way. Each pixel is judged before it is averaged, and a
+// lone hot one counts for less, or it would become a halo.
+@compute @workgroup_size(8, 8)
+fn gather(@builtin(global_invocation_id) id: vec3u) {
+    let s = vec2u(F.h.xy); if (id.x >= s.x || id.y >= s.y) { return; }
+    var a = vec3f(0.0); var an = 0.0; var h = vec3f(0.0); var hn = 0.0;
+    for (var y = 0; y < 4; y++) { for (var x = 0; x < 4; x++) {
+        let c = min(texel(vec2i(id.xy) * 4 + vec2i(x, y)), vec3f(1000.0));
+        let b = over(c, F.b.x); let w = 1.0 / (1.0 + max(b.r, max(b.g, b.b))); a += b * w; an += w;
+        let r = over(c, F.b.z); let v = 1.0 / (1.0 + max(r.r, max(r.g, r.b))); h += r * v; hn += v;
+    } }
+    bright[id.y * s.x + id.x] = vec4f(a / an, dot(h / hn, vec3f(0.55, 0.35, 0.10)));
+}
+"#
+
+priv const SPREAD_WGSL: str = r#"
+struct Way { size: vec2f, way: vec2f, sigma: f32, a: f32, b: f32, c: f32 }
+@group(0) @binding(0) var<uniform> W: Way;
+@group(0) @binding(1) var<storage, read> from_: array<vec4f>;
+@group(0) @binding(2) var<storage, read_write> into: array<vec4f>;
+@compute @workgroup_size(8, 8)
+fn spread(@builtin(global_invocation_id) id: vec3u) {
+    let s = vec2i(W.size); let at = vec2i(id.xy); if (at.x >= s.x || at.y >= s.y) { return; }
+    let n = min(i32(ceil(W.sigma * 3.0)), 64); var sum = vec4f(0.0); var all_ = 0.0;
+    for (var i = -n; i <= n; i++) {
+        let p = clamp(at + vec2i(W.way) * i, vec2i(0), s - 1); let w = exp(-0.5 * f32(i * i) / (W.sigma * W.sigma));
+        sum += from_[p.y * s.x + p.x] * w; all_ += w;
+    }
+    into[at.y * s.x + at.x] = sum / all_;
+}
+"#
+
+priv const DEVELOP_WGSL: str = r#"
+@group(0) @binding(2) var<storage, read> core: array<vec4f>;
+@group(0) @binding(3) var<storage, read> tail: array<vec4f>;
+@group(0) @binding(4) var<storage, read_write> into: array<u32>;
+
+fn glow_at(p: vec2f, far: bool) -> vec4f {
+    let s = vec2i(F.h.xy); let q = p / 4.0 - 0.5; let b = floor(q); let f = q - b; var r = array<vec4f, 4>();
+    for (var k = 0; k < 4; k++) { let c = clamp(vec2i(b) + vec2i(k & 1, k >> 1u), vec2i(0), s - 1); let i = c.y * s.x + c.x; r[k] = select(core[i], tail[i], far); }
+    return mix(mix(r[0], r[1], f.x), mix(r[2], r[3], f.x), f.y);
+}
+fn hash(v: u32) -> u32 { var x = v; x ^= x >> 16u; x *= 0x7feb352du; x ^= x >> 15u; x *= 0x846ca68bu; x ^= x >> 16u; return x; }
+fn chance(x: u32) -> f32 { return f32(hash(x) >> 8u) / 16777216.0; }
+fn tri(seed: u32, a: u32, b: u32) -> f32 { return chance(seed ^ a) + chance(seed ^ b) - 1.0; }
+fn knots(p: vec2f, seed: u32) -> f32 {
+    let fl = floor(p); var f = p - fl; f = f * f * f * (f * (f * 6.0 - 15.0) + 10.0); let c = vec2u(vec2i(fl) + 1048576);
+    let h0 = hash(c.y + seed); let h1 = hash(c.y + 1u + seed);
+    let a = mix(f32(hash(c.x + h0) >> 8u), f32(hash(c.x + 1u + h0) >> 8u), f.x); let b = mix(f32(hash(c.x + h1) >> 8u), f32(hash(c.x + 1u + h1) >> 8u), f.x);
+    let v = 1.0 - 2.0 * f * (1.0 - f); return (mix(a, b, f.y) / 16777216.0 - 0.5) / sqrt(v.x * v.y);
+}
+// Two layers of clumps, turned against each other and off the pixels.
+fn clouds(p: vec2f, seed: u32) -> f32 {
+    let shift = vec2f(chance(17u + hash(53u + seed)), chance(97u + hash(131u + seed))) * 256.0;
+    let a = vec2f(0.9238795 * p.x + 0.3826834 * p.y, -0.3826834 * p.x + 0.9238795 * p.y) + shift;
+    let b = vec2f(0.7986355 * p.x - 0.6018150 * p.y, 0.6018150 * p.x + 0.7986355 * p.y) * 0.52 + shift.yx + vec2f(31.7, 19.3);
+    return (knots(a, seed) + 0.55 * knots(b, seed ^ 0x9E3779B9u)) * 1.3077;
+}
+fn grain(at: vec2u, size: f32, colour: f32, seed: u32) -> vec3f {
+    let s = hash(seed ^ 0x243F6A88u); let p = (vec2f(at) + 0.5) / max(max(size, 1.0) * F.a.y / 1080.0, 0.75); let l = clouds(p, s);
+    let c = vec3f(clouds(p + vec2f(17.3, 5.1), s ^ 0x85EBCA6Bu), clouds(p + vec2f(3.7, 29.9), s ^ 0xC2B2AE35u), clouds(p + vec2f(41.1, 13.7), s ^ 0x27D4EB2Fu));
+    return mix(vec3f(l), c, colour) * mix(vec3f(1.0), vec3f(1.06, 0.92, 1.12), colour) / sqrt(max(1.0 - 2.0 * colour * (1.0 - colour), 0.25));
+}
+fn hue(c: vec3f) -> f32 {
+    let mx = max(c.r, max(c.g, c.b)); let d = mx - min(c.r, min(c.g, c.b)); if (d <= 0.0) { return 0.0; }
+    var h: f32; if (mx == c.r) { h = (c.g - c.b) / d; } else if (mx == c.g) { h = (c.b - c.r) / d + 2.0; } else { h = (c.r - c.g) / d + 4.0; }
+    return fract(h / 6.0 + 1.0);
+}
+fn curve(x: f32) -> f32 {
+    let xp = 0.6060606; let s = select(0.7151983, -0.5656757, x < xp); let t = clamp(2.4 * (x - xp) / s, 0.0, 1e12);
+    return s * (t / pow(1.0 + t * sqrt(t), 2.0 / 3.0)) + 0.4894371;
+}
+// Blender's AgX Base, in light of the screen.
+fn agx(x: vec3f, slope: f32) -> vec3f {
+    let inset = mat3x3f(vec3f(0.544812996, 0.140415538, 0.088811903), vec3f(0.373796137, 0.754143246, 0.178885106), vec3f(0.081390866, 0.105441215, 0.732302991));
+    let outset = mat3x3f(vec3f(1.964894029, -0.299309079, -0.164356444), vec3f(-0.856007909, 1.326391892, -0.238207402), vec3f(-0.108886120, -0.027082813, 1.402563846));
+    let c = inset * max(x, vec3f(0.0)); let before = hue(c);
+    var l = (log2(max(c, vec3f(1e-10))) + 12.47393119) / 16.5; l = clamp((l - 10.0 / 16.5) * slope + 10.0 / 16.5, vec3f(-10.0), vec3f(10.0));
+    var y = pow(max(vec3f(curve(l.r), curve(l.g), curve(l.b)), vec3f(0.0)), vec3f(2.4));
+    let mx = max(y.r, max(y.g, y.b)); let mn = min(y.r, min(y.g, y.b)); let d = mx - mn;
+    if (d > 1e-12 && mx > 0.0) {
+        var after = hue(y); if (after - before > 0.5) { after -= 1.0; } else if (after - before < -0.5) { after += 1.0; }
+        let h = fract(before + 0.4 * (after - before) + 1.0) * 6.0; let m = h + vec3f(0.0, 4.0, 2.0);
+        y = vec3f(mn) + clamp(abs(m - floor(m / 6.0) * 6.0 - 3.0) - 1.0, vec3f(0.0), vec3f(1.0)) * d;
+    }
+    y = outset * y; let low = min(y.r, min(y.g, y.b));
+    if (low < 0.0) {
+        let w = vec3f(0.21035114, 0.64979777, 0.13985109); var a = dot(y, w); a = mix(2.0 * a - low, a, select(0.0, clamp(pow(max(a, 1e-12), 0.08), 0.0, 1.0), a > 0.0));
+        let o = y - low; var n = dot(o, w); n = mix(2.0 * n, n, select(0.0, clamp(pow(max(n, 1e-12), 0.08), 0.0, 1.0), n > 0.0));
+        y = o * select(1.0, a / max(n, 1e-12), n > a);
+    }
+    return clamp(y, vec3f(0.0), vec3f(1.0));
+}
+fn luma(c: vec3f) -> f32 { return dot(c, vec3f(0.2126, 0.7152, 0.0722)); }
+fn printed(neg: vec3f, warmth: f32, toe: f32, toe_warmth: f32) -> vec3f {
+    var c = neg;
+    if (warmth != 0.0) {
+        let y = luma(c); let w = smoothstep(0.02, 0.38, y) * (1.0 - 0.25 * smoothstep(0.82, 1.0, y));
+        let g = select(vec3f(1.0 + 0.14 * warmth, 1.0 - 0.025 * warmth, 1.0 - 0.13 * warmth), vec3f(1.0 + 0.14 * warmth, 1.0 + 0.03 * warmth, 1.0 - 0.17 * warmth), warmth > 0.0);
+        c = clamp(c * mix(vec3f(1.0), g, w), vec3f(0.0), vec3f(1.0));
+    }
+    if (toe > 0.0) {
+        let y = luma(c); let lift = select(pow((toe + 0.055) / 1.055, 2.4), toe / 12.92, toe <= 0.04045); let k = exp(-y * 16.0);
+        let t = select(vec3f(max(1.0 + 0.36 * toe_warmth, 0.25), 1.0 - 0.10 * toe_warmth, 1.0 - 0.34 * toe_warmth), vec3f(1.0 + 0.28 * toe_warmth, 1.0 + 0.14 * toe_warmth, max(1.0 - 0.42 * toe_warmth, 0.25)), toe_warmth >= 0.0);
+        c = clamp(c * mix(vec3f(1.0), t, k * 0.45) + t * (lift * k), vec3f(0.0), vec3f(1.0));
+    }
+    return c;
+}
+
+@compute @workgroup_size(8, 8)
+fn develop(@builtin(global_invocation_id) id: vec3u) {
+    let size = F.a.xy; if (f32(id.x) >= size.x || f32(id.y) >= size.y) { return; }
+    let seed = u32(F.a.z); let scale = size.y / 1080.0; let asp = size.x / size.y;
+    let uv = (vec2f(id.xy) + 0.5) / size; let dc = (uv - 0.5) * vec2f(asp, 1.0); let r2 = dot(dc, dc) / (0.25 * (asp * asp + 1.0));
+    var p = vec2f(id.xy) + 0.5;
+    let k1 = F.d.w; if (k1 != 0.0) { p = (0.5 + (uv - 0.5) * ((1.0 - k1 * r2) * select(1.0, 1.0 / (1.0 - k1), k1 < 0.0))) * size; }
+    if (F.g.x > 0.0) { p += vec2f(tri(seed, 0xA511E9B3u, 0x63D83595u), tri(seed, 0xD1B54A35u, 0x94D049BBu)) * F.g.x * scale; }
+    let first = between(p); var c = first;
+    let sigma = (F.d.y + F.d.z * r2) * scale;
+    if (sigma > 0.01) {
+        let s = max(1.0, sigma * 0.85); let w1 = exp(-0.5 * s * s / (sigma * sigma)); let w2 = w1 * w1;
+        if (w1 >= 0.00001) {
+            c += (between(p + vec2f(s, 0.0)) + between(p - vec2f(s, 0.0)) + between(p + vec2f(0.0, s)) + between(p - vec2f(0.0, s))) * w1;
+            c += (between(p + vec2f(s, s)) + between(p + vec2f(s, -s)) + between(p + vec2f(-s, s)) + between(p - vec2f(s, s))) * w2; c /= 1.0 + 4.0 * w1 + 4.0 * w2;
+        }
+    }
+    if (F.c.x > 0.0) {
+        let off = dc / max(length(dc), 0.000001) * r2 * F.c.x * scale;
+        c.r += between(p - off).r - first.r; c.b += between(p + off).b - first.b; c = max(c, vec3f(0.0));
+    }
+    if (F.b.y > 0.0 || F.b.w > 0.0) {
+        let far = glow_at(p, true); c += mix(glow_at(p, false).rgb, far.rgb, 0.45) * F.b.y;
+        c += mix(vec3f(1.0, 0.095, 0.035), vec3f(1.0, 0.14, 0.028), F.f.z * 0.55) * (far.a * F.b.w);
+    }
+    if (F.c.y > 0.0) { let v = 1.0 / (1.0 + F.c.y * r2); c *= v * v; }
+    if (F.f.w > 0.0) { c *= max(1.0 + tri(seed, 0x3C6EF372u, 0xBB67AE85u) * F.f.w, 0.5); }
+    if (F.e.z > 0.0) {
+        let mx = max(c.r, max(c.g, c.b)); let mn = min(c.r, min(c.g, c.b)); let ch = select(0.0, (mx - mn) / max(mx, 0.00001), mx > 0.00001);
+        c *= max(1.0 - F.e.z * ch * ch / (1.0 + max(mx - 1.5, 0.0) * 0.25) * 0.72, 0.35);
+    }
+    c = printed(agx(c, F.f.x), F.e.w, F.e.x, F.e.y);
+    var e = select(1.055 * pow(c, vec3f(1.0 / 2.4)) - 0.055, c * 12.92, c <= vec3f(0.0031308));
+    if (F.c.z > 0.0) {
+        let l = luma(e); let w = smoothstep(0.0, 0.14, l) * (0.2 + 0.8 * (1.0 - smoothstep(0.45, 1.0, l))) * (1.0 - l * l * l * l);
+        e += grain(id.xy, F.c.w, F.d.x, seed) * (F.c.z * w);
+    }
+    let i = id.y * u32(size.x) + id.x;
+    if (F.g.z > 0.5) { let v = vec3u(clamp(e, vec3f(0.0), vec3f(1.0)) * 65535.0 + 0.5); into[i * 2u] = v.r | (v.g << 16u); into[i * 2u + 1u] = v.b | 0xFFFF0000u; return; }
+    let dots = (fract(52.9829189 * fract(dot(vec2f(id.xy), vec2f(0.06711056, 0.00583715)))) - 0.5) / 255.0;
+    let q = vec3u(clamp((e + dots) * 255.0 + 0.5, vec3f(0.0), vec3f(255.0))); into[i] = q.b | (q.g << 8u) | (q.r << 16u) | 0xFF000000u;
+}
+"#
+
+/// Light as this program keeps it, four floats a pixel, or as a still has it, 16 bits a colour.
+priv const LIVE: str = "@group(0) @binding(1) var<storage, read> light: array<vec4f>;\nfn coded(i: u32) -> vec3f { return light[i].rgb; }\n"
+priv const DEEP: str = "@group(0) @binding(1) var<storage, read> light: array<u32>;\nfn coded(i: u32) -> vec3f { let a = light[i * 2u]; return vec3f(f32(a & 65535u), f32(a >> 16u), f32(light[i * 2u + 1u] & 65535u)) / 65535.0; }\n"
+
+/// The last step of a picture with a film look.
+pub struct Lab {
+    priv gather: bgpu.ComputePipeline
+    priv spread: bgpu.ComputePipeline
+    priv develop: bgpu.ComputePipeline
+    priv numbers: bgpu.Buffer
+    priv ways: Vec<bgpu.Buffer>
+    priv sheets: Vec<bgpu.Buffer> = []
+    priv groups: Vec<bgpu.BindGroup> = []
+    /// What the groups were made for.
+    priv from: Option<bgpu.Buffer> = .None
+    priv wide: u64 = 0
+    priv high: u64 = 0
+}
+
+/// `deep` for light in 16 bits a colour.
+pub fn Lab.new(d: bgpu.Device, deep: bool) -> Lab needs { Card, std.Unsafe } {
+    let checks = bgpu_types.ShaderRuntimeChecks { force_loop_bounding: false }
+    let source = if deep { DEEP } else { LIVE }
+    let (first, last) = ("$FILM_WGSL$source$GLOW_WGSL", "$FILM_WGSL$source$DEVELOP_WGSL")
+    let gather = d.create_shader_module_trusted(.{ label: "gather", source: .Wgsl(first) }, checks)
+    let spread = d.create_shader_module_trusted(.{ label: "spread", source: .Wgsl(SPREAD_WGSL) }, checks)
+    let develop = d.create_shader_module_trusted(.{ label: "develop", source: .Wgsl(last) }, checks)
+    let small = bgpu_types.BufferUsages.UNIFORM | bgpu_types.BufferUsages.COPY_DST
+    let ways: Vec<bgpu.Buffer> = []
+    for _ in 0..4u64 { ways.push(d.create_buffer(size: 32, usage: small)) }
+    Lab {
+        gather: d.create_compute_pipeline(label: "gather", module: gather, entry_point: "gather")
+        spread: d.create_compute_pipeline(label: "spread", module: spread, entry_point: "spread")
+        develop: d.create_compute_pipeline(label: "develop", module: develop, entry_point: "develop")
+        numbers: d.create_buffer(size: 128, usage: small), ways
+    }
+}
+
+priv fn Lab.lay(mut l: Lab, d: bgpu.Device, from: bgpu.Buffer, into: bgpu.Buffer, wide: u64, high: u64) needs { Card } {
+    for b in l.sheets { d.destroy(b) }
+    let n = ((wide + 3) / 4) * ((high + 3) / 4) * 16
+    l.sheets = [storage(d, "glow a", n), storage(d, "glow b", n), storage(d, "glow c", n)]
+    let (a, b, c) = (l.sheets[0], l.sheets[1], l.sheets[2])
+    l.groups = [d.create_bind_group(layout: d.get_bind_group_layout(l.gather, 0u32), entries: [
+        .{ binding: 0, resource: l.numbers.as_entire_binding() }, .{ binding: 1, resource: from.as_entire_binding() }, .{ binding: 2, resource: a.as_entire_binding() },
+    ])]
+    // Across and down for the near glow, then again from there for the far one.
+    for (i, x, y) in [(0u64, a, b), (1u64, b, a), (2u64, a, b), (3u64, b, c)] {
+        l.groups.push(d.create_bind_group(layout: d.get_bind_group_layout(l.spread, 0u32), entries: [
+            .{ binding: 0, resource: l.ways[i].as_entire_binding() }, .{ binding: 1, resource: x.as_entire_binding() }, .{ binding: 2, resource: y.as_entire_binding() },
+        ]))
+    }
+    l.groups.push(d.create_bind_group(layout: d.get_bind_group_layout(l.develop, 0u32), entries: [
+        .{ binding: 0, resource: l.numbers.as_entire_binding() }, .{ binding: 1, resource: from.as_entire_binding() }, .{ binding: 2, resource: a.as_entire_binding() }
+        .{ binding: 3, resource: c.as_entire_binding() }, .{ binding: 4, resource: into.as_entire_binding() },
+    ]))
+    l.from = .Some(from)
+    l.wide = wide
+    l.high = high
+}
+
+/// Adds the step to what the card is asked to do: light from `from`, the picture into `into`.
+pub fn Lab.draw(mut l: Lab, d: bgpu.Device, mut encoder: bgpu.CommandEncoder, from: bgpu.Buffer, into: bgpu.Buffer, wide: u64, high: u64, s: Stock, seed: u64, deep: bool) needs { Card } {
+    let same = if l.from is .Some(b) { b == from } else { false }
+    if !same || l.wide != wide || l.high != high { l.lay(d, from, into, wide, high) }
+    let (qw, qh) = ((wide + 3) / 4, (high + 3) / 4)
+    let (w, h) = (qw.to_f32(), qh.to_f32())
+    d.write_buffer(l.numbers, 0, bgpu.bytes_of([
+        wide.to_f32(), high.to_f32(), (seed % 65521 + 1).to_f32(), 0.0f32, s.glow_from, s.glow, s.halo_from, s.halo
+        s.fringe, s.vignette, s.grain, s.grain_size, s.grain_colour, s.soft, s.soft_corner, s.barrel
+        s.toe, s.toe_warmth, s.dye, s.warmth, s.contrast, 0.0f32, s.halo_red, s.flicker
+        s.weave, 0.0f32, if deep { 1.0f32 } else { 0.0f32 }, 0.0f32, w, h, 0.0f32, 0.0f32,
+    ]))
+    let near = most(s.radius * high.to_f32() / 1080.0 / 4.0, 0.5)
+    for (i, x, y, sigma) in [(0u64, 1.0f32, 0.0f32, near), (1u64, 0.0f32, 1.0f32, near), (2u64, 1.0f32, 0.0f32, near * 1.7320508), (3u64, 0.0f32, 1.0f32, near * 1.7320508)] { d.write_buffer(l.ways[i], 0, bgpu.bytes_of([w, h, x, y, sigma, 0.0f32, 0.0f32, 0.0f32])) }
+    let pass = encoder.begin_compute_pass()
+    let (x, y) = (((qw + 7) / 8).to_u32(), ((qh + 7) / 8).to_u32())
+    if s.glow > 0.0 || s.halo > 0.0 {
+        pass.set_pipeline(l.gather)
+        pass.set_bind_group(0, l.groups[0])
+        pass.dispatch_workgroups(x, y)
+        pass.set_pipeline(l.spread)
+        for i in 1..5u64 { pass.set_bind_group(0, l.groups[i]); pass.dispatch_workgroups(x, y) }
+    }
+    pass.set_pipeline(l.develop)
+    pass.set_bind_group(0, l.groups[5])
+    pass.dispatch_workgroups(((wide + 7) / 8).to_u32(), ((high + 7) / 8).to_u32())
+    pass.end(mut encoder)
+}
+
+/// Develops a whole picture that is not on the card any more: a still made of tiles. 16 bits a colour in and out.
+pub fn Lab.whole(mut l: Lab, d: bgpu.Device, light: [u8], wide: u64, high: u64, s: Stock) -> Vec<u8> needs { Card } fails { bgpu.Error } {
+    let bytes = wide * high * 8
+    let from = storage(d, "light", bytes)
+    let into = storage(d, "developed", bytes)
+    let back = d.create_buffer(label: "developed back", size: bytes, usage: bgpu_types.BufferUsages.COPY_DST | bgpu_types.BufferUsages.MAP_READ)
+    d.write_buffer(from, 0, light)
+    let encoder = d.create_command_encoder()
+    l.draw(d, mut encoder, from, into, wide, high, s, 1, true)
+    encoder.copy_buffer_to_buffer(into, 0, back, 0, .Some(bytes))
+    let _ = d.submit([encoder.finish()])
+    let _ = d.map_async(back, .Read, 0, .Some(bytes))
+    loop {
+        match d.map_status(back) {
+            .Mapped(_) => break
+            .Failed(why) => fail bgpu.Error { kind: .Validation, message: why.clone() }
+            _ => { let _ = try { d.poll(.Poll)? } catch { e => fail bgpu.Error { kind: .DeviceLost, message: e.text() } } }
+        }
+    }
+    let out = d.read_mapped(back, 0, .Some(bytes))?
+    d.unmap(back)
+    for b in [from, into, back] { d.destroy(b) }
+    l.from = .None
+    out
+}
+
+test "a look at nothing is its tones alone, and each name has one" {
+    for i in 0..STOCKS.len { let s = stock(i).at(0.0); assert s.glow == 0.0 && s.grain == 0.0 && s.contrast == 1.0 && s.barrel == 0.0 }
+    assert stock(0).grain == 0.0 && stock(5).grain > stock(1).grain
+}

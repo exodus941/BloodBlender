@@ -14,7 +14,7 @@ Without --publish it builds everything into preview/release and sends nothing. W
 6. removes older releases.
 Needs Python 3.14 or later for zstd, LLVM and Blood on PATH, and gh.
 """
-import compression.zstd as zstd, hashlib, json, os, pathlib, re, shutil, subprocess, sys, tempfile, time, zipfile
+import ast, compression.zstd as zstd, hashlib, json, os, pathlib, re, shutil, subprocess, sys, tempfile, time, zipfile
 
 REPO = 'exodus941/BloodBlender'
 HOME = pathlib.Path(__file__).resolve().parents[1]
@@ -116,7 +116,20 @@ def upstream(take=(), keep=()):
 def named(flag): return [b for a, b in zip(sys.argv, sys.argv[1:]) if a == flag]
 
 
+def same_looks():
+    """The film looks stand in the window and in the add-on. Their numbers have to agree."""
+    tree = ast.parse((ADDON / 'film.py').read_text(encoding='utf-8'))
+    there = next(n.value for n in tree.body if isinstance(n, ast.Assign) and n.targets[0].id == 'LOOKS')
+    theirs = {k.value: {} if isinstance(v, ast.Dict) else {a.arg: ast.literal_eval(a.value) for a in v.keywords} for k, v in zip(there.keys, there.values)}
+    text = (HOME / 'viewer' / 'film_look.blood').read_text(encoding='utf-8')
+    names = json.loads('[' + re.search(r'STOCKS: \[str; \d+\] = \[(.*?)\]', text)[1] + ']')
+    ours = {names[int(i)]: {a: float(b) for a, b in re.findall(r'(\w+): (-?[\d.]+)', body)} for i, body in re.findall(r'^        (\d+) => Stock \{ (.*?) \}', text, re.M)}
+    odd = [n for n in names if ours.get(n, {}) != theirs.get(n)]
+    if odd or list(theirs) != names: sys.exit(f'the film looks differ between film_look.blood and film.py: {odd or names}')
+
+
 def build(v):
+    same_looks()
     shutil.rmtree(OUT, ignore_errors=True)
     OUT.mkdir(parents=True)
     exe, plain = OUT / 'BloodBlender.exe', OUT / 'plain.exe'
@@ -130,7 +143,7 @@ def build(v):
     for name in {os.environ['USERNAME'], pathlib.Path.home().name}:
         if name.lower().encode() in new.lower() or name.lower().encode('utf-16-le') in new.lower(): sys.exit('the program has the name of this computer\'s user in it')
     with zipfile.ZipFile(OUT / 'BloodBlender-addon.zip', 'w', zipfile.ZIP_DEFLATED) as z:
-        for f in ('__init__.py', 'ai.py', 'bake.py', 'grip.py', 'NOTICES.txt'): z.write(ADDON / f, f'bloodblender/{f}')
+        for f in [*sorted(p.name for p in ADDON.glob('*.py')), 'NOTICES.txt']: z.write(ADDON / f, f'bloodblender/{f}')
         z.write(exe, 'bloodblender/BloodBlender.exe')
     lines = []
     (OUT / 'patches').mkdir()
