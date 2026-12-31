@@ -151,6 +151,7 @@ pub struct Tracer {
     priv groups: Vec<bgpu.BindGroup> = []
     priv shapes: u64 = 0
     priv looks: u64 = 0
+    priv paints: u64 = 0
     priv turn: u64 = 0
     priv shot: Shot = Shot {}
     priv light: Lighting = Lighting {}
@@ -648,6 +649,9 @@ pub fn Tracer.draw(mut t: Tracer, d: bgpu.Device, s: Stage, shot: Shot, light: L
     clock = t.lap(0, clock)
     // Light from other lamps is no use.
     if t.light != light { t.past = false }
+    // Nor is light that fell on what now looks different.
+    if t.paints != s.paints { t.past = false }
+    t.paints = s.paints
     if t.looks != s.looks || t.light != light {
         t.load_pictures(d, s)
         t.place(d, s, light)

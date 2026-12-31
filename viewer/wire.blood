@@ -131,6 +131,8 @@ pub struct Stage {
     pub scene: Scene = Scene {}
     pub meshes: Vec<Mesh> = []
     pub pictures: Vec<Picture> = []
+    /// Goes up when a material or a picture is another one.
+    pub paints: u64 = 0
     pub seat: Option<Seat> = .None
     /// JSON, if the scene came with settings.
     pub settings: str = ""
@@ -205,7 +207,7 @@ pub fn Stage.take(mut s: Stage, kind: u32, b: [u8]) fails { Bad } {
     if kind == HELLO {
         // A new Blender starts from nothing.
         let hello = std.json.decode<Hello>(text(b)?) catch { _ => fail Bad.NotJson }
-        s = Stage { hello, shapes: s.shapes + 1, looks: s.looks + 1, places: s.places + 1 }
+        s = Stage { hello, shapes: s.shapes + 1, looks: s.looks + 1, paints: s.paints + 1, places: s.places + 1 }
     } else if kind == MESH {
         let m = read_mesh(b)?
         m.measure()
@@ -219,7 +221,9 @@ pub fn Stage.take(mut s: Stage, kind: u32, b: [u8]) fails { Bad } {
         }
         s.meshes.push(move m)
     } else if kind == SCENE {
+        let before = std.json.encode(s.scene.materials)
         s.scene = std.json.decode<Scene>(text(b)?) catch { _ => fail Bad.NotJson }
+        if std.json.encode(s.scene.materials) != before { s.paints += 1 }
         s.looks += 1
         s.places += 1
         // Baked pages come under new names each time, so one that nothing uses is not needed again.
@@ -229,6 +233,7 @@ pub fn Stage.take(mut s: Stage, kind: u32, b: [u8]) fails { Bad } {
     } else if kind == IMAGE {
         let p = read_picture(b)?
         s.looks += 1
+        s.paints += 1
         for i in 0..s.pictures.len() {
             if s.pictures[i].name == p.name {
                 p.age = s.pictures[i].age + 1

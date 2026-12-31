@@ -43,7 +43,7 @@ struct Light {
 @group(0) @binding(6) var<storage, read> materials: array<Material>;
 @group(0) @binding(7) var<storage, read> lights: array<Light>;
 @group(0) @binding(8) var<storage, read_write> total: array<vec4f>;
-@group(0) @binding(9) var<storage, read_write> guide: array<vec4f>;  // normal, distance
+@group(0) @binding(9) var<storage, read_write> guide: array<vec4f>;  // normal in two numbers, sharpness of its shine, distance
 @group(0) @binding(10) var<storage, read_write> paint: array<vec4f>; // surface colour, object number + 1
 @group(0) @binding(11) var pictures: texture_2d_array<f32>;
 @group(0) @binding(12) var smooth_: sampler;
@@ -198,6 +198,31 @@ fn open_way(o: vec3f, d: vec3f, far: f32) -> vec3f {
     return vec3f(0.0);
 }
 
+// A direction in two numbers: a ball unfolded onto a square.
+fn fold(n: vec3f) -> vec2f {
+    let p = n.xy / (abs(n.x) + abs(n.y) + abs(n.z));
+    return select((1.0 - abs(p.yx)) * select(vec2f(-1.0), vec2f(1.0), p >= vec2f(0.0)), p, n.z >= 0.0);
+}
+// All that a surface throws back of even light from everywhere: matte, shine and coat. Light divided by this is
+// smooth where the surface's own pattern is not. (The shine is Karis' fit.)
+fn whole(h: Hit, v: vec3f) -> vec3f {
+    let nv = clamp(dot(h.n, v), 0.0, 1.0);
+    let r = h.rough * vec4f(-1.0, -0.0275, -0.572, 0.022) + vec4f(1.0, 0.0425, 1.04, -0.04);
+    let a = min(r.x * r.x, exp2(-9.28 * nv)) * r.x + r.y; let ab = vec2f(-1.04, 1.04) * a + r.zw;
+    let f0 = mix(vec3f(pow((h.ior - 1.0) / (h.ior + 1.0), 2.0)), h.color, h.metal);
+    let coat = h.coat * schlick(vec3f(0.04), nv).x;
+    let all_ = (h.color * (1.0 - h.metal) + f0 * ab.x + ab.y) * (1.0 - coat) + coat;
+    return max(mix(all_, vec3f(1.0), h.clear * (1.0 - h.metal)), vec3f(0.01));
+}
+// How much of what is seen is a sharp reflection, from 0 to 1. Such a picture is not to be blurred with its neighbours.
+fn sharpness(h: Hit, v: vec3f) -> f32 {
+    let nv = clamp(dot(h.n, v), 0.0, 1.0); let grey = vec3f(0.2126, 0.7152, 0.0722);
+    let f0 = mix(vec3f(pow((h.ior - 1.0) / (h.ior + 1.0), 2.0)), h.color, h.metal);
+    let shine = dot(schlick(f0, nv), grey) * (1.0 - smoothstep(0.1, 0.35, h.rough));
+    let coat = h.coat * schlick(vec3f(0.04), nv).x * (1.0 - smoothstep(0.1, 0.35, h.coat_rough));
+    return clamp((shine + coat) / dot(whole(h, v), grey), 0.0, 1.0);
+}
+
 fn ggx(nh: f32, a: f32) -> f32 { let k = nh * nh * (a * a - 1.0) + 1.0; return a * a / (PI * k * k); }
 fn shade(nv: f32, a: f32) -> f32 { return 2.0 * nv / (nv + sqrt(a * a + (1.0 - a * a) * nv * nv)); }
 fn schlick(f0: vec3f, c: f32) -> vec3f { return f0 + (1.0 - f0) * pow(clamp(1.0 - c, 0.0, 1.0), 5.0); }
@@ -331,14 +356,14 @@ fn trace(@builtin(global_invocation_id) id: vec3u) {
         let o = F.eye.xyz + F.right.xyz * lens.x + F.up.xyz * lens.y;
         let d = normalize(F.eye.xyz + aim * F.right.w - o);
         let h = look(o, d);
-        let own = select(vec4f(1.0, 1.0, 1.0, 0.0), vec4f(mix(max(h.color, vec3f(0.02)), vec3f(1.0), max(h.metal, h.clear)), f32(h.thing) + 1.0), h.t >= 0.0);
+        let own = select(vec4f(1.0, 1.0, 1.0, 0.0), vec4f(whole(h, -d), f32(h.thing) + 1.0), h.t >= 0.0);
         if (first) {
             var p = o + d * select(100000.0, h.t, h.t >= 0.0);
             if (h.t >= 0.0) { let k = h.thing * 3u; let q = vec4f(p, 1.0); p = vec3f(dot(backs[k], q), dot(backs[k + 1u], q), dot(backs[k + 2u], q)); }
             let v = p - F.was_eye.xyz; let z = dot(v, F.was_ahead.xyz);
             let seen = vec2f(dot(v, F.was_right.xyz), -dot(v, F.was_up.xyz)) / max(z, 1e-9) / (2.0 * F.was_ahead.w) * F.size.y + F.size.xy * 0.5;
             track[i] = vec4f(seen, length(v), select(0.0, F.was_eye.w, z > 0.0));
-            guide[i] = select(vec4f(0.0, 0.0, 0.0, 1e9), vec4f(h.n, h.t), h.t >= 0.0);
+            guide[i] = select(vec4f(0.0, 0.0, 0.0, 1e9), vec4f(fold(h.n), sharpness(h, -d), h.t), h.t >= 0.0);
             paint[i] = own;
         } else {
             // The colour is averaged like the light is, or edges in it would stay jagged.
@@ -442,7 +467,9 @@ fn carry(@builtin(global_invocation_id) id: vec3u) {
             var wide = sqrt(max(square / max(n, 1.0) - mean * mean, vec3f(0.0))) * 1.5 + 0.02 * mean;
             // With nothing new to compare with, or nothing changing, the past stands as it is.
             if (total[i].w < 0.5 || P.still > 0.5) { wide = vec3f(1e9); }
-            old[i] = vec4f(clamp(sum.rgb, mean - wide, mean + wide), min(sum.w, P.most_));
+            // The upscaler smooths edges itself, and does it better with ones that are not smoothed yet.
+            let most_ = select(P.most_, min(P.most_, 6.0), edge && P.larger > 0.5 && P.still < 0.5);
+            old[i] = vec4f(clamp(sum.rgb, mean - wide, mean + wide), min(sum.w, most_));
             old_paint[i] = vec4f(select(max(tint, vec3f(0.0001)), vec3f(0.0), edge), 0.0);
         }
     }
@@ -481,16 +508,20 @@ struct Step { size: vec2f, reach: f32, strength: f32, first: f32, a: f32, b: f32
 @group(0) @binding(4) var<storage, read_write> into: array<vec4f>;
 
 fn light(i: u32) -> vec3f { return from_[i].rgb; }
+fn facing(i: u32) -> vec3f {
+    let p = guide[i].xy; let z = 1.0 - abs(p.x) - abs(p.y); let t = max(-z, 0.0);
+    return normalize(vec3f(p - select(vec2f(-t), vec2f(t), p >= vec2f(0.0)), z));
+}
 
 @compute @workgroup_size(8, 8)
 fn smooth_pass(@builtin(global_invocation_id) id: vec3u) {
     let size = vec2i(P.size); let at = vec2i(id.xy);
     if (at.x >= size.x || at.y >= size.y) { return; }
     let i = u32(at.y * size.x + at.x);
-    let mid = light(i); let g = guide[i];
+    let mid = light(i); let g = guide[i]; let up = facing(i);
     // The blur fades as real samples take over.
     let gathered = from_[i].w;
-    let strength = P.strength / sqrt(max(gathered, 1.0)) * clamp((8192.0 - gathered) / 4096.0, 0.0, 1.0);
+    let strength = P.strength / sqrt(max(gathered, 1.0)) * clamp((8192.0 - gathered) / 4096.0, 0.0, 1.0) * (1.0 - 0.9 * g.z);
     if (strength <= 0.0 || g.w >= 1e8 || gathered < 0.0) { into[i] = vec4f(mid, gathered); return; }
     var shine = dot(mid, vec3f(0.2126, 0.7152, 0.0722));
     if (P.first > 0.5) {
@@ -499,7 +530,7 @@ fn smooth_pass(@builtin(global_invocation_id) id: vec3u) {
         for (var y = -1; y <= 1; y++) {
             for (var x = -1; x <= 1; x++) {
                 let p = clamp(at + vec2i(x, y), vec2i(0), size - 1); let j = u32(p.y * size.x + p.x);
-                if (j != i && from_[j].w > 0.0 && paint[j].w == paint[i].w && dot(guide[j].xyz, g.xyz) > 0.85) { all_ += dot(light(j), vec3f(0.2126, 0.7152, 0.0722)); n += 1.0; }
+                if (j != i && from_[j].w > 0.0 && paint[j].w == paint[i].w && dot(facing(j), up) > 0.85) { all_ += dot(light(j), vec3f(0.2126, 0.7152, 0.0722)); n += 1.0; }
             }
         }
         shine = all_ / n;
@@ -512,7 +543,7 @@ fn smooth_pass(@builtin(global_invocation_id) id: vec3u) {
             let j = u32(p.y * size.x + p.x); let n = guide[j];
             if (from_[j].w < 0.0) { continue; }
             let c = light(j);
-            let same = pow(max(dot(g.xyz, n.xyz), 0.0), 48.0) * exp(-abs(g.w - n.w) / (0.02 * g.w * P.reach + 0.0001));
+            let same = pow(max(dot(up, facing(j)), 0.0), 48.0) * exp(-abs(g.w - n.w) / (0.02 * g.w * P.reach + 0.0001));
             let near = exp(-abs(dot(c, vec3f(0.2126, 0.7152, 0.0722)) - shine) / (strength * (shine + 0.05)));
             let k = same * near * exp(-f32(x * x + y * y) * 0.35);
             sum += c * k; weight += k;
@@ -524,7 +555,7 @@ fn smooth_pass(@builtin(global_invocation_id) id: vec3u) {
     for (var k = 0; k < 4; k++) {
         let p = clamp(at + vec2i(select(0, 1 - (k & 2), (k & 1) == 0), select(0, 1 - (k & 2), (k & 1) == 1)), vec2i(0), size - 1);
         let j = u32(p.y * size.x + p.x);
-        if (dot(guide[j].xyz, g.xyz) < 0.85) { edge = 0.7 * clamp(gathered / 24.0, 0.0, 1.0); }
+        if (dot(facing(j), up) < 0.85) { edge = 0.7 * clamp(gathered / 24.0, 0.0, 1.0); }
     }
     into[i] = vec4f(mix(sum / weight, mid, edge), gathered);
 }
@@ -598,10 +629,13 @@ fn steady(at: vec2i, i: u32) -> vec3f {
     let way = track[near];
     if (way.w != 1.0 && way.w != 3.0) { return c; }
     let here = vec2f(f32(near % u32(size.x)), f32(near / u32(size.x))) + 0.5;
-    let p = vec2f(at) + way.xy - here; let base = vec2i(floor(p)); let f = p - floor(p);
-    if (any(base < vec2i(0)) || any(base >= size - 1)) { return c; }
-    let k = u32(base.y * size.x + base.x); let w = u32(size.x);
-    let old = mix(mix(last[k].rgb, last[k + 1u].rgb, f.x), mix(last[k + w].rgb, last[k + w + 1u].rgb, f.x), f.y);
+    let p = vec2f(at) + way.xy - here;
+    if (any(p < vec2f(0.0)) || any(p > vec2f(size - 1))) { return c; }
+    // Read plainly between its pixels, the past would get softer with every picture.
+    // The sharp curve overshoots beside an edge, which would flicker, so it is held to the pixels it lies between.
+    let q = vec2i(floor(p));
+    let a = before(q); let b = before(q + vec2i(1, 0)); let e = before(q + vec2i(0, 1)); let g = before(q + vec2i(1, 1));
+    let old = clamp(sharp(p), min(min(a, b), min(e, g)), max(max(a, b), max(e, g)));
     mean /= 9.0;
     let wide = sqrt(max(square / 9.0 - mean * mean, vec3f(0.0))) * 1.25 + 0.004;
     return mix(clamp(old, mean - wide, mean + wide), c, P.part);
