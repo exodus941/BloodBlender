@@ -1,0 +1,155 @@
+/// Cuts that join and cuts that do not: one wrong and one right for every rule.
+namespace bloodgrip
+
+priv const ANNA: Person = Person { eyes: Vec3 { x: 0.0, y: 1.62, z: 0.0 }, looks_at: Vec3 { x: 2.0, y: 1.70, z: 0.0 } }
+priv const BEN: Person = Person { eyes: Vec3 { x: 2.0, y: 1.70, z: 0.0 }, looks_at: Vec3 { x: 0.0, y: 1.62, z: 0.0 } }
+
+priv fn on_person(p: Person, size: Size, round: f64) -> Take fails { Error } {
+    let s = Shot.on(.Head)
+    s.mm = 50.0
+    s.show(0.0, p, Framing { size, round_deg: round })
+    s.take(0.0, 2.0)?
+}
+priv fn rules_of(shots: [Take]) -> Vec<str> {
+    let e = Edit.new(16.0 / 9.0)
+    for t in shots { e.add(t) { _ => [ANNA, BEN] } }
+    [f.rule.clone() for f in e.check().findings]
+}
+
+test "a talk from one side of the line joins, in singles, over shoulders and from wide to close" {
+    for side in [-1.0f64, 1.0] {
+        let wide = Shot.on(.Head)
+        wide.mm = 35.0
+        // From the middle of the line, square on, on the side that sees Anna's left for a positive number.
+        wide.mark(0.0, v3(1.0, 1.6, -4.0 * side), v3(1.0, 1.5, 0.0))
+        let over = Shot.on(.Head)
+        over.mm = 75.0
+        over.show_over(0.0, BEN, ANNA, Framing { size: .MediumCloseUp, round_deg: 35.0 * side })
+        let back = Shot.on(.Head)
+        back.mm = 75.0
+        back.show_over(0.0, ANNA, BEN, Framing { size: .MediumCloseUp, round_deg: -35.0 * side })
+        let found = rules_of([
+            wide.take(0.0, 2.0)?, over.take(0.0, 2.0)?, back.take(0.0, 2.0)?
+            on_person(ANNA, .CloseUp, 30.0 * side)?, on_person(BEN, .CloseUp, -30.0 * side)?, on_person(ANNA, .Medium, 40.0 * side)?, wide.take(0.0, 2.0)?
+        ])
+        assert found.len() == 0
+    }
+}
+
+test "the same sign for the answer crosses the line" {
+    assert rules_of([on_person(ANNA, .CloseUp, 30.0)?, on_person(BEN, .CloseUp, 30.0)?]) == ["cut.line"]
+}
+
+test "two who look elsewhere have a line when the film says so, and a new place has none" {
+    let sea = v3(1.0, 1.5, 300.0)
+    let anna = Person { looks_at: sea, ..ANNA }
+    let ben = Person { looks_at: sea, ..BEN }
+    // Both from behind, then both from in front.
+    let two: fn(f64) -> Shot = { z => { let s = Shot.on(.Lock); s.mark(0.0, v3(1.0, 1.6, z), v3(1.0, 1.5, 0.0)); s } }
+    for said in [false, true] {
+        let e = Edit.new(16.0 / 9.0)
+        if said { e.between(1, 0) }
+        e.add(two(-4.0).take(0.0, 2.0)?) { _ => [anna, ben] }
+        e.add(two(4.0).take(0.0, 2.0)?) { _ => [anna, ben] }
+        assert e.check().findings.len() == (if said { 1 } else { 0 })
+    }
+    // The next morning they stand somewhere else.
+    let there = v3(30.0, 0.0, 0.0)
+    let e = Edit.new(16.0 / 9.0)
+    e.add(on_person(ANNA, .CloseUp, 30.0)?) { _ => [ANNA, BEN] }
+    let a = Person { eyes: ANNA.eyes.add(there), looks_at: ANNA.looks_at.add(there), ..ANNA }
+    let b = Person { eyes: BEN.eyes.add(there), looks_at: BEN.looks_at.add(there), ..BEN }
+    e.add(on_person(b, .CloseUp, 30.0)?) { _ => [a, b] }
+    assert e.check().findings.len() == 0
+}
+
+test "nearly the same picture twice jumps; going round or going in does not" {
+    let a = on_person(ANNA, .Medium, 35.0)?
+    assert rules_of([on_person(ANNA, .Medium, 35.0)?, on_person(ANNA, .Medium, 45.0)?]) == ["cut.jump"]
+    assert rules_of([on_person(ANNA, .Medium, 35.0)?, on_person(ANNA, .Medium, 75.0)?]).len() == 0
+    let e = Edit.new(16.0 / 9.0)
+    e.add(a) { _ => [ANNA, BEN] }
+    e.add(on_person(ANNA, .CloseUp, 35.0)?) { _ => [ANNA, BEN] }
+    let r = e.check()
+    assert r.findings.len() == 0 && r.text().starts_with("edit 0.00 to 4.00 s, 1 cut. They all join.")
+}
+
+/// What a cut from a medium shot of Anna to this one finds.
+priv fn last(size: Size, round: f64, strict: bool) -> Vec<str> fails { Error } {
+    let e = Edit.new(16.0 / 9.0)
+    e.strict = strict
+    e.add(on_person(ANNA, .Medium, 10.0)?) { _ => [ANNA, BEN] }
+    e.add(on_person(ANNA, size, round)?) { _ => [ANNA, BEN] }
+    [f.rule.clone() for f in e.check().findings]
+}
+
+test "thirty degrees round somebody or a size skipped, and strictly both" {
+    // One size closer, and hardly round: too little of both.
+    for (size, round) in [(Size.MediumCloseUp, 24.0f64), (.MediumCloseUp, 35.0), (.Cowboy, 25.0), (.Medium, 36.0)] { assert last(size, round, false)? == ["cut.step"] }
+    for (size, round) in [(Size.CloseUp, 10.0f64), (.Full, 10.0), (.MediumCloseUp, 40.0), (.Medium, 42.0), (.Wide, 50.0)] { assert last(size, round, false)?.len() == 0 }
+    // Whoever wants both gets both.
+    for (size, round) in [(Size.CloseUp, 10.0f64), (.Medium, 42.0), (.MediumCloseUp, 45.0)] { assert last(size, round, true)? == ["cut.step"] }
+    assert last(.CloseUp, 45.0, true)?.len() == 0
+    // The answer of the other one is another matter.
+    let e = Edit.new(16.0 / 9.0)
+    e.strict = true
+    e.add(on_person(ANNA, .Medium, 30.0)?) { _ => [ANNA, BEN] }
+    e.add(on_person(BEN, .Medium, -30.0)?) { _ => [ANNA, BEN] }
+    assert e.check().findings.len() == 0
+    let e = Edit.new(16.0 / 9.0)
+    e.add(on_person(ANNA, .Medium, 10.0)?) { _ => [ANNA, BEN] }
+    e.add(on_person(ANNA, .MediumCloseUp, 35.0)?) { _ => [ANNA, BEN] }
+    assert e.check().text().contains("25° round person 1 and goes from .Medium to .MediumCloseUp. Go at least 30° round them or skip a size.")
+}
+
+priv fn view_from(x: f64) -> Shot { let s = Shot.on(.Lock); s.mark(0.0, v3(x, 1.6, 0.0), v3(x, 2.0, -40.0)); s }
+
+test "a landscape and its double jump too, with nobody in them" {
+    let e = Edit.new(2.39)
+    e.add(view_from(0.0).take(0.0, 2.0)?) { _ => [] }
+    e.add(view_from(0.4).take(0.0, 2.0)?) { _ => [] }
+    let turned = Shot.on(.Lock)
+    turned.mark(0.0, v3(0.4, 1.6, 0.0), v3(40.0, 2.0, -20.0))
+    e.add(turned.take(0.0, 2.0)?) { _ => [] }
+    let r = e.check()
+    assert r.findings.len() == 1 && r.findings[0].rule == "cut.jump" && (r.findings[0].at_s - 2.0).abs() < 1.0e-9
+}
+
+/// Somebody walking towards +X, filmed from a side: +1 stands at +Z, where +X is to the right.
+priv fn walker(t: f64) -> Person { Person { eyes: v3(1.4 * t, 1.65, 0.0), looks_at: v3(1.4 * t + 10.0, 1.65, 0.0) } }
+priv fn beside_walker(side: f64, from: f64, back: f64) -> Take fails { Error } {
+    let s = Shot.on(.Virtual)
+    s.follow(from, from + 2.0, v3(0.4, 0.0, back * side)) { t => walker(t).eyes }
+    s.take(from, from + 2.0)?
+}
+
+test "somebody walking keeps their way across the cut, unless the camera changes sides" {
+    let e = Edit.new(16.0 / 9.0)
+    e.add(beside_walker(1.0, 0.0, 4.0)?) { t => [walker(t)] }
+    e.add(beside_walker(1.0, 2.0, 1.8)?) { t => [walker(t)] }
+    e.add(beside_walker(-1.0, 4.0, 4.0)?) { t => [walker(t)] }
+    let r = e.check()
+    assert r.findings.len() == 1 && r.findings[0].rule == "cut.direction" && r.findings[0].note.contains("goes right and then left")
+}
+
+priv fn single(eye: Vec3, look: Vec3) -> Shot { let s = Shot.on(.Lock); s.mm = 85.0; s.mark(0.0, eye, look); s }
+
+test "two who look at each other look opposite ways across the picture" {
+    // The line runs right through both cameras, so only their eyes say where the other one is.
+    let anna = Person { looks_at: v3(2.0, 1.70, 0.60), ..ANNA }
+    for z in [-0.55f64, 0.55] {
+        let ben = Person { looks_at: v3(0.0, 1.62, z), ..BEN }
+        let e = Edit.new(16.0 / 9.0)
+        e.add(single(v3(1.6, 1.62, 0.0), anna.eyes).take(0.0, 2.0)?) { _ => [anna, ben] }
+        e.add(single(v3(0.4, 1.70, 0.0), ben.eyes).take(0.0, 2.0)?) { _ => [anna, ben] }
+        let found = [f.rule.clone() for f in e.check().findings]
+        if z < 0.0 { assert found == ["cut.eyeline"] } else { assert found.len() == 0 }
+    }
+}
+
+test "an edit of one take or none has nothing to say" {
+    assert Edit.new(1.78).check().is_clean()
+    let e = Edit.new(1.78)
+    e.add(on_person(ANNA, .Medium, 35.0)?) { _ => [ANNA] }
+    assert e.check().findings.len() == 0
+}

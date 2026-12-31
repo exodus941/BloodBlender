@@ -428,6 +428,7 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
     let (led_at, set_at, rolled_at): (u64, u64, u64) = (0, 0, 0)
     // Blender has said something that the panel does not show yet.
     let owed = false
+    let shaken_at: u64 = 0
     let (active, through): (str, bool) = ("", false)
     // A copy of this program at work out of sight: its handle, the file with its words, and whether it installs.
     let (helper, words_at, installs, asked_at): (u64, str, bool, u64) = (0, "", false, 0)
@@ -497,6 +498,11 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
         let caught_up = owed && look.order is .None && now_ns - set_at > 400000000
         if caught_up {
             look.lamp = stage.scene.lamp.clone()
+            look.holder = stage.scene.grip.clone()
+            if look.holder.len() == 3 && !look.shaken && shaken_at == 0 {
+                look.shake = (std.num.parse_f64(look.holder[1]) catch { _ => 1.0 }).to_f32()
+                look.seed = (std.text.parse_u64(look.holder[2]) catch { _ => 1 }).to_u32()
+            }
             look.settings = stage.scene.settings.clone()
             if stage.seat is .Some(e) { look.seat_lens = e.lens }
         }
@@ -579,6 +585,12 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
         }
         let mirror = look.knobs.eye != 0u32
         if look.master != master || mirror != mirrored { master = look.master; mirrored = mirror; let _ = line.tell(MASTER, [master.to_u8(), if mirror { 1u8 } else { 0u8 }]) }
+        // A new take is made once the slider rests.
+        if look.shaken { shaken_at = now_ns; look.shaken = false }
+        if shaken_at > 0 && now_ns - shaken_at > 400000000 {
+            shaken_at = 0
+            if look.holder.len() == 3 { look.hold(look.holder[0].clone()) }
+        }
         // A number is only typed once the typing stops.
         if look.sized { sized_at = now_ns; look.sized = false }
         if sized_at > 0 && now_ns - sized_at > 500000000 {

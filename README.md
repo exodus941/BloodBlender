@@ -45,6 +45,7 @@ While the add-on is on, any AI on this computer that speaks MCP can link. For Cl
 | `read_scene` | Lists what is there, how it is animated, and what you changed by hand |
 | `find_parts` | Lists the objects, modifiers and nodes of your Blender, with every setting and its range |
 | `change` | Builds, sets and animates. All steps work or none do, and it is one step of undo |
+| `camera_move` | Films with weight: says who holds the camera, writes the move as keyframes, and reports what that person could not do |
 | `see` | Shows the AI the ray traced picture you see |
 | `undo` | Takes back the AI's last change |
 
@@ -61,6 +62,10 @@ that is linked.
 | Settings, View | Looks through Blender's 3D view, any camera, or a view of your own |
 | Settings, Frame | Sets the picture's size and shape, in Blender too. Blender's view marks the frame in red |
 | Settings, Cameras and Lights | Adds them in Blender. The one in use gets tabs with all its Blender settings |
+
+**Grip** gives a camera move weight. Your camera's keyframes are the marks. Choose who holds it, from a shoulder to a
+crane to a racing drone, and the move comes back as Blender keyframes. The marks are kept, so you can make another take or
+go back. This is [BloodGrip](https://github.com/IchoTolotos/bloodgrip) by Pablo Thiermann.
 
 A scene without lights gets a studio: a real sun and world in Blender, which says so. A notice shows when something
 can only cross one way.
@@ -94,6 +99,15 @@ what changed, checks it against GitHub's checksum, and renews itself and the add
 
 LLVM, Python 3.14 and Blood 0.0.28 on PATH, then `python tools\release.py`. The program and the add-on land in
 `preview\release`.
+
+## Credits
+
+- [BloodGrip](https://github.com/IchoTolotos/bloodgrip) by **Pablo Thiermann** (MIT): all camera moves of the Grip tab. Its
+  motion comes from recordings by the TUM-VIE, comma2k19, Turbulence Dataset and Camera Shakify teams, credited in
+  `vendor/bloodgrip/docs/recordings.md`.
+- [bgpu](https://github.com/Joseluk/bgpu) by **José García** (MIT): the way to the graphics card.
+- [Blood](https://github.com/anomalyco/blood) by **Anomaly** (MIT): the language, its interface kit and its compiler.
+- FSR 3.1 by **AMD** (MIT), Tabler icons by **Paweł Kuna** (MIT), Five-Pixel-Font by **Christopher Stones** (public domain).
 
 ## Licence
 

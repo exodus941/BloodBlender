@@ -1,0 +1,5 @@
+/// BloodGrip's camera, without its Bloodshot half.
+Package {
+    name: "bloodgrip"
+    version: "0.1.0"
+}

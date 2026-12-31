@@ -1,4 +1,5 @@
-"""Makes a release: python tools/release.py [--publish notes.md]
+"""Makes a release: python tools/release.py [--publish notes.md] [--take NAME] [--keep NAME]
+With --upstream it only does step 4.
 
 Without --publish it builds everything into preview/release and sends nothing. With it:
 1. refuses changes that are not committed, or a commit that is not on GitHub,
@@ -6,9 +7,11 @@ Without --publish it builds everything into preview/release and sends nothing. W
    in the program,
 3. makes a patch from every program published before. They are kept in %LOCALAPPDATA%/bloodblender-releases, because
    only the published file itself can be a patch's start. Never delete or rebuild one,
-4. puts the patches on the branch `patches`, which has no history, and the program, the add-on and the list of patches
+4. looks for newer releases of the projects in vendor/upstream.json. It tries each with ours and says what breaks,
+   and stops until it is told `--take NAME` or `--keep NAME`,
+5. puts the patches on the branch `patches`, which has no history, and the program, the add-on and the list of patches
    on the release,
-5. removes older releases.
+6. removes older releases.
 Needs Python 3.14 or later for zstd, LLVM and Blood on PATH, and gh.
 """
 import compression.zstd as zstd, hashlib, json, os, pathlib, re, shutil, subprocess, sys, tempfile, time, zipfile
@@ -48,6 +51,71 @@ def patch(old, new):
     return p
 
 
+def newest(u):
+    """A project's newest version and its commit: of its releases, or of its main branch if that is what we follow."""
+    if u['follow'] == 'main':
+        commit = run('git', 'ls-remote', f"https://github.com/{u['repo']}.git", 'refs/heads/main').split()[0]
+        return f'main at {commit[:7]}', commit
+    tags = {}
+    for line in run('git', 'ls-remote', '--tags', f"https://github.com/{u['repo']}.git").splitlines():
+        commit, ref = line.split('\t')
+        m = re.fullmatch(r'refs/tags/v(\d+)\.(\d+)\.(\d+)(\^\{\})?', ref)
+        if m: tags[tuple(map(int, m.groups()[:3]))] = commit  # The peeled line comes last, and is the commit itself.
+    v = max(tags)
+    return 'v' + '.'.join(map(str, v)), tags[v]
+
+
+def tests(where, what):
+    """The names of the tests that fail there, and whether everything could be built."""
+    # A test run passes over what does not build, so everything has to build first.
+    c = subprocess.run(['blood', 'check', what], cwd=where, text=True, capture_output=True, encoding='utf-8')
+    if 'ok: check' not in c.stdout + c.stderr: return [], False, c.stdout + c.stderr
+    r = subprocess.run(['blood', 'test', what], cwd=where, text=True, capture_output=True, encoding='utf-8')
+    out = r.stdout + r.stderr
+    done = re.search(r'passed=(\d+) failed=(\d+)', out)
+    return sorted(set(re.findall(r"rerun: blood test '([^']+)'", out))), bool(done) and int(done[1]) > 0, out
+
+
+def upstream(take=(), keep=()):
+    """Tries the newest release of each project we build on. The answer is whether nothing is left to decide."""
+    file, clear = HOME / 'vendor' / 'upstream.json', True
+    all_ = json.loads(file.read_text(encoding='utf-8'))
+    for name, u in all_.items():
+        tag, commit = newest(u)
+        if commit == u['commit']: print(f"{name}: {u['release']} is the newest"); continue
+        print(f"{name}: {tag} is out, we have {u['release']}")
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as t:
+            t = pathlib.Path(t)
+            run('git', 'clone', '-q', f"https://github.com/{u['repo']}.git", t / 'new')
+            run('git', 'checkout', '-q', commit, cwd=t / 'new')
+            ours = t / 'ours'
+            shutil.copytree(HOME, ours, ignore=shutil.ignore_patterns('.git', 'scenes', 'exports', 'preview', '*.exe', '*.zip', '.blood'))
+            there = ours / u['into']
+            for f in there.glob('*.blood'):
+                if f.name != 'package.blood': f.unlink()
+            for a, b in u['files'].items():
+                for f in (t / 'new').glob(a): (there / b).mkdir(parents=True, exist_ok=True); shutil.copy(f, there / b)
+            fails = {}
+            for what in (u['into'], 'viewer'):
+                bad, built, out = tests(ours, what)
+                bad = [b for b in bad if b not in u['known_failures']]
+                if not built: fails[what] = ['it does not build:'] + [l for l in out.splitlines() if 'rejected' in l or 'error' in l][:12]
+                elif bad: fails[what] = bad
+            for what, bad in fails.items(): print(f'  BREAKS {what}:', *bad, sep='\n    ')
+            if not fails: print('  works with ours')
+            if name in take:
+                if fails: sys.exit(f'{name} {tag} is not taken while it breaks something')
+                shutil.rmtree(HOME / u['into']); shutil.copytree(there, HOME / u['into'])
+                u.update(release=tag, commit=commit); file.write_text(json.dumps(all_, indent=2) + '\n', encoding='utf-8')
+                print(f'  taken. Read its changes, test and commit'); clear = False
+            elif name in keep: print('  kept as it is, as asked')
+            else: clear = False
+    return clear
+
+
+def named(flag): return [b for a, b in zip(sys.argv, sys.argv[1:]) if a == flag]
+
+
 def build(v):
     shutil.rmtree(OUT, ignore_errors=True)
     OUT.mkdir(parents=True)
@@ -62,7 +130,7 @@ def build(v):
     for name in {os.environ['USERNAME'], pathlib.Path.home().name}:
         if name.lower().encode() in new.lower() or name.lower().encode('utf-16-le') in new.lower(): sys.exit('the program has the name of this computer\'s user in it')
     with zipfile.ZipFile(OUT / 'BloodBlender-addon.zip', 'w', zipfile.ZIP_DEFLATED) as z:
-        for f in ('__init__.py', 'ai.py', 'bake.py', 'NOTICES.txt'): z.write(ADDON / f, f'bloodblender/{f}')
+        for f in ('__init__.py', 'ai.py', 'bake.py', 'grip.py', 'NOTICES.txt'): z.write(ADDON / f, f'bloodblender/{f}')
         z.write(exe, 'bloodblender/BloodBlender.exe')
     lines = []
     (OUT / 'patches').mkdir()
@@ -83,6 +151,7 @@ def publish(v, notes):
     run('git', 'fetch', '-q', 'origin')
     if run('git', 'rev-parse', 'HEAD') != run('git', 'rev-parse', 'origin/main'): sys.exit('this commit is not on GitHub')
     if (KEPT / v).exists(): sys.exit(f'{v} was published before')
+    if not upstream(named('--take'), named('--keep')): sys.exit('decide on the newer releases above first')
     build(v)
     patches = list((OUT / 'patches').iterdir())
     if patches:
@@ -104,5 +173,6 @@ def publish(v, notes):
         if r['tagName'] != f'v{v}': run('gh', 'release', 'delete', r['tagName'], '-R', REPO, '--yes', '--cleanup-tag'); print('removed', r['tagName'])
 
 
-if '--publish' in sys.argv: publish(version(), pathlib.Path(sys.argv[sys.argv.index('--publish') + 1]).resolve(strict=True))
+if '--upstream' in sys.argv: sys.exit(0 if upstream(named('--take'), named('--keep')) else 1)
+elif '--publish' in sys.argv: publish(version(), pathlib.Path(sys.argv[sys.argv.index('--publish') + 1]).resolve(strict=True))
 else: build(version())

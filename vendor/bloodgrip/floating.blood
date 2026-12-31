@@ -1,0 +1,49 @@
+/// How high and how low a camera floats when somebody wears it: a Steadicam the usual way up, one turned over
+/// into low mode, and a Trinity, whose post swings from one to the other during the shot.
+namespace bloodgrip
+
+/// Metres one sprung arm lifts what hangs on it. Makers give 0.70 to 0.81.
+priv const BOOM: f64 = 0.85
+
+/// Lowest and highest lens above the floor. For the Steadicam as an operator measured both ways up, with long
+/// and short posts; for the Trinity the reach of the arm plus its post, below and above.
+priv fn heights_of(s: Support) -> Option<(f64, f64)> {
+    match s {
+        .Stabilizer => .Some((1.05, 2.25))
+        .LowStabilizer => .Some((0.30, 1.20))
+        .Trinity => .Some((0.10, 2.35))
+        _ => .None
+    }
+}
+
+/// Where a worn camera leaves the heights it reaches. Heights count from 0, and nobody says where the floor is, so
+/// this only speaks up when the whole stretch could stand on a floor at 0, and as a `LOOK`.
+priv fn reach_troubles(t: Take) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    for l in legs_of(t.shot, t.from_s, t.to_s) {
+        let .Some((low, high)) = heights_of(l.support) else { continue }
+        let n = std.f64.floor((l.to_s - l.from_s) * READ_FPS).to_u64()
+        let ys: Vec<f64> = [t.planned(l.from_s + i.to_f64() / READ_FPS).eye.y for i in 0..n + 1]
+        let least = 0
+        let most = 0
+        for i in 0..ys.len() {
+            if ys[i] < ys[least] { least = i }
+            if ys[i] > ys[most] { most = i }
+        }
+        if ys[least] < 0.0 || ys[most] > 3.0 { continue }
+        let say: fn(f64, f64, f64, str, str) -> Finding = { s, value, limit, rule, note => Finding { level: .Look, rule: rule.clone(), at_s: s, from_s: s, to_s: s, value, limit, unit: "m", note: note.clone() } }
+        let under = l.from_s + least.to_f64() / READ_FPS
+        let over = l.from_s + most.to_f64() / READ_FPS
+        let turn_over = l.support is .Stabilizer
+        if ys[least] < low - 0.005 {
+            out.push(say(under, ys[least], low, "rig.low", if turn_over { "With the floor at 0, a Steadicam does not get the lens so low the usual way up. Use .LowStabilizer, or a .Trinity to go from low to high in one take." } else { "With the floor at 0, the lens would touch the ground." }))
+        }
+        if ys[most] > high + 0.005 {
+            out.push(say(over, ys[most], high, "rig.high", if l.support is .LowStabilizer { "With the floor at 0, a Steadicam in low mode does not get the lens so high. Use .Stabilizer, or a .Trinity to go from low to high in one take." } else { "With the floor at 0, nobody gets the lens so high on foot. Use a .Crane or a .Drone." }))
+        }
+        if !(l.support is .Trinity) && ys[most] - ys[least] > BOOM && ys[least] >= low - 0.005 && ys[most] <= high + 0.005 {
+            out.push(say(if under < over { over } else { under }, ys[most] - ys[least], BOOM, "rig.boom", "The arm lifts a Steadicam no further than this. Unless the floor climbs too, use a .Trinity."))
+        }
+    }
+    out
+}

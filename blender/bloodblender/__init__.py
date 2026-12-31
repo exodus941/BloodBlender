@@ -32,8 +32,9 @@ from mathutils import Matrix, Vector
 
 if "ai" in locals():
     importlib.reload(ai)
+    importlib.reload(grip)
 else:
-    from . import ai
+    from . import ai, grip
 
 bl_info = {
     "name": "BloodBlender",
@@ -736,6 +737,12 @@ def eye():
     return None
 
 
+def grip_of(cam):
+    """Who holds a camera, how much of the body shows and which take it is, or nothing."""
+    k = grip.kept(cam) if cam else None
+    return [k["how"].get("support", "Shoulder"), str(k["how"].get("shake", 1.0)), str(k["how"].get("seed", 1))] if k else []
+
+
 def settings(o):
     """Every setting of a camera that can be a number, a switch or a choice, as Blender itself lists them."""
     out, d = [], o.data
@@ -867,6 +874,20 @@ def hear_camera(data):
         o = bpy.data.objects.get(e["name"])
         if o is None or o.type not in {"CAMERA", "LIGHT"}:
             return
+    if e["what"] == "grip":
+        # Who holds the camera is in `id`, how much of the body shows in `value`, and which take in `matrix`.
+        try:
+            report, clean = grip.give(o, {"support": e["id"], "shake": round(e["value"], 2), "seed": int(e["matrix"][0]) if e["matrix"] else 1})
+            hand.note = "" if clean else f"{o.name}: {grip.trouble(report)}"
+        except grip.NoTake as why:
+            hand.note = str(why)
+            return
+        bpy.ops.ed.undo_push(message=f"Camera on a {e['id']} in BloodBlender")
+        return
+    if e["what"] == "ungrip":
+        if grip.take_off(o):
+            bpy.ops.ed.undo_push(message="Camera back to its marks in BloodBlender")
+        return
     if e["what"] == "focus":
         # On what is named in `id`, or on nothing.
         o.data.dof.focus_object = bpy.data.objects.get(e["id"])
@@ -1044,7 +1065,7 @@ def push():
         del sent.meshes[key]
     active = bpy.context.view_layer.objects.active
     text = json.dumps({"edit": hand.edit, "picked": active.name if active and active.select_get() else "", "word": hand.note, "one_way": one_way(deps),
-                       "lamp": settings(active) if active and active.type == "LIGHT" and active.select_get() else [], "name": scene.name, "objects": objects, "materials": mats, "lights": lights, "world": world(scene), "cameras": [camera(o, deps) for o in cameras()], "active": scene.camera.name if scene.camera else "", "ai": desk.linked() if desk else "", "doing": desk.doing if desk else "", "focus": scene.camera.data.dof.focus_object.name if scene.camera and scene.camera.type == "CAMERA" and scene.camera.data.dof.focus_object else "", "settings": settings(scene.camera) if scene.camera and scene.camera.type == "CAMERA" else [],
+                       "grip": grip_of(scene.camera), "lamp": settings(active) if active and active.type == "LIGHT" and active.select_get() else [], "name": scene.name, "objects": objects, "materials": mats, "lights": lights, "world": world(scene), "cameras": [camera(o, deps) for o in cameras()], "active": scene.camera.name if scene.camera else "", "ai": desk.linked() if desk else "", "doing": desk.doing if desk else "", "focus": scene.camera.data.dof.focus_object.name if scene.camera and scene.camera.type == "CAMERA" and scene.camera.data.dof.focus_object else "", "settings": settings(scene.camera) if scene.camera and scene.camera.type == "CAMERA" else [],
                        "size": [scene.render.resolution_x, scene.render.resolution_y, scene.render.resolution_percentage],
                        "output": [int(v * scene.render.resolution_percentage / 100) for v in (scene.render.resolution_x, scene.render.resolution_y)]})
     if text != sent.scene:

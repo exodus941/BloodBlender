@@ -17,6 +17,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import bpy
 from mathutils import Matrix
 
+from . import grip
+
 PORT = 9798
 VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26")
 MINE = "bloodblender_ai"  # On what an AI made or set: each setting with the value it gave.
@@ -550,6 +552,22 @@ delete: object
 scene: values {frames: [first, last], fps, picture: [w, h], camera, now, world_color}""",
      "inputSchema": schema(["label", "steps"], label={"type": "string", "description": "What this does, in a few words the person will read."}, steps={**LIST, "items": {"type": "object"}},
                            over_hand_edits={"type": "boolean", "description": "Only if the person asked to change what they had set by hand."})},
+    {"name": "camera_move", "description": """Films with weight: BloodGrip works out how a camera with a real body behind it makes a move, and writes it as keyframes. Prefer it to bare camera keyframes. It answers with a report. A FAULT means this support cannot make that move, and says what to change; do that and call again.
+Without steps, the camera's own keyframes are the marks. Each step is an object with `do` and `frame`; eye, look and arm are [x,y,z] or an object's name:
+mark: eye, look or both. Marks between the first and the last are passed without stopping. A first mark before the first frame, or a last one after the end, films a camera that is already moving
+hold: to. Stands still until that frame
+pan, whip: to, look. Turns from one thing to another
+pull: to, look. Moves the focus (needs depth of field). Without look, the focus goes back to what it looks at
+zoom: to, value (mm). keep_size: to, look. A dolly zoom
+roll: value (degrees). pass: support. Someone else takes the camera over
+follow, trail: to, object, offset [right, forward, up], height. Trail goes round behind it as it turns; follow keeps to the scene's axes
+show: eye (between a person's eyes), look (what they look at), size (ExtremeCloseUp, CloseUp, MediumCloseUp, Medium, Cowboy, Full, Wide), tall, round (degrees), above. Finds the place for the lens
+Walking is 1.2 to 1.5 m/s, a jog 2.5, a run 4 to 5. Eyes on a shoulder are about 1.55 m up. The ground is at 0.""",
+     "inputSchema": schema(["camera", "support"], camera=TEXT, support={"type": "string", "enum": list(grip.SUPPORTS)}, steps={**LIST, "items": {"type": "object"}},
+                           shake={"type": "number", "minimum": 0, "maximum": 4, "description": "How much of the body shows. 1 is usual."}, seed={"type": "integer", "minimum": 0, "description": "Another number is another take."},
+                           kg={"type": "number"}, rough={"type": "boolean", "description": "A loose, urgent hand."}, ease={"type": "number"}, mm={"type": "number"}, arm={"description": "Where a crane or jib stands."},
+                           lenses={"type": "string", "enum": ["Classic", "Fast", "Vintage", "Large", "Scope", "Sixteen", "Zoom"]}, take_off={"type": "boolean", "description": "Goes back to the marks instead."},
+                           over_hand_edits={"type": "boolean", "description": "Only if the person asked to change what they had set by hand."})},
     {"name": "see", "description": "The picture the person sees now in the BloodBlender preview, ray traced.", "inputSchema": schema(), "annotations": {"readOnlyHint": True}},
     {"name": "undo", "description": "Takes back your last change, if nothing has been done since.", "inputSchema": schema()},
 ]
@@ -714,6 +732,8 @@ class Desk:
             b.step_back(False)
             self.show("took back its last change")
             return said("Taken back.")
+        if name == "camera_move":
+            return self.film(job, a)
         if name != "change":
             raise Wrong(f"There is no tool {name}.")
         label = " ".join(str(a.get("label", "a change")).split())[:80]
@@ -729,6 +749,27 @@ class Desk:
         bpy.ops.ed.undo_push(message=f"{job['who']}: {label}")
         self.last = b.hand.steps
         return said(json.dumps({"done": label, "made": made}))
+
+    def film(self, job, a):
+        b, cam = self.base, get(a["camera"])
+        if cam.type != "CAMERA":
+            raise Wrong(f"{cam.name} is not a camera.")
+        if grip.by_hand(cam) and not a.get("over_hand_edits"):
+            raise Wrong(f"The person changed this move of {cam.name} by hand. Change it only if they asked for that, with over_hand_edits.")
+        self.show(f"films with a {a['support']}")
+        bpy.ops.ed.undo_push(message="Before an AI's change")
+        try:
+            if a.get("take_off"):
+                words = "Back to its marks." if grip.take_off(cam) else "It had no such move."
+            else:
+                words, _ = grip.give(cam, {k: a[k] for k in ("support", "shake", "seed", "kg", "rough", "ease", "mm", "arm", "lenses") if k in a}, a.get("steps"))
+        except grip.NoTake as why:
+            bpy.ops.ed.undo_push(message="An AI's change that failed")
+            b.step_back(False)
+            raise Wrong(str(why)) from None
+        bpy.ops.ed.undo_push(message=f"{job['who']}: {cam.name} on a {a['support']}")
+        self.last = b.hand.steps
+        return said(words)
 
     def close(self):
         if self.server:

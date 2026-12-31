@@ -1,0 +1,234 @@
+/// Where the camera stands for a close-up, a medium or a full shot of somebody, and over whose shoulder.
+///
+/// ```blood
+/// let anna = bloodgrip.Person { eyes: bloodgrip.v3(0.0, 1.62, 0.0), looks_at: bloodgrip.v3(1.4, 1.70, 0.2) }
+/// shot.lens(.Classic, 50.0)
+/// shot.show(0.0, anna, bloodgrip.Framing { size: .Medium })
+/// shot.show(4.0, anna, bloodgrip.Framing { size: .CloseUp })     // a push in from one to the other
+/// ```
+namespace bloodgrip
+
+/// Somebody in the picture. Standing people need no more than `eyes`, `looks_at` and how tall they are.
+@derive(Copy)
+pub struct Person {
+    /// The point between the eyes.
+    pub eyes: Vec3
+    /// What they look at: the other one's eyes, a door, the sea.
+    pub looks_at: Vec3
+    pub tall_m: f64 = 1.75
+    /// Chin to crown. Unset follows from the height, with a child's larger head. Creatures need their own.
+    pub head_m: Option<f64> = .None
+    /// Height of the ground they are on. Unset has them standing. Give it for somebody who sits, kneels or lies.
+    pub ground_y: Option<f64> = .None
+}
+
+/// Somebody standing on this spot.
+pub fn Person.standing(feet: Vec3, looks_at: Vec3, tall_m: f64) -> Person {
+    let p = Person { eyes: feet, looks_at, tall_m }
+    Person { eyes: feet.add(v3(0.0, tall_m - 0.5 * p.head(), 0.0)), ..p }
+}
+
+/// Chin to crown in metres: 23 cm at 1.75 m, 20 cm for a five-year-old of 1.10 m.
+pub fn Person.head(p: Person) -> f64 { p.head_m ?? (0.15 + 0.044 * p.tall_m) }
+priv fn crown_of(p: Person) -> f64 { p.eyes.y + 0.5 * p.head() }
+priv fn chin_of(p: Person) -> f64 { p.eyes.y - 0.5 * p.head() }
+priv fn sole_of(p: Person) -> f64 { p.ground_y ?? (crown_of(p) - p.tall_m) }
+/// A height on the body, from 0 at the chin to 1 at the soles of somebody standing. Never below the ground.
+priv fn down_of(p: Person, share: f64) -> f64 { std.f64.max(sole_of(p), chin_of(p) - share * (p.tall_m - p.head())) }
+
+/// How much of somebody the picture shows.
+@derive(Copy, Eq, Show)
+pub enum Size {
+    /// Eyes and mouth.
+    ExtremeCloseUp
+    /// The whole face, down to the collar.
+    CloseUp
+    /// Head and shoulders, down to the chest.
+    MediumCloseUp
+    /// Down to the waist.
+    Medium
+    /// Down to the middle of the thigh.
+    Cowboy
+    /// Head to foot.
+    Full
+    /// The place, with them a third as high as the picture.
+    Wide
+}
+
+/// How to show somebody. The defaults are the usual three-quarter view, level with the eyes.
+@derive(Copy)
+pub struct Framing {
+    pub size: Size
+    /// How far round them the camera stands. 0 looks them straight in the face, 90 sees the left side of their
+    /// face, -90 the right. In a talk, give the other one the same number with the sign turned: that keeps the
+    /// camera on one side of the line between them.
+    pub round_deg: f64 = 35.0
+    /// Metres above their eyes. Negative looks up at them.
+    pub above_m: f64 = 0.0
+    /// Free space in front of a face that looks to the side: 0 centres it, 1 is usual.
+    pub room: f64 = 1.0
+    /// Width of the picture over its height.
+    pub aspect: f64 = 1.7777777777777777
+}
+
+/// A place for the camera and what to look at from there.
+@derive(Copy)
+pub struct Setup { pub eye: Vec3, pub look: Vec3 }
+
+/// Heights of the picture's top and bottom edge at the person.
+priv fn edges_of(p: Person, size: Size) -> (f64, f64) {
+    let head = p.head()
+    let crown = crown_of(p)
+    let sole = sole_of(p)
+    // Air above the head, as a share of what the picture shows of them.
+    let above: fn(f64, f64, f64) -> (f64, f64) = { top, bottom, air => (top + air * (top - bottom), bottom) }
+    match size {
+        .ExtremeCloseUp => (p.eyes.y + 0.24 * head, p.eyes.y - 0.44 * head)
+        .CloseUp => above(crown, down_of(p, 0.075), 0.05)
+        .MediumCloseUp => above(crown, down_of(p, 0.20), 0.08)
+        .Medium => above(crown, down_of(p, 0.34), 0.09)
+        .Cowboy => above(crown, down_of(p, 0.56), 0.09)
+        .Full => (crown + 0.08 * (crown - sole), sole - 0.07 * (crown - sole))
+        .Wide => (crown + 1.15 * (crown - sole), sole - 0.85 * (crown - sole))
+    }
+}
+
+priv const LADDER: [Size; 7] = [.ExtremeCloseUp, .CloseUp, .MediumCloseUp, .Medium, .Cowboy, .Full, .Wide]
+
+/// Where a picture that shows this many metres at the person stands among the sizes: 0 is an extreme close-up,
+/// 1 a close-up, 5 full, and halves lie between.
+priv fn rung_of(p: Person, metres: f64) -> f64 {
+    let at: Vec<f64> = []
+    for size in LADDER { let (top, bottom) = edges_of(p, size); at.push(std.f64.log2(top - bottom)) }
+    let x = std.f64.log2(std.f64.max(metres, 0.001))
+    if x <= at[0] { return x - at[0] }
+    for i in 1..LADDER.len() { if x < at[i] { return (i - 1).to_f64() + (x - at[i - 1]) / (at[i] - at[i - 1]) } }
+    6.0 + x - at[6]
+}
+priv fn size_at(rung: f64) -> Size { LADDER[std.f64.clamp(std.f64.round(rung), 0.0, 6.0).to_u64()] }
+
+/// Where a point falls in the picture of a camera that is not in a take yet. Right, up, and depth.
+priv fn seen(eye: Vec3, pan: f64, tilt: f64, half: (f64, f64), p: Vec3) -> Vec3 {
+    let q = turned_by(pan, tilt, 0.0)
+    let d = rotate(Quat { w: q.w, x: -q.x, y: -q.y, z: -q.z }, p.sub(eye))
+    let depth = std.f64.max(-d.z, 0.01)
+    v3(d.x / depth / half.0, d.y / depth / half.1, -d.z)
+}
+
+/// Half the width and half the height of the view, a metre away.
+priv fn view_of_lens(s: Shot, aspect: f64) -> (f64, f64) {
+    let mm = mm_after(s)
+    (0.5 * s.gate_mm / mm, 0.5 * s.gate_mm / mm / aspect)
+}
+
+/// Which way the head points, in degrees of pan.
+priv fn faces(p: Person) -> f64 { pan_of(p.looks_at.sub(p.eyes)) }
+
+/// Stand so that the picture's top and bottom edge fall on these heights at the person, with the eyes at `x`
+/// across it. `way` is the pan from the person to the camera.
+priv fn stand_for(p: Person, way: f64, rise_m: f64, top: f64, bottom: f64, x: f64, half: (f64, f64)) -> (Vec3, f64, f64) {
+    let away = heading(way, 0.0)
+    let far = 0.5 * (top - bottom) / half.1
+    let pan = way + 180.0
+    let tilt: f64 = 0.0
+    let high = v3(p.eyes.x, top, p.eyes.z)
+    let low = v3(p.eyes.x, bottom, p.eyes.z)
+    // A few rounds of looking through the finder and correcting. Each one is ten times closer.
+    for _ in 0..60 {
+        let eye = p.eyes.add(away.scale(far)).add(v3(0.0, rise_m, 0.0))
+        let a = seen(eye, pan, tilt, half, high)
+        let b = seen(eye, pan, tilt, half, low)
+        let c = seen(eye, pan, tilt, half, p.eyes)
+        tilt += 0.5 * (a.y + b.y) * half.1 / RAD * 0.7
+        pan += (c.x - x) * half.0 / RAD * 0.7
+        far = std.f64.max(0.05, far * (1.0 + 0.7 * (0.5 * (a.y - b.y) - 1.0)))
+    }
+    (p.eyes.add(away.scale(far)).add(v3(0.0, rise_m, 0.0)), pan, tilt)
+}
+
+/// Eye and aim of a camera turned like this, looking at a point as far away as the person, so focus is on them.
+priv fn aimed_at(eye: Vec3, pan: f64, tilt: f64, who: Vec3) -> Setup {
+    let ahead = heading(pan, tilt)
+    Setup { eye, look: eye.add(ahead.scale(std.f64.max(who.sub(eye).dot(ahead), 0.05))) }
+}
+
+/// Where to stand with the lens the shot has, to show somebody like this. Set the lens first.
+pub fn Shot.setup(s: Shot, p: Person, f: Framing) -> Setup {
+    let half = view_of_lens(s, f.aspect)
+    let (top, bottom) = edges_of(p, f.size)
+    // Seen from the front, their left is the camera's right.
+    let way = faces(p) - f.round_deg
+    // Seen from their left they look to the left of the picture, so they stand right of its middle. Close in, there is less to give.
+    let share: f64 = match f.size { .ExtremeCloseUp => 0.10, .CloseUp => 0.18, .Wide => 0.25, _ => 0.24 }
+    let x = f.room * share * std.f64.sin(f.round_deg * RAD) * std.f64.min(1.0, f.aspect / 1.5)
+    let (eye, pan, tilt) = stand_for(p, way, f.above_m, top, bottom, x, half)
+    aimed_at(eye, pan, tilt, p.eyes)
+}
+
+/// Show somebody like this at this moment: a mark, worked out for the lens the shot has. Set the lens first.
+/// Two of them with different sizes make a push in or a pull back.
+pub fn Shot.show(mut s: Shot, at_s: f64, p: Person, f: Framing) {
+    let at = s.setup(p, f)
+    s.mark(at_s, at.eye, at.look)
+    let near = at.eye.sub(p.eyes).length()
+    if near < NEAREST_M {
+        let mm = (view_of_lens(s, f.aspect).0 * 2.0)
+        let want = s.gate_mm / mm * NEAREST_M / near
+        s.notes.push(Finding { level: .Look, rule: "frame.near", at_s, from_s: at_s, to_s: at_s, value: near, limit: NEAREST_M, unit: "m", note: "So close with so wide a lens, the nose grows and the ears shrink. Use ${longer_lens(s, want)}." })
+    }
+}
+
+/// Closer than this, a lens visibly bends a face.
+priv const NEAREST_M: f64 = 0.6
+/// Nearest the camera gets to the head it looks past.
+priv const BEHIND_M: f64 = 0.55
+
+/// A lens at least this long, from the shot's set if it has one.
+priv fn longer_lens(s: Shot, mm: f64) -> str {
+    if s.lenses is .Some(set) { if !(set is .Zoom) { for x in set.lengths() { if x >= mm - 0.05 { return "the ${length_text(x)}" } } } }
+    "${fixed(std.f64.ceil(mm / 5.0) * 5.0, 0)} mm or more"
+}
+
+/// Over one person's shoulder at the other. `f.size` is the size of `p`, the one who faces us. `near` stands with
+/// the back to us at the edge of the picture. A positive `f.round_deg` looks over the right shoulder of
+/// `near`, a negative one over the left; the amount follows from the picture. For the answer, swap the two
+/// people and turn the sign.
+pub fn Shot.show_over(mut s: Shot, at_s: f64, near: Person, p: Person, f: Framing) {
+    let half = view_of_lens(s, f.aspect)
+    let (top, bottom) = edges_of(p, f.size)
+    let side: f64 = if f.round_deg < 0.0 { -1.0 } else { 1.0 }
+    let line = near.eyes.sub(p.eyes)
+    let apart = std.f64.hypot(line.x, line.z)
+    let base = pan_of(line)
+    let off: f64 = 12.0
+    let at = Setup { eye: near.eyes, look: p.eyes }
+    let height = top - bottom
+    let small = false
+    // The nearer head fills the edge of the picture from here on.
+    let inner: f64 = 0.34
+    for _ in 0..80 {
+        let way = base - side * off
+        // Look down over somebody tall, up past somebody small.
+        let far = 0.5 * height / half.1
+        let rise_m = line.y * std.f64.min(far / std.f64.max(apart, 0.1), 2.0) + f.above_m
+        let mid = 0.5 * (top + bottom)
+        let (eye, pan, tilt) = stand_for(p, way, rise_m, mid + 0.5 * height, mid - 0.5 * height, side * 0.26, half)
+        at = aimed_at(eye, pan, tilt, p.eyes)
+        let c = seen(eye, pan, tilt, half, near.eyes)
+        let gap = std.f64.hypot(eye.x - p.eyes.x, eye.z - p.eyes.z) - apart
+        if gap < BEHIND_M - 0.001 {
+            // Too long a step forward: they would be behind us. Step back, and `p` gets smaller.
+            height *= 1.0 + 0.7 * ((apart + BEHIND_M) / std.f64.max(apart + gap, 0.05) - 1.0)
+            small = true
+            continue
+        }
+        // Half a head, sideways, as wide as it looks from here.
+        let wide = 0.36 * near.head() / std.f64.max(c.z, 0.05) / half.0
+        off = std.f64.clamp(off + 0.5 * (inner - (-side * c.x - wide)) * half.0 * c.z / apart / RAD, 1.0, 60.0)
+    }
+    s.mark(at_s, at.eye, at.look)
+    if small {
+        let mm = s.gate_mm / (2.0 * half.0) * height / (top - bottom)
+        s.notes.push(Finding { level: .Look, rule: "frame.size", at_s, from_s: at_s, to_s: at_s, value: height / (top - bottom), limit: 1.0, unit: "times too wide", note: "From behind the other one, this lens shows more than you asked for. Use ${longer_lens(s, mm)}, or bring them closer together." })
+    }
+}

@@ -1,0 +1,99 @@
+/// The car under the arm: always an arm's length away, never where it could not drive.
+namespace bloodgrip
+
+/// Behind a car at 14 m/s: low at its back wheel, then up and across to the other side.
+priv fn hero(t: f64) -> Vec3 { v3(0.0, 0.7, -14.0 * t) }
+priv fn chase(cross_s: f64) -> Shot {
+    let s = Shot.on(.ArmCar)
+    for (t, x, y, z) in [(-1.0f64, 3.0f64, 0.6f64, 4.5f64), (1.5, 2.8, 0.7, 3.8), (3.0, 2.6, 0.9, 3.4), (3.0 + 0.5 * cross_s, 0.2, 2.8, 4.6), (3.0 + cross_s, -2.6, 1.4, 3.2), (6.0 + cross_s, -2.8, 0.8, 2.6)] {
+        s.mark(t, hero(t).add(v3(x, y - 0.7, z)), hero(t).add(v3(0.0, 0.1, -0.6)))
+    }
+    // In the next lane but one, a car's length back.
+    s.lane = [v3(0.4, 0.0, 30.0), v3(0.4, 0.0, -200.0)]
+    s
+}
+
+test "the arm keeps its length, the car stays on the road and clear of the camera" {
+    let t = chase(4.0).take(0.0, 9.0)?
+    let last: Option<ArmCar> = .None
+    let widest: f64 = 0.0
+    for i in 0..=216 {
+        let s = i.to_f64() / 24.0
+        let .Some(c) = t.arm_car(s, 0.0) else { fail refuse("no car") }
+        assert (c.tip.sub(c.pivot).length() - ARM_M).abs() < 1.0e-9
+        assert c.place.y == 0.0 && c.tip.sub(t.planned(s).eye).length() < 0.4501
+        widest = std.f64.max(widest, c.swing_deg.abs())
+        // Points where it drives.
+        if last is .Some(b) {
+            let go = c.place.sub(b.place)
+            assert go.length() > 0.3 && go.angle_to(heading(c.pan_deg, 0.0)) < 6.0
+        }
+        last = .Some(c)
+        // The arm passes over its own car: bonnet, roof and boot.
+        let body = [Solid { centre: v3(0.0, 0.5, 0.0), half: v3(0.95, 0.45, 2.3) }, Solid { centre: v3(0.0, 1.1, 0.4), half: v3(0.75, 0.32, 1.3) }]
+        for k in 6..=20 {
+            let p = c.pivot.add(c.tip.sub(c.pivot).scale(k.to_f64() / 20.0)).sub(c.place)
+            let ahead = heading(c.pan_deg, 0.0)
+            let right = heading(c.pan_deg + 90.0, 0.0)
+            for b in body { assert b.gap(v3(p.dot(right), p.y, -p.dot(ahead))) > 0.10 }
+        }
+    }
+    assert widest > 30.0
+    let r = t.check(24.0)
+    assert r.is_clean()
+}
+
+test "an arm that has to whip round, a camera too high and a road too tight are faults" {
+    let quick = [f.rule.clone() for f in chase(0.9).take(0.0, 6.0)?.check(24.0).findings if f.level is .Fault]
+    assert quick.len() > 0
+    assert quick.contains("arm.swing_speed") || quick.contains("arm.car")
+    let far = chase(4.0)
+    far.lane = [v3(8.0, 0.0, 30.0), v3(8.0, 0.0, -200.0)]
+    let reach = [f.rule.clone() for f in far.take(0.0, 9.0)?.check(24.0).findings if f.level is .Fault]
+    assert reach.contains("arm.reach")
+    let high = Shot.on(.ArmCar)
+    high.mark(0.0, v3(0.0, 1.0, 0.0), v3(0.0, 1.0, -90.0))
+    high.mark(9.0, v3(0.0, 7.0, -60.0), v3(0.0, 1.0, -120.0))
+    let found = [f.rule.clone() for f in high.take(0.0, 9.0)?.check(24.0).findings if f.level is .Fault]
+    assert found.contains("arm.height")
+}
+
+test "the car under the arm may not drive into anything either" {
+    let t = chase(4.0).take(0.0, 9.0)?
+    let post: fn(f64) -> Solid = { x => Solid { centre: v3(x, 2.0, -40.0), half: v3(0.1, 2.0, 0.1) } }
+    // Beside the car, in its way, and beside it on the other side. The camera swings well clear of all three here.
+    let found = t.touches([post(3.9), post(0.6), post(-1.6)], 0.2)
+    assert found.len() == 1 && found[0].rule == "set.car" && found[0].note.contains("solid 2")
+}
+
+test "standing still the car stands too, and the arm does the move" {
+    let s = Shot.on(.ArmCar)
+    s.mark(0.5, v3(0.0, 0.8, 0.0), v3(0.0, 1.0, -9.0))
+    s.mark(6.0, v3(0.0, 3.4, 0.0), v3(0.0, 1.0, -9.0))
+    let t = s.take(0.0, 7.0)?
+    let .Some(a) = t.arm_car(0.0, 0.0) else { fail refuse("no car") }
+    let .Some(b) = t.arm_car(7.0, 0.0) else { fail refuse("no car") }
+    assert a.place.sub(b.place).length() < 0.5 && b.lift_deg - a.lift_deg > 25.0 && t.check(24.0).is_clean()
+}
+
+/// How far the road turns the lens and lifts it, on average.
+priv fn road_through(support: Support) -> (f64, f64) fails { Error } {
+    let s = Shot.on(support)
+    s.mark(-1.0, v3(0.0, 1.2, 14.0), v3(0.0, 1.2, -900.0))
+    s.mark(9.0, v3(0.0, 1.2, -126.0), v3(0.0, 1.2, -900.0))
+    let t = s.take(0.0, 8.0)?
+    let turn: f64 = 0.0
+    let up: f64 = 0.0
+    for i in 0..480 {
+        let x = i.to_f64() / 60.0
+        turn += std.f64.pow(t.at(x).tilt_deg - t.planned(x).tilt_deg, 2.0)
+        up += std.f64.pow(t.at(x).eye.y - t.planned(x).eye.y, 2.0)
+    }
+    (std.f64.sqrt(turn / 480.0), std.f64.sqrt(up / 480.0))
+}
+
+test "the road reaches the lens as sway, hardly as shaking" {
+    let (car, _) = road_through(.Vehicle)?
+    let (arm, sway) = road_through(.ArmCar)?
+    assert arm < 0.25 * car && sway > 0.002 && sway < 0.03
+}

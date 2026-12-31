@@ -1,0 +1,19 @@
+{
+  "bloodgrip": {
+    "by": "Pablo Thiermann",
+    "licence": "MIT",
+    "repo": "IchoTolotos/bloodgrip",
+    "follow": "main",
+    "release": "main at 8cb4d2a",
+    "commit": "8cb4d2a13c1831cd258a53f34178ef218a4eb5ec",
+    "into": "vendor/bloodgrip",
+    "files": {
+      "src/*.blood": ".",
+      "LICENSE": ".",
+      "docs/recordings.md": "docs"
+    },
+    "known_failures": [
+      "bloodgrip.measured speeds, pushes and joins match the Blender kit at 24 and 60 frames a second"
+    ]
+  }
+}

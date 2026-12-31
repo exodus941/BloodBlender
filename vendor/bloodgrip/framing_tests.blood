@@ -1,0 +1,115 @@
+/// Shot sizes: what is in the picture and what is not, measured through the finished take.
+namespace bloodgrip
+
+priv const SIZES: [Size; 7] = [.ExtremeCloseUp, .CloseUp, .MediumCloseUp, .Medium, .Cowboy, .Full, .Wide]
+priv const WIDE_PICTURE: f64 = 16.0 / 9.0
+
+priv fn people() -> Vec<Person> {
+    let there = v3(3.0, 1.5, 2.0)
+    [
+        Person.standing(v3(0.3, 0.0, -1.0), there, 1.75)
+        Person.standing(v3(0.3, 0.0, -1.0), there, 1.98)
+        Person.standing(v3(0.3, 0.0, -1.0), there, 1.10)
+        // Somebody of 1.75 m on a chair, on a floor half a metre up.
+        Person { eyes: v3(0.3, 0.5 + 1.22, -1.0), looks_at: there, ground_y: .Some(0.5) }
+    ]
+}
+
+priv fn height_at(t: Take, p: Person, y: f64) -> f64 fails { Error } {
+    let .Some(q) = t.frame(0.5, v3(p.eyes.x, y, p.eyes.z), WIDE_PICTURE) else { fail refuse("behind") }
+    q.y
+}
+
+test "every size of every person lands where it should, on every lens of every set" {
+    let sets: [Lenses; 7] = [.Classic, .Fast, .Vintage, .Large, .Scope, .Sixteen, .Zoom]
+    for p in people() { for set in sets { for mm in set.lengths() { for size in SIZES { for round in [-90.0f64, -35.0, 0.0, 35.0, 90.0] {
+        let s = Shot.on(.Virtual)
+        s.lens(set, mm)
+        s.show(0.0, p, Framing { size, round_deg: round })
+        let t = s.take(0.0, 1.0)?
+        let crown = height_at(t, p, crown_of(p))?
+        let chin = height_at(t, p, chin_of(p))?
+        let sole = height_at(t, p, sole_of(p))?
+        let eyes = height_at(t, p, p.eyes.y)?
+        // The edges of the picture fall exactly where they are meant to.
+        let (top, bottom) = edges_of(p, size)
+        assert (height_at(t, p, top)? - 1.0).abs() < 0.001 && (height_at(t, p, bottom)? + 1.0).abs() < 0.001
+        // Eyes above the middle, in every size but the widest.
+        if !(size is .Wide) { assert eyes > 0.10 && eyes < 0.85 }
+        match size {
+            .ExtremeCloseUp => { assert crown > 1.0 && chin < -0.95 }
+            .CloseUp => { assert crown > 0.76 && crown < 1.0 && chin > -0.75 && chin < -0.28 && sole < -1.0 }
+            .MediumCloseUp => { assert crown > 0.72 && crown < 0.95 && chin > -0.25 && sole < -1.0 }
+            .Medium | .Cowboy => { assert crown > 0.68 && crown < 0.95 && chin > -0.05 && sole < -0.99 }
+            .Full => { assert crown > 0.72 && crown < 0.95 && sole > -0.95 && sole < -0.80 }
+            .Wide => { assert (crown - sole) > 0.60 && (crown - sole) < 0.72 && sole > -0.60 }
+        }
+        // Room on the side they look to, and focus on the face.
+        let .Some(q) = t.frame(0.5, p.eyes, WIDE_PICTURE) else { fail refuse("behind") }
+        assert q.x * round >= -1.0e-9 && q.x.abs() < 0.26 && (q.x.abs() > 0.03 || round == 0.0)
+        assert (t.at(0.5).focus_m - q.z).abs() < 1.0e-6
+    } } } } }
+}
+
+test "sizes grow in order, and a longer lens stands further back for the same picture" {
+    let p = people()[0]
+    let last: f64 = 0.0
+    for size in SIZES {
+        let s = Shot.on(.Virtual)
+        let near = s.setup(p, Framing { size }).eye.sub(p.eyes).length()
+        s.mm = 85.0
+        let far = s.setup(p, Framing { size }).eye.sub(p.eyes).length()
+        assert near > last && far > 2.2 * near && far < 2.7 * near
+        last = near
+    }
+}
+
+test "a positive number sees the left side of the face" {
+    // They look down -Z, so their left is -X.
+    let p = Person { eyes: v3(0.0, 1.6, 0.0), looks_at: v3(0.0, 1.6, -5.0) }
+    let s = Shot.on(.Virtual)
+    let left = s.setup(p, Framing { size: .Medium, round_deg: 90.0 }).eye
+    let front = s.setup(p, Framing { size: .Medium, round_deg: 0.0 }).eye
+    assert left.x < -1.0 && left.z.abs() < 1.0e-6
+    assert front.z < -1.0 && front.x.abs() < 1.0e-6
+    let low = s.setup(p, Framing { size: .Full, above_m: -1.0 })
+    assert (low.eye.y - 0.6).abs() < 1.0e-9 && low.look.y > low.eye.y
+}
+
+test "over a shoulder, one fills the edge and the other faces us, both ways from one side of the line" {
+    for apart in [0.9f64, 1.4, 2.2] { for tall in [1.50f64, 1.75, 1.95] { for side in [-1.0f64, 1.0] { for size in [Size.MediumCloseUp, .Medium] {
+        let a = Person.standing(v3(0.0, 0.0, 0.0), v3(apart, 1.6, 0.0), 1.75)
+        let b = Person.standing(v3(apart, 0.0, 0.0), a.eyes, tall)
+        let onto = Shot.on(.Virtual)
+        onto.mm = 75.0
+        onto.show_over(0.0, a, b, Framing { size, round_deg: 35.0 * side })
+        let back = Shot.on(.Virtual)
+        back.mm = 75.0
+        back.show_over(0.0, b, a, Framing { size, round_deg: -35.0 * side })
+        let t = onto.take(0.0, 1.0)?
+        let u = back.take(0.0, 1.0)?
+        let .Some(shoulder) = t.frame(0.5, a.eyes, WIDE_PICTURE) else { fail refuse("behind") }
+        let .Some(face) = t.frame(0.5, b.eyes, WIDE_PICTURE) else { fail refuse("behind") }
+        assert shoulder.z >= 0.5 && shoulder.z < face.z
+        assert shoulder.x * side < -0.35 && shoulder.x * side > -1.4 && face.x * side > 0.2
+        // The camera is on the same side of the line from one to the other.
+        assert t.at(0.5).eye.z * u.at(0.5).eye.z > 0.0
+        assert t.check(24.0).is_clean()
+    } } } }
+}
+
+test "a lens too wide for the shot says which one to take" {
+    let p = people()[0]
+    let s = Shot.on(.Head)
+    s.lens(.Classic, 18.0)
+    s.show(0.0, p, Framing { size: .CloseUp })
+    let r = s.take(0.0, 1.0)?.check(24.0)
+    assert r.is_clean() && r.findings.len() == 1 && r.findings[0].rule == "frame.near"
+    assert r.findings[0].note.contains("Use the 25")
+    let q = Person.standing(v3(2.5, 0.0, 0.0), p.eyes, 1.75)
+    let o = Shot.on(.Head)
+    o.lens(.Classic, 25.0)
+    o.show_over(0.0, p, q, Framing { size: .MediumCloseUp })
+    let f = o.take(0.0, 1.0)?.check(24.0)
+    assert f.findings.len() == 1 && f.findings[0].rule == "frame.size"
+}

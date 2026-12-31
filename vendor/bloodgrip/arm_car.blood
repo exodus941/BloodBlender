@@ -1,0 +1,228 @@
+/// A car with a crane arm on its roof. The arm has one length, so wherever the camera goes, the car has to be
+/// that far away. It keeps its lane while the arm swings: a take on an `.ArmCar` works out where on the lane it
+/// drives, how the arm turns, and whether it can.
+namespace bloodgrip
+
+/// From the pivot to the tip. Rental arms run from 3.7 to 4.6 m, with longer ones to order.
+priv const ARM_M: f64 = 4.3
+/// The pivot above the ground, the tip above the lens, and how far forward on the car the post stands.
+priv const POST_UP: f64 = 1.95
+priv const HANGS: f64 = 0.45
+/// Lens heights the arm reaches.
+priv const LOWEST: f64 = 0.25
+priv const HIGHEST: f64 = 5.0
+/// Degrees a second. Rental houses give 5 to 8 seconds for a whole turn, and 3 for lifting it straight up.
+priv const SWING: f64 = 72.0
+priv const LIFT: f64 = 30.0
+/// Sideways and lengthways push of a camera car on ordinary tyres, m/s².
+priv const GRIP: f64 = 10.0
+/// How far ahead and behind the driver evens out what the camera does.
+priv const EVEN_S: f64 = 1.6
+
+/// The car and its arm at one moment.
+@derive(Copy)
+pub struct ArmCar {
+    /// The middle of the car on the ground, and the way it points.
+    pub place: Vec3
+    pub pan_deg: f64
+    /// Both ends of the arm.
+    pub pivot: Vec3
+    pub tip: Vec3
+    /// The arm against the car: 0 is straight ahead over the bonnet, positive to the right. And how far it is up.
+    pub swing_deg: f64
+    pub lift_deg: f64
+    /// Metres along its lane, which turns the wheels.
+    pub along_m: f64
+    /// Metres the arm is too short to reach the lens from the lane. 0 when all is well.
+    pub short_m: f64 = 0.0
+}
+
+/// The authored camera, going on as it went beyond either end.
+priv fn beyond(t: Take, s: f64) -> Vec3 {
+    let from = t.from_s - MARGIN_S
+    let to = t.to_s + MARGIN_S
+    let x = std.f64.clamp(s, from, to)
+    let p = t.planned(x).eye
+    if x == s { return p }
+    let h = if s < from { 0.05 } else { -0.05 }
+    p.add(t.planned(x + h).eye.sub(p).scale((s - x) / h))
+}
+
+/// The camera's way over the ground as a driver would take it, without the quick moves.
+priv fn evened_out(t: Take, s: f64) -> Vec3 {
+    let sum = Vec3 {}
+    let weight: f64 = 0.0
+    for i in 0..17 {
+        let u = (i.to_f64() - 8.0) / 9.0
+        let w = 1.0 - u.abs()
+        sum = sum.add(beyond(t, s + u * EVEN_S).scale(w))
+        weight += w
+    }
+    let p = sum.scale(1.0 / weight)
+    v3(p.x, 0.0, p.z)
+}
+
+/// The line its post drives along, on the ground: points, and how far along each one is.
+priv struct Lane { pub points: Vec<Vec3>, pub at_m: Vec<f64>, pub ground: f64 }
+
+/// The lane the shot gives, or the camera's own way evened out. It goes on straight beyond both ends.
+priv fn lane_of(t: Take, l: Leg, ground: f64) -> Lane {
+    let raw: Vec<Vec3> = [v3(p.x, 0.0, p.z) for p in t.shot.lane]
+    if raw.len() < 2 {
+        let n = std.f64.ceil((l.to_s - l.from_s) / 0.25).to_u64()
+        for i in 0..=n { raw.push(evened_out(t, l.from_s + (l.to_s - l.from_s) * i.to_f64() / n.to_f64())) }
+    }
+    let kept: Vec<Vec3> = [raw[0]]
+    for p in raw { if p.sub(kept[kept.len() - 1]).length() > 1.0 { kept.push(p) } }
+    let way = heading(way_of(t, l), 0.0)
+    let start = if kept.len() > 1 { kept[1].sub(kept[0]) } else { way }
+    let end = if kept.len() > 1 { kept[kept.len() - 1].sub(kept[kept.len() - 2]) } else { way }
+    let points: Vec<Vec3> = [kept[0].sub(start.scale(k / start.length())) for k in [16.0f64, 12.0, 8.0, 4.0]]
+    for p in kept { points.push(p) }
+    for k in [4.0f64, 8.0, 12.0, 16.0] { points.push(kept[kept.len() - 1].add(end.scale(k / end.length()))) }
+    let at_m: Vec<f64> = [0.0]
+    for i in 1..points.len() { at_m.push(at_m[i - 1] + points[i].sub(points[i - 1]).length()) }
+    Lane { points: move points, at_m: move at_m, ground }
+}
+
+/// A smooth curve through the lane's points.
+priv fn Lane.at(l: Lane, m: f64) -> Vec3 {
+    let n = l.points.len()
+    let x = std.f64.clamp(m, 0.0, l.at_m[n - 1])
+    let i: u64 = 1
+    while i + 1 < n && x > l.at_m[i] { i += 1 }
+    let long = l.at_m[i] - l.at_m[i - 1]
+    let u = (x - l.at_m[i - 1]) / long
+    let a = l.points[i - 1]
+    let b = l.points[i]
+    let m0 = if i > 1 { b.sub(l.points[i - 2]).scale(long / (l.at_m[i] - l.at_m[i - 2])) } else { b.sub(a) }
+    let m1 = if i + 1 < n { l.points[i + 1].sub(a).scale(long / (l.at_m[i + 1] - l.at_m[i - 1])) } else { b.sub(a) }
+    let w = 1.0 - u
+    a.scale(w * w * (1.0 + 2.0 * u)).add(b.scale(u * u * (3.0 - 2.0 * u))).add(m0.scale(u * w * w)).sub(m1.scale(u * u * w))
+}
+
+/// The car under the camera at a moment: an arm's length back along its lane from the lens.
+priv fn car_under(t: Take, lane: Lane, s: f64) -> ArmCar {
+    let tip = beyond(t, s).add(v3(0.0, HANGS, 0.0))
+    let up = std.f64.clamp(tip.y - lane.ground - POST_UP, -0.95 * ARM_M, 0.95 * ARM_M)
+    let reach = std.f64.sqrt(ARM_M * ARM_M - up * up)
+    let over = v3(tip.x, 0.0, tip.z)
+    // The nearest place on the lane, coarse and then fine.
+    let end = lane.at_m[lane.at_m.len() - 1]
+    let best: f64 = 0.0
+    let step: f64 = 1.0
+    let x: f64 = 0.0
+    while x <= end { if lane.at(x).sub(over).length() < lane.at(best).sub(over).length() { best = x }; x += step }
+    for _ in 0..24 {
+        step *= 0.6
+        for y in [best - step, best + step] { if lane.at(y).sub(over).length() < lane.at(best).sub(over).length() { best = std.f64.clamp(y, 0.0, end) } }
+    }
+    let near = lane.at(best).sub(over).length()
+    let m = best
+    if near < reach {
+        let lo = std.f64.max(0.0, best - 3.0 * ARM_M)
+        let hi = best
+        // Halve the stretch behind until the arm just reaches.
+        for k in 1..=24 { let y = best - 0.5 * k.to_f64(); if y > 0.0 && lane.at(y).sub(over).length() >= reach { lo = y; break } }
+        for _ in 0..40 {
+            m = 0.5 * (lo + hi)
+            if lane.at(m).sub(over).length() > reach { lo = m } else { hi = m }
+        }
+    }
+    let post = lane.at(m)
+    let pivot = v3(post.x, lane.ground + POST_UP, post.z)
+    let pan = pan_of(lane.at(m + 0.6).sub(lane.at(m - 0.6)))
+    let d = tip.sub(pivot)
+    // The post stands a little behind the middle of the car.
+    let place = post.add(heading(pan, 0.0).scale(0.35))
+    ArmCar {
+        place: v3(place.x, lane.ground, place.z), pan_deg: pan, pivot, tip, swing_deg: unwrap(pan_of(d) - pan, 0.0), lift_deg: tilt_of(d)
+        along_m: m, short_m: std.f64.max(0.0, near - reach)
+    }
+}
+
+priv fn way_of(t: Take, l: Leg) -> f64 {
+    let d = t.planned(l.to_s).eye.sub(t.planned(l.from_s).eye)
+    if std.f64.hypot(d.x, d.z) > 0.3 { pan_of(d) } else { t.planned(l.from_s).pan_deg }
+}
+
+/// The car of an `.ArmCar` at a moment, for a film that draws its own or wants to keep clear of it. Nothing
+/// when something else has the camera. `ground_y` is the height of the road.
+pub fn Take.arm_car(t: Take, seconds: f64, ground_y: f64) -> Option<ArmCar> {
+    for l in legs_of(t.shot, t.from_s, t.to_s) {
+        if l.support is .ArmCar && seconds >= l.from_s - 1.0e-9 && seconds <= l.to_s + 1.0e-9 { return .Some(car_under(t, lane_of(t, l, ground_y), seconds)) }
+    }
+    .None
+}
+
+/// What the car or its arm could not do. Heights count from the lane, or from 0 without one.
+priv fn arm_troubles(t: Take) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    for l in legs_of(t.shot, t.from_s, t.to_s) {
+        if !(l.support is .ArmCar) { continue }
+        let lane = lane_of(t, l, if t.shot.lane.len() > 0 { t.shot.lane[0].y } else { 0.0 })
+        let n = std.f64.floor((l.to_s - l.from_s) * READ_FPS).to_u64() + 1
+        let cars: Vec<ArmCar> = [car_under(t, lane, l.from_s + i.to_f64() / READ_FPS) for i in 0..n]
+        let high = Gauge { rule: "arm.height", unit: "m", note: "The arm does not get the camera so high.", offset: 0.0, power: 0.0 }
+        let low = Gauge { rule: "arm.low", unit: "m", note: "The arm does not get the camera so low. The limit is as far under its pivot as it reaches.", offset: 0.0, power: 0.0 }
+        let swing = Gauge { rule: "arm.swing_speed", unit: "°/s", note: "The arm cannot swing round so fast. Give the camera more time to change sides, or let it change less.", offset: 0.0, power: 0.0 }
+        let lift = Gauge { rule: "arm.lift_speed", unit: "°/s", note: "The arm cannot rise or sink so fast. Give it more time.", offset: 0.0, power: 0.0 }
+        let short = Gauge { rule: "arm.reach", unit: "m too far", note: "The arm is ${fixed(ARM_M, 1)} m long and does not get there from the lane. Bring the camera closer to the lane, or move the lane.", offset: 0.0, power: 0.0 }
+        let tyres = Gauge { rule: "arm.car", unit: "m/s²", note: "To stay under this camera, its car would have to slide. Make the turn wider, slow down first, or use a .Drone.", offset: 0.0, power: 0.0 }
+        // Over a quarter of a second either way, so that a finger's breadth does not count as a push.
+        let k: u64 = 6
+        for i in 0..n {
+            let c = cars[i]
+            let a = cars[if i < k { 0 } else { i - k }]
+            let b = cars[std.num.min<u64>(n - 1, i + k)]
+            let span = (std.num.min<u64>(n - 1, i + k) - (if i < k { 0 } else { i - k })).to_f64() / READ_FPS
+            let lens = c.tip.y - HANGS - lane.ground
+            high.values.push(lens); high.limits.push(HIGHEST)
+            low.values.push(std.f64.max(POST_UP - lens, 0.0)); low.limits.push(POST_UP - LOWEST)
+            swing.values.push(if span > 0.0 { (unwrap(b.swing_deg, a.swing_deg) - a.swing_deg).abs() / span } else { 0.0 }); swing.limits.push(SWING)
+            lift.values.push(if span > 0.0 { (b.lift_deg - a.lift_deg).abs() / span } else { 0.0 }); lift.limits.push(LIFT)
+            short.values.push(c.short_m); short.limits.push(0.05)
+            let whole = i >= k && i + k < n
+            tyres.values.push(if whole { b.place.add(a.place).sub(c.place.scale(2.0)).length() * (READ_FPS / k.to_f64()) * (READ_FPS / k.to_f64()) } else { 0.0 }); tyres.limits.push(GRIP)
+        }
+        let clock = Trace { first_s: l.from_s, rate: READ_FPS, per_frame: 1, eyes: [], travel: [], turn: [], turned: [], lens: [], focus: [] }
+        over_limit(short, clock, mut out)
+        over_limit(high, clock, mut out)
+        over_limit(low, clock, mut out)
+        over_limit(swing, clock, mut out)
+        over_limit(lift, clock, mut out)
+        over_limit(tyres, clock, mut out)
+    }
+    out
+}
+
+/// Where the car of an `.ArmCar` drives into a solid. It is checked as five balls from bumper to bumper.
+priv fn car_touches(t: Take, solids: [Solid]) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    for l in legs_of(t.shot, t.from_s, t.to_s) {
+        if !(l.support is .ArmCar) { continue }
+        let lane = lane_of(t, l, if t.shot.lane.len() > 0 { t.shot.lane[0].y } else { 0.0 })
+        let n = std.f64.floor((l.to_s - l.from_s) * READ_FPS).to_u64() + 1
+        let cars: Vec<ArmCar> = [car_under(t, lane, l.from_s + i.to_f64() / READ_FPS) for i in 0..n]
+        for k in 0..solids.len() {
+            let from: Option<f64> = .None
+            for i in 0..=n {
+                let s = l.from_s + i.to_f64() / READ_FPS
+                let hit = false
+                if i < n {
+                    let far = if i > 0 { cars[i].place.sub(cars[i - 1].place) } else { Vec3 {} }
+                    // Between two readings a fast car covers half a metre.
+                    for j in 0..4 { for d in [-1.6f64, -0.8, 0.0, 0.8, 1.6] {
+                        let p = cars[i].place.sub(far.scale(0.25 * j.to_f64())).add(heading(cars[i].pan_deg, 0.0).scale(d)).add(v3(0.0, 0.8, 0.0))
+                        if solids[k].gap(p) < 0.75 { hit = true }
+                    } }
+                }
+                if hit { if from.is_none() { from = .Some(s) }; continue }
+                let .Some(a) = from else { continue }
+                from = .None
+                out.push(Finding { level: .Fault, rule: "set.car", at_s: a, from_s: a, to_s: s, note: "The car under the arm drives into solid ${k + 1}.", fix: "Give shot.lane points round it, or swing the camera from further away." })
+            }
+        }
+    }
+    out
+}

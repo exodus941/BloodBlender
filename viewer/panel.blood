@@ -72,7 +72,7 @@ pub enum Msg {
     Frame, Do(Job), Open(Drawer), Bar, Play, Seek(f32)
     AddCamera, AddLight(u64), SetLamp(u64, f32), Studio, Focus(bool), SeatLens(f32), Side(u64, u32), Shape(u32), Set(u64, f32), Hands(bool)
     Tool(u32), Master(u32), Back, Again, Escape, Hush(u64)
-    Ask(Ask), Tab(u64)
+    Ask(Ask), Tab(u64), Hold(u64), Shake(f32), Retake, LetGo
 }
 
 /// Everything the window draws from.
@@ -160,6 +160,11 @@ pub struct Look {
     pub order: Option<Order> = .None
     pub settings: Vec<Setting> = []
     pub lamp: Vec<Setting> = []
+    /// Who holds the camera in use, as `Scene.grip` has it, and what the slider and the next take say.
+    pub holder: Vec<str> = []
+    pub shake: f32 = 1.0
+    pub seed: u32 = 1
+    pub shaken: bool = false
     /// Who leads: 0 Blender, 1 both alike, 2 this window. And steps to take in Blender's history.
     pub master: u32 = 1
     pub steps: i32 = 0
@@ -448,39 +453,49 @@ priv fn drawer(s: Look, mut v: ui.View<Msg>) {
     v.scroll("drawer", ui.Box { style: side, w: .Fixed { pt: PANEL }, h: .Fill, gap: 24.0 }) { mut v => exports(s, mut v) }
 }
 
-priv const TABS: [str; 15] = ["View", "Look", "Frame", "Cameras", "Lens", "Sensor", "Focus", "Guides", "Display", "Lights", "Power", "Shape", "Influence", "Shadow", "App"]
-priv const TAB_LENS: u64 = 4
-priv const TAB_LIGHTS: u64 = 9
-priv const TAB_APP: u64 = 14
+priv const TABS: [str; 16] = ["View", "Look", "Frame", "Cameras", "Grip", "Lens", "Sensor", "Focus", "Guides", "Display", "Lights", "Power", "Shape", "Influence", "Shadow", "App"]
+priv const TAB_CAMERAS: u64 = 3
+priv const TAB_GRIP: u64 = 4
+priv const TAB_LENS: u64 = 5
+priv const TAB_SENSOR: u64 = 6
+priv const TAB_FOCUS: u64 = 7
+priv const TAB_GUIDES: u64 = 8
+priv const TAB_DISPLAY: u64 = 9
+priv const TAB_LIGHTS: u64 = 10
+priv const TAB_POWER: u64 = 11
+priv const TAB_SHAPE: u64 = 12
+priv const TAB_INFLUENCE: u64 = 13
+priv const TAB_SHADOW: u64 = 14
+priv const TAB_APP: u64 = 15
 /// The least a tab is wide, which the longest name fits.
 priv const TAB_WIDE: f32 = 64.0
 
 /// The tab that one of Blender's settings is under. One that a later Blender adds goes with the lens or the power.
 pub fn tab_of(id: str, lamp: bool) -> u64 {
     if lamp {
-        if id.contains("factor") || id.contains("distance") && !id.contains("shadow") { return 12 }
-        if id == "shadow_soft_size" { return 11 }
-        if id.contains("shadow") || id == "use_absolute_resolution" { return 13 }
-        if id == "shape" || id == "spread" || id == "angle" || id == "use_square" || id == "show_cone" || id == "use_soft_falloff" || id.starts_with("size") || id.starts_with("spot") { return 11 }
-        return 10
+        if id.contains("factor") || id.contains("distance") && !id.contains("shadow") { return TAB_INFLUENCE }
+        if id == "shadow_soft_size" { return TAB_SHAPE }
+        if id.contains("shadow") || id == "use_absolute_resolution" { return TAB_SHADOW }
+        if id == "shape" || id == "spread" || id == "angle" || id == "use_square" || id == "show_cone" || id == "use_soft_falloff" || id.starts_with("size") || id.starts_with("spot") { return TAB_SHAPE }
+        return TAB_POWER
     }
-    if id.starts_with("dof.") { return 6 }
-    if id.starts_with("show_composition") { return 7 }
-    if id.starts_with("show_") || id.starts_with("passepartout") || id == "display_size" { return 8 }
-    if id.starts_with("sensor") || id.starts_with("shift") || id.starts_with("clip") { return 5 }
+    if id.starts_with("dof.") { return TAB_FOCUS }
+    if id.starts_with("show_composition") { return TAB_GUIDES }
+    if id.starts_with("show_") || id.starts_with("passepartout") || id == "display_size" { return TAB_DISPLAY }
+    if id.starts_with("sensor") || id.starts_with("shift") || id.starts_with("clip") { return TAB_SENSOR }
     TAB_LENS
 }
 
-/// Whether there is anything under a tab now: a camera's five while one is looked through, a light's four while one is
+/// Whether there is anything under a tab now: a camera's six while one is looked through, a light's four while one is
 /// selected.
 priv fn Look.has_tab(s: Look, i: u64) -> bool {
-    if i >= TAB_LENS && i < TAB_LIGHTS { return s.connected && s.master != 0u32 && s.knobs.eye == 2u32 && s.settings.len() > 0 }
+    if i >= TAB_GRIP && i < TAB_LIGHTS { return s.connected && s.master != 0u32 && s.knobs.eye == 2u32 && s.settings.len() > 0 }
     if i > TAB_LIGHTS && i < TAB_APP { return s.connected && s.master != 0u32 && s.lamp.len() > 0 }
     true
 }
 
 /// The tab on show. One that has gone gives way to the list it belongs to.
-pub fn Look.shown_tab(s: Look) -> u64 { if s.has_tab(s.tab) { s.tab } else if s.tab > TAB_LIGHTS { TAB_LIGHTS } else { 3 } }
+pub fn Look.shown_tab(s: Look) -> u64 { if s.has_tab(s.tab) { s.tab } else if s.tab > TAB_LIGHTS { TAB_LIGHTS } else { TAB_CAMERAS } }
 
 /// The tabs, in as many rows as the width needs, with the rows about as long as each other. The one on show has the
 /// colour of what is below, and a red line under it.
@@ -535,7 +550,7 @@ priv fn out_of_hand(s: Look, mut v: ui.View<Msg>) -> bool {
 priv fn settings(s: Look, mut v: ui.View<Msg>) {
     let tab = s.shown_tab()
     if tab == 2 { if !out_of_hand(s, mut v) { frame_settings(s, mut v) }; return }
-    if tab == 3 {
+    if tab == TAB_CAMERAS {
         v.col("list", ui.Box { gap: 12.0 }) { mut v =>
             heading(mut v, "Cameras")
             camera_list(s, mut v)
@@ -543,6 +558,7 @@ priv fn settings(s: Look, mut v: ui.View<Msg>) {
         }
         return
     }
+    if tab == TAB_GRIP { grip_settings(s, mut v); return }
     if tab >= TAB_LENS && tab < TAB_LIGHTS { camera_settings(s, tab, mut v); return }
     if tab == TAB_LIGHTS { if !out_of_hand(s, mut v) { light_settings(s, mut v) }; return }
     if tab > TAB_LIGHTS && tab < TAB_APP {
@@ -614,11 +630,45 @@ priv fn frame_settings(s: Look, mut v: ui.View<Msg>) {
 }
 
 /// Blender's own settings of the camera in use, whatever they are.
+/// The names of `SUPPORTS`, as a person would say them.
+priv const HOLDERS: [str; 18] = ["Shoulder", "Hip", "Steadicam", "Low Steadicam", "Trinity", "Gimbal", "Dolly", "Slider", "Pedestal", "Crane", "Jib", "Tripod", "Drone", "Racing drone", "Car mount", "Crane car", "Locked", "No one"]
+
+/// Who holds the camera. Its keyframes are the marks, and BloodGrip gives the move between them weight.
+priv fn grip_settings(s: Look, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let (muted, bright) = (ink(mut v, 12.0, 0u8, t.muted), ink(mut v, 12.0, 0u8, t.text))
+    let now = if s.holder.len() == 3 { s.holder[0].clone() } else { "" }
+    v.col("grip", ui.Box { gap: 12.0 }) { mut v =>
+        heading(mut v, s.active)
+        v.text_box("about", if now == "" { "Who holds it? The camera's keyframes are the marks." } else { "The marks are kept. Choose again to make the move another way." }, .Fill, .Hug, muted)
+        let well = v.style(ui.Style { bg: .Some(t.bg), radius: 8.0, pad: ui.Insets.xy(4.0, 4.0) })
+        v.col("holders", ui.Box { style: well, w: .Fill }) { mut v =>
+            for r in 0..HOLDERS.len / 2 {
+                v.row("pair$r", ui.Box { w: .Fill }) { mut v =>
+                    for i in r * 2..r * 2 + 2 { list_row(mut v, "holder$i", HOLDERS[i], "", SUPPORTS[i] == now, Msg.Hold(i)) }
+                }
+            }
+        }
+        v.col("shake", ui.Box { gap: 4.0 }) { mut v =>
+            v.row("words", ui.Box { justify: .SpaceBetween }) { mut v =>
+                v.text("name", "How much it shows", muted)
+                v.text("value", figure(s.shake), bright)
+            }
+            ui.kit.slider(mut v, "slide", "How much it shows", s.shake, ui.kit.SliderSpec { min: 0.0, max: 4.0, step: 0.1, width: INNER }, .Dark, |x| Msg.Shake(x))
+        }
+        if now != "" {
+            press(mut v, "again", "Another take", ICON_REFRESH, false, .Fill, Msg.Retake)
+            press(mut v, "off", "Back to my keyframes", ICON_ARROW_BACK_UP, false, .Fill, Msg.LetGo)
+        }
+        v.text_box("credit", "The moves are Pablo Thiermann's BloodGrip", .Fill, .Hug, muted)
+    }
+}
+
 priv fn camera_settings(s: Look, tab: u64, mut v: ui.View<Msg>) {
     let muted = ink(mut v, 12.0, 0u8, ui.Theme.dark().muted)
     v.col("camera", ui.Box { gap: 12.0 }) { mut v =>
         heading(mut v, s.active)
-        if tab == 6 {
+        if tab == TAB_FOCUS {
             v.text_box("focus", if s.focus == "" { "Focuses at a distance" } else { "Focuses on ${s.focus}" }, .Fill, .Hug, muted)
             if s.focus != "" { press(mut v, "unfocus", "Focus at a distance", ICON_X, false, .Fill, Msg.Focus(false)) }
             else if s.picked != "" && s.picked != s.active { press(mut v, "refocus", "Focus on ${s.picked}", ICON_FOCUS, false, .Fill, Msg.Focus(true)) }
@@ -816,10 +866,19 @@ priv fn play_bar(s: Look, mut v: ui.View<Msg>) {
 
 // ── What a press does ───────────────────────────────────────────────────────
 
+/// Asks for the move of the camera in use, held by `support`.
+pub fn Look.hold(mut s: Look, support: str) {
+    s.order = .Some(Order { what: "grip", name: s.active.clone(), id: support.clone(), value: s.shake, matrix: [s.seed.to_f32()] })
+}
+
 pub fn on(mut s: Look, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
     match msg {
         .Ask(a) => s.ask = a
         .Tab(i) => s.tab = i
+        .Hold(i) => s.hold(SUPPORTS[i])
+        .Shake(x) => { s.shake = std.f32.round(x * 10.0) / 10.0; s.shaken = s.holder.len() == 3 }
+        .Retake => { s.seed += 1; if s.holder.len() == 3 { s.hold(s.holder[0].clone()) } }
+        .LetGo => s.order = .Some(Order { what: "ungrip", name: s.active.clone() })
         .Grab(x, y, slide) => {
             s.x = x
             s.y = y
@@ -976,13 +1035,13 @@ priv fn Look.take_over(mut s: Look) {
 }
 
 test "each setting has one tab, and a tab that goes leaves its list" {
-    assert tab_of("lens", false) == TAB_LENS && tab_of("dof.use_dof", false) == 6 && tab_of("show_name", false) == 8 && tab_of("show_composition_thirds", false) == 7
-    assert tab_of("energy", true) == 10 && tab_of("shadow_soft_size", true) == 11 && tab_of("shadow_cascade_max_distance", true) == 13 && tab_of("cutoff_distance", true) == 12
+    assert tab_of("lens", false) == TAB_LENS && tab_of("dof.use_dof", false) == TAB_FOCUS && tab_of("show_name", false) == TAB_DISPLAY && tab_of("show_composition_thirds", false) == TAB_GUIDES
+    assert tab_of("energy", true) == TAB_POWER && tab_of("shadow_soft_size", true) == TAB_SHAPE && tab_of("shadow_cascade_max_distance", true) == TAB_SHADOW && tab_of("cutoff_distance", true) == TAB_INFLUENCE
     let s = Look { connected: true }
-    let _ = on(mut s, Msg.Tab(10), ui.Cmds.new())
+    let _ = on(mut s, Msg.Tab(TAB_POWER), ui.Cmds.new())
     assert s.shown_tab() == TAB_LIGHTS
     s.lamp = [Setting { id: "energy" }]
-    assert s.shown_tab() == 10
+    assert s.shown_tab() == TAB_POWER
 }
 
 test "a drag turns the camera, and takes it from Blender where it stood" {

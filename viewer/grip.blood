@@ -1,0 +1,211 @@
+/// Camera moves with weight, by BloodGrip (Pablo Thiermann, MIT, `vendor/bloodgrip`).
+///
+/// The add-on writes down a shot: where the camera stands and looks, when, and who holds it. A copy of this program
+/// works the take out, `BloodBlender.exe --grip shot.json take.json`, and the add-on writes it into Blender as
+/// keyframes. BloodGrip has Y up and looks along -Z. The add-on turns that round, so this file only ever sees
+/// BloodGrip's way.
+namespace bloodblender
+
+/// Three numbers, or none.
+priv fn point(v: Vec<f64>) -> Option<bloodgrip.Vec3> { if v.len() == 3 { .Some(bloodgrip.v3(v[0], v[1], v[2])) } else { .None } }
+
+/// One thing in a shot. `do` says what: mark, hold, pan, whip, pull, zoom, keep_size, roll, pass, follow, trail or show.
+@derive(std.Json)
+pub struct Cue {
+    pub do: str = ""
+    pub at: f64 = 0.0
+    pub to: f64 = 0.0
+    pub eye: Vec<f64> = []
+    pub look: Vec<f64> = []
+    pub value: f64 = 0.0
+    pub support: str = ""
+    /// Where someone or something is, evenly spread from `at` to `to`, for follow and trail.
+    pub path: Vec<Vec<f64>> = []
+    pub size: str = ""
+    pub tall: f64 = 1.75
+    pub round: f64 = 35.0
+    pub above: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct ShotNote {
+    pub support: str = "Shoulder"
+    pub from: f64 = 0.0
+    pub to: f64 = 0.0
+    pub fps: f64 = 24.0
+    pub frames: u64 = 0
+    pub mm: f64 = 35.0
+    pub gate: f64 = 36.0
+    pub stop: f64 = 0.0
+    pub aspect: f64 = 1.7777777777777777
+    pub lenses: str = ""
+    pub shake: f64 = 1.0
+    pub kg: f64 = 0.0
+    pub rough: bool = false
+    pub seed: u64 = 1
+    pub ease: f64 = 0.35
+    pub arm: Vec<f64> = []
+    pub steps: Vec<Cue> = []
+}
+
+/// The take: for each frame eye x y z, pan, tilt, roll, metres to what is sharp, and the lens.
+@derive(std.Json)
+pub struct TakeNote { pub error: str = "", pub poses: Vec<Vec<f64>> = [], pub report: str = "", pub clean: bool = false }
+
+/// Every way of holding a camera, as BloodGrip names them.
+pub const SUPPORTS: [str; 18] = ["Shoulder", "Hip", "Stabilizer", "LowStabilizer", "Trinity", "Gimbal", "Dolly", "Slider", "Pedestal", "Crane", "Jib", "Head", "Drone", "Fpv", "Vehicle", "ArmCar", "Lock", "Virtual"]
+
+priv fn support_of(name: str) -> bloodgrip.Support fails { bloodgrip.Error } {
+    match name {
+        "Shoulder" => .Shoulder
+        "Hip" => .Hip
+        "Stabilizer" => .Stabilizer
+        "LowStabilizer" => .LowStabilizer
+        "Trinity" => .Trinity
+        "Gimbal" => .Gimbal
+        "Dolly" => .Dolly
+        "Slider" => .Slider
+        "Pedestal" => .Pedestal
+        "Crane" => .Crane
+        "Jib" => .Jib
+        "Head" => .Head
+        "Drone" => .Drone
+        "Fpv" => .Fpv
+        "Vehicle" => .Vehicle
+        "ArmCar" => .ArmCar
+        "Lock" => .Lock
+        "Virtual" => .Virtual
+        _ => fail bloodgrip.Error { detail: "There is no support $name" }
+    }
+}
+
+priv fn size_of(name: str) -> bloodgrip.Size fails { bloodgrip.Error } {
+    match name {
+        "ExtremeCloseUp" => .ExtremeCloseUp
+        "CloseUp" => .CloseUp
+        "MediumCloseUp" => .MediumCloseUp
+        "Medium" => .Medium
+        "Cowboy" => .Cowboy
+        "Full" => .Full
+        "Wide" => .Wide
+        _ => fail bloodgrip.Error { detail: "There is no shot size $name" }
+    }
+}
+
+priv fn lenses_of(name: str) -> bloodgrip.Lenses fails { bloodgrip.Error } {
+    match name {
+        "Classic" => .Classic
+        "Fast" => .Fast
+        "Vintage" => .Vintage
+        "Large" => .Large
+        "Scope" => .Scope
+        "Sixteen" => .Sixteen
+        "Zoom" => .Zoom
+        _ => fail bloodgrip.Error { detail: "There is no lens set $name" }
+    }
+}
+
+priv fn need(v: Vec<f64>, what: str, s: Cue) -> bloodgrip.Vec3 fails { bloodgrip.Error } {
+    let .Some(p) = point(v) else { fail bloodgrip.Error { detail: "${s.do} at ${s.at} s needs `$what` as three numbers" } }
+    p
+}
+
+/// Where a path is at a time between its ends.
+priv fn on_path(path: Vec<Vec<f64>>, from: f64, to: f64, t: f64) -> bloodgrip.Vec3 {
+    let last = path.len() - 1
+    let x = std.f64.clamp((t - from) / std.f64.max(to - from, 1.0e-9), 0.0, 1.0) * last.to_f64()
+    let i = x.to_u64()
+    let j = if i < last { i + 1 } else { last }
+    let k = x - i.to_f64()
+    let (a, b) = (bloodgrip.v3(path[i][0], path[i][1], path[i][2]), bloodgrip.v3(path[j][0], path[j][1], path[j][2]))
+    a.scale(1.0 - k).add(b.scale(k))
+}
+
+priv fn shot_of(n: ShotNote) -> bloodgrip.Shot fails { bloodgrip.Error } {
+    let s = bloodgrip.Shot.on(support_of(n.support)?)
+    s.mm = n.mm
+    s.gate_mm = n.gate
+    s.stop = n.stop
+    if n.lenses != "" { s.lens(lenses_of(n.lenses)?, n.mm); s.stop = n.stop }
+    s.ease = n.ease
+    s.arm = point(n.arm)
+    s.operator.shake = n.shake
+    s.operator.seed = n.seed
+    if n.kg > 0.0 { s.operator.kg = .Some(n.kg) }
+    if n.rough { s.operator.manner = .Rough }
+    for x in n.steps {
+        match x.do {
+            "mark" => {
+                if x.eye.len() == 0 && x.look.len() == 0 { fail bloodgrip.Error { detail: "mark at ${x.at} s needs `eye`, `look` or both" } }
+                if x.eye.len() > 0 { s.stand(x.at, need(x.eye, "eye", x)?) }
+                if x.look.len() > 0 { s.look(x.at, need(x.look, "look", x)?) }
+            }
+            "hold" => s.hold(x.to)
+            "pan" => s.pan(x.at, x.to, need(x.look, "look", x)?)
+            "whip" => s.whip(x.at, x.to, need(x.look, "look", x)?, bloodgrip.Landing {})
+            "pull" => if x.look.len() > 0 { s.pull(x.at, x.to, need(x.look, "look", x)?) } else { s.focus_on_aim(x.at, x.to) }
+            "zoom" => s.zoom(x.at, x.to, x.value)
+            "keep_size" => s.keep_size(x.at, x.to, need(x.look, "look", x)?)
+            "roll" => s.roll(x.at, x.value)
+            "pass" => s.pass(x.at, support_of(x.support)?)
+            "follow" | "trail" => {
+                let offset = need(x.eye, "eye", x)?
+                if x.path.len() == 0 { fail bloodgrip.Error { detail: "${x.do} needs something to go with" } }
+                for p in x.path { if p.len() != 3 { fail bloodgrip.Error { detail: "${x.do} has a place without three numbers" } } }
+                if x.do == "trail" { s.trail(x.at, x.to, offset) { t => on_path(x.path, x.at, x.to, t) } } else { s.follow(x.at, x.to, offset) { t => on_path(x.path, x.at, x.to, t) } }
+            }
+            "show" => {
+                let person = bloodgrip.Person { eyes: need(x.eye, "eye", x)?, looks_at: need(x.look, "look", x)?, tall_m: x.tall }
+                s.show(x.at, person, bloodgrip.Framing { size: size_of(x.size)?, round_deg: x.round, above_m: x.above, aspect: n.aspect })
+            }
+            _ => fail bloodgrip.Error { detail: "There is no step ${x.do}" }
+        }
+    }
+    s
+}
+
+pub fn take_of(n: ShotNote) -> TakeNote {
+    let out = TakeNote {}
+    let made = try {
+        let take = shot_of(n)?.take(n.from, n.to)?
+        for f in 0..n.frames {
+            let p = take.at(n.from + f.to_f64() / n.fps)
+            out.poses.push([p.eye.x, p.eye.y, p.eye.z, p.pan_deg, p.tilt_deg, p.roll_deg, p.focus_m, p.mm])
+        }
+        let report = take.check(n.fps)
+        out.clean = report.is_clean()
+        out.report = report.text()
+    }
+    if move made is .Err(e) { out.error = e.detail }
+    out
+}
+
+/// Reads a shot, writes its take. 0 if there is one.
+pub fn grip(from: str, to: str) -> u8 needs { std.sys.Host } {
+    let text = std.sys.Fs.read_text(from) catch { _ => return 2u8 }
+    let note = std.json.decode<ShotNote>(text) catch { _ => return 2u8 }
+    let out = take_of(note)
+    let _ = try { std.sys.Fs.write(to, std.bytes.of_str(std.json.encode(out)))? } catch { _ => return 2u8 }
+    if out.error == "" { 0u8 } else { 1u8 }
+}
+
+test "a walk on the shoulder passes its marks, and nobody holding it keeps to them" {
+    let steps: Vec<Cue> = [Cue { do: "mark", at: 0.0, eye: [0.0, 1.55, 6.0], look: [0.0, 1.4, 0.0] }, Cue { do: "mark", at: 4.0, eye: [0.5, 1.55, 2.0], look: [0.0, 1.4, 0.0] }]
+    let still = take_of(ShotNote { support: "Virtual", to: 4.0, frames: 97, steps: steps.clone() })
+    assert still.error == "" && still.poses.len() == 97
+    assert (still.poses[0][2] - 6.0).abs() < 0.001 && (still.poses[96][2] - 2.0).abs() < 0.001 && (still.poses[96][0] - 0.5).abs() < 0.001
+    let held = take_of(ShotNote { support: "Shoulder", to: 4.0, frames: 97, steps: steps.clone() })
+    let (far, top): (f64, f64) = (0.0, 0.0)
+    for i in 0..97u64 { far = std.f64.max(far, (held.poses[i][1] - still.poses[i][1]).abs()); top = std.f64.max(top, (held.poses[i][2] - still.poses[i][2]).abs()) }
+    assert far > 0.001 && far < 0.2 && top < 0.5
+}
+
+test "a shot that cannot be made says why" {
+    assert take_of(ShotNote { support: "Kite", to: 1.0 }).error == "There is no support Kite"
+    assert take_of(ShotNote { to: 1.0, steps: [Cue { do: "mark" }] }).error.contains("needs `eye`")
+    assert take_of(ShotNote { to: 1.0 }).error != ""
+}
+
+test "every support in the list is one" {
+    for name in SUPPORTS { let there = try { support_of(name)? }; assert there is .Ok(_) }
+}

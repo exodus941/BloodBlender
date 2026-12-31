@@ -1,0 +1,63 @@
+/// Pans against the frame rate they are shown at.
+namespace bloodgrip
+
+priv fn panning(length_s: f64) -> Shot {
+    let s = Shot.on(.Head)
+    s.mm = 35.0
+    // 45 degrees to the right.
+    s.mark(0.0, v3(0.0, 1.5, 0.0), v3(0.0, 1.5, -10.0))
+    s.pan(1.0, 1.0 + length_s, v3(10.0, 1.5, -10.0))
+    s
+}
+priv fn stutter_notes(s: Shot, to_s: f64, fps: f64) -> Vec<str> fails { Error } { [f.note.clone() for f in s.take(0.0, to_s)?.check(fps).findings if f.rule == "turn.stutter"] }
+
+test "a pan stutters at 24 when it is quick, not when it is slow, and never at 60" {
+    assert stutter_notes(panning(3.0), 5.0, 24.0)?.len() == 1
+    assert stutter_notes(panning(8.0), 10.0, 24.0)?.len() == 0
+    assert stutter_notes(panning(4.0), 6.0, 30.0)?.len() == 1
+    assert stutter_notes(panning(1.2), 3.2, 60.0)?.len() == 0
+    // 45 degrees with a 35 are 0.8 of the picture, so the quickest part of three seconds passes in 2.4.
+    let f = panning(3.0).take(0.0, 5.0)?.check(24.0)
+    assert f.is_clean() && f.findings[0].value > 1.9 && f.findings[0].value < 2.6
+}
+
+test "the time it names is enough" {
+    for length in [1.5f64, 3.0, 4.0] { for fps in [24.0f64, 30.0] { for mm in [24.0f64, 50.0, 85.0] {
+        let s = panning(length)
+        s.mm = mm
+        let notes = stutter_notes(s, length + 2.0, fps)?
+        if notes.len() == 0 { continue }
+        let words = notes[0].split("Take ")[1].split(" s")[0]
+        let long = std.num.parse_f64(words)?
+        assert long > length
+        let slow = panning(long)
+        slow.mm = mm
+        assert stutter_notes(slow, long + 2.0, fps)?.len() == 0
+    } } }
+}
+
+test "whips, people who are followed, things that are tracked and moves round one point do not stutter" {
+    let whip = Shot.on(.Head)
+    whip.mark(0.0, v3(0.0, 1.5, 0.0), v3(0.0, 1.5, -10.0))
+    whip.whip(1.0, 1.8, v3(10.0, 1.5, 0.0), Landing {})
+    assert stutter_notes(whip, 3.0, 24.0)?.len() == 0
+    let walk: fn(f64) -> Vec3 = { t => v3(-4.0 + 1.5 * t, 1.6, -4.0) }
+    let trail = Shot.on(.Shoulder)
+    trail.trail(0.0, 5.0, v3(1.5, 0.0, 2.0)) { t => { let a = 0.5 * t; v3(3.0 * std.f64.cos(a), 1.6, 3.0 * std.f64.sin(a)) } }
+    assert stutter_notes(trail, 5.0, 24.0)?.len() == 0
+    let track = Shot.on(.Head)
+    track.stand(0.0, v3(0.0, 1.5, 0.0))
+    for i in 0..11 { track.look(0.5 * i.to_f64(), walk(0.5 * i.to_f64())) }
+    assert stutter_notes(track, 5.0, 24.0)?.len() == 0
+    let round = Shot.on(.Stabilizer)
+    round.arm = .Some(v3(0.0, 1.5, 0.0))
+    for i in 0..4 { round.mark(2.0 * i.to_f64(), heading(60.0 * i.to_f64(), 0.0).scale(3.0).add(v3(0.0, 1.5, 0.0)), v3(0.0, 1.5, 0.0)) }
+    assert stutter_notes(round, 6.0, 24.0)?.len() == 0
+    // A car filmed from another one, a mark every two seconds, the camera coming round it.
+    let beside = Shot.on(.ArmCar)
+    for i in 0..5 {
+        let at = v3(0.0, 0.8, -26.0 * i.to_f64())
+        beside.mark(2.0 * i.to_f64(), at.add(v3(-1.4 + 0.6 * i.to_f64(), 0.6, 3.2)), at)
+    }
+    assert stutter_notes(beside, 8.0, 24.0)?.len() == 0
+}

@@ -2,6 +2,52 @@ BloodBlender is under the AGPL-3.0: https://www.gnu.org/licenses/agpl-3.0.html
 
 It contains the works below. An EXE exported from it contains them too.
 
+==== BloodGrip ====
+
+The camera moves of the Grip tab. By Pablo Thiermann, https://github.com/IchoTolotos/bloodgrip, unchanged.
+
+MIT License
+
+Copyright (c) 2026 Pablo Thiermann
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+# Where the motion comes from
+
+Every step, breath and tremor of a carried camera, the shake of a car and the drift of a drone is a recording.
+The first three loops are in `src/recordings.blood`, the other two in `src/rides.blood`:
+
+| Loop | Source | Licence |
+|---|---|---|
+| Standing | `The Closeup` and `The Wedding`, camera motion tracked from film shots, [Camera Shakify](https://github.com/EatTheFuture/camera_shakify) by Ian Hubert and Nathan Vegdahl | CC0 |
+| Walking | [TUM-VIE](https://cvg.cit.tum.de/data/datasets/visual-inertial-event-dataset), sensors on a camera rig held in the hands along corridors, 200 readings a second | CC BY 4.0 |
+| Running | TUM-VIE, `running-easy` and `running-hard`, the same rig at a run | CC BY 4.0 |
+| Street | [comma2k19](https://github.com/commaai/comma2k19), sensors on the windscreen of a car at 13 to 16 m/s | MIT |
+| Hover | [Turbulence Dataset](https://zenodo.org/records/17988010), the flight log of a camera drone hovering in light wind | CC BY 4.0 |
+
+TUM-VIE: S. Klenk, J. Chui, N. Demmel, D. Cremers, *TUM-VIE: The TUM Stereo Visual-Inertial Event Dataset*,
+IROS 2021. Changed here: straight stretches cut out, position worked out from the accelerometer, everything
+slower than 0.4 Hz removed, joined on matching feet and stored at 40 readings a second.
+
+comma2k19: H. Schafer, E. Santana, A. Haden, R. Biasini, *A Commute in Data: The comma2k19 Dataset*, 2018. Changed
+here in the same way, from 0.5 Hz. The hover keeps only what is slower than two seconds and quicker than a minute.
+
 ==== bgpu ====
 
 MIT License

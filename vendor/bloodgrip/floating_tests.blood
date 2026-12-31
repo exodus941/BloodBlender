@@ -1,0 +1,60 @@
+/// A Steadicam both ways up, and a Trinity between them.
+namespace bloodgrip
+
+priv fn walked(on: Support, from_y: f64, to_y: f64) -> Take fails { Error } {
+    let s = Shot.on(on)
+    s.mark(-1.0, v3(0.0, from_y, 4.0), v3(0.0, 1.2, -20.0))
+    s.mark(7.0, v3(0.0, to_y, -4.0), v3(0.0, 1.2, -20.0))
+    s.take(0.0, 6.0)?
+}
+priv fn rules(t: Take) -> str { let out = ""; for f in t.check(60.0).findings { out = "$out ${f.rule}" }; out }
+
+test "each way up has its own heights, and a Trinity has both" {
+    for (on, y) in [(Support.Stabilizer, 1.5f64), (.Stabilizer, 2.1), (.LowStabilizer, 0.4), (.LowStabilizer, 1.1), (.Trinity, 0.2), (.Trinity, 2.3)] {
+        let t = walked(on, y, y)?
+        let r = t.check(60.0)
+        if r.findings.len() > 0 { let _ = dbg(r.text()) }
+        assert r.findings.len() == 0
+    }
+    assert rules(walked(.Stabilizer, 0.5, 0.5)?) == " rig.low"
+    assert rules(walked(.LowStabilizer, 1.6, 1.6)?) == " rig.high"
+    assert walked(.Stabilizer, 0.5, 0.5)?.check(60.0).text().contains("Use .LowStabilizer, or a .Trinity")
+    // From the floor to above the head is what a Trinity is for.
+    assert rules(walked(.Trinity, 0.2, 2.2)?) == ""
+    assert rules(walked(.Stabilizer, 1.06, 2.24)?) == " rig.boom"
+    assert rules(walked(.LowStabilizer, 0.3, 1.19)?) == ""
+}
+
+test "a terrace is not mistaken for a long arm" {
+    assert rules(walked(.Stabilizer, 6.3, 6.3)?) == ""
+    assert rules(walked(.LowStabilizer, 5.2, 5.2)?) == ""
+    assert rules(walked(.Shoulder, 0.5, 0.5)?) == ""
+}
+
+test "a Trinity walks like a Steadicam and keeps its horizon like a gimbal" {
+    let stray: fn(Take, u64) -> f64 = { t, k =>
+        let sum: f64 = 0.0
+        for i in 0..360 {
+            let s = i.to_f64() / 60.0
+            let a = t.at(s)
+            let b = t.planned(s)
+            let d = [a.eye.x - b.eye.x, a.pan_deg - b.pan_deg, a.tilt_deg - b.tilt_deg, a.roll_deg - b.roll_deg][k]
+            sum += d * d
+        }
+        std.f64.sqrt(sum / 360.0)
+    }
+    let cam = walked(.Stabilizer, 1.5, 1.5)?
+    let gimbal = walked(.Gimbal, 1.5, 1.5)?
+    let trinity = walked(.Trinity, 1.5, 1.5)?
+    assert (stray(trinity, 0) / stray(cam, 0) - 1.0).abs() < 0.10
+    assert (stray(trinity, 1) / stray(cam, 1) - 1.0).abs() < 0.10
+    assert stray(trinity, 3) < 0.75 * stray(cam, 3)
+    assert (stray(trinity, 3) / stray(gimbal, 3) - 1.0).abs() < 0.15
+}
+
+test "a Trinity takes no more than it can carry" {
+    let s = Shot.on(.Trinity)
+    s.mark(0.0, v3(0.0, 1.0, 0.0), v3(0.0, 1.0, -5.0))
+    s.operator = Operator { kg: .Some(45.0) }
+    assert match try s.take(0.0, 4.0) { .Ok(_) => false, .Err(e) => e.detail.contains("7.5 to 30 kg") }
+}

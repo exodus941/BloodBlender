@@ -1,0 +1,74 @@
+/// Pans that break up into single pictures. At 24 frames a second the background of a pan jumps from one
+/// picture to the next, and the eye sees the jumps when there is nobody to follow.
+namespace bloodgrip
+
+/// A detail should take seven seconds to cross the picture at 24 frames a second, says the old table for
+/// cinematographers: 168 steps. A fifth more is let through, because the table is careful.
+priv const STEP: f64 = 1.2 / 168.0
+/// From here on, steps this wide are one blur, like a whip.
+priv const BLUR: f64 = 1.0 / 16.0
+/// Shorter than this nobody sees it.
+priv const SEEN_S: f64 = 0.4
+
+/// Whether the head is on its way from one thing to another here, with nobody to follow.
+priv fn sweeps(take: Take, t: f64) -> bool {
+    let s = take.shot
+    if followed(s, t) { return false }
+    for w in s.whips { if t > w.from_s && t < whip_end(w) { return w.slow } }
+    for i in 1..s.looks.len() {
+        let a = s.looks[i - 1]
+        let b = s.looks[i]
+        // Many looks close together track something that moves.
+        if t > a.at_s && t < b.at_s {
+            let aim = b.value.sub(a.value)
+            let own = take.planned(b.at_s).eye.sub(take.planned(a.at_s).eye)
+            // So does a point that travels along with the camera.
+            let along = own.length() > 0.5 * (b.at_s - a.at_s) && aim.sub(own).length() < 0.6 * own.length()
+            return b.at_s - a.at_s > 0.75 && aim.length() > 0.05 && !along
+        }
+    }
+    false
+}
+
+/// Where the background of a pan would stutter when shown at `fps`. From 48 pictures a second on, motion looks
+/// smooth at any pace.
+priv fn stutters(t: Take, fps: f64) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    if fps >= 47.0 { return out }
+    let n = std.f64.floor((t.to_s - t.from_s) * fps).to_u64()
+    let from: Option<f64> = .None
+    let peak: f64 = 0.0
+    for i in 0..=n {
+        let s = t.from_s + i.to_f64() / fps
+        let step: f64 = 0.0
+        if i < n && sweeps(t, s) {
+            let a = t.planned(s)
+            let b = t.planned(s + 1.0 / fps)
+            step = std.f64.tan(a.forward().angle_to(b.forward()) * RAD) * a.mm / t.gate_mm
+        }
+        if step > STEP && step < BLUR {
+            if from.is_none() { from = .Some(s) }
+            peak = std.f64.max(peak, step)
+            continue
+        }
+        let .Some(a) = from else { continue }
+        from = .None
+        let most = peak
+        peak = 0.0
+        if s - a < SEEN_S { continue }
+        let (begins, ends) = sweep_at(t.shot, 0.5 * (a + s))
+        let long = std.f64.ceil((ends - begins) * most / STEP * 2.0) * 0.5
+        out.push(Finding {
+            level: .Look, rule: "turn.stutter", at_s: a, from_s: a, to_s: s, value: 1.0 / (most * fps), limit: 1.0 / (STEP * fps), unit: "s to cross the picture"
+            note: "At ${fixed(fps, 0)} fps the background stutters in a pan this fast. Take ${fixed(long, 1)} s for it instead of ${fixed(ends - begins, 1)}, follow somebody with it, or make it a whip."
+        })
+    }
+    out
+}
+
+/// The whole turn a moment belongs to.
+priv fn sweep_at(s: Shot, t: f64) -> (f64, f64) {
+    for w in s.whips { if t > w.from_s && t < whip_end(w) { return (w.from_s, w.to_s) } }
+    for i in 1..s.looks.len() { if t > s.looks[i - 1].at_s && t < s.looks[i].at_s { return (s.looks[i - 1].at_s, s.looks[i].at_s) } }
+    (t, t)
+}

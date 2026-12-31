@@ -1,0 +1,269 @@
+/// Several takes in a row: does each cut join them, or does the picture jump, flip or turn round?
+///
+/// ```blood
+/// let film = bloodgrip.Edit.new(16.0 / 9.0)
+/// film.add(first) { t => [anna_at(t), ben_at(t)] }
+/// film.add(second) { t => [anna_at(t), ben_at(t)] }
+/// std.sys.Stdio.eprintln(film.check().text())
+/// ```
+namespace bloodgrip
+
+/// Pictures a second the takes are read at, and how many either side of a cut say which way somebody goes.
+priv const READ_FPS: f64 = 24.0
+priv const NEARBY: u64 = 6
+/// Two pictures of the same person: this far round, or this far along the sizes. One size on is 1, one size
+/// skipped is 2; between them lies what a lens or a moving person takes away.
+priv const ROUND_DEG: f64 = 29.0
+priv const RUNGS: f64 = 1.4
+
+/// What a camera sees: its axes, and half the width and height of the view a metre away.
+@derive(Copy)
+priv struct Finder { pub eye: Vec3, pub right: Vec3, pub up: Vec3, pub ahead: Vec3, pub half_w: f64, pub half_h: f64, pub focus_m: f64 }
+
+priv fn finder_of(t: Take, s: f64, aspect: f64) -> Finder {
+    let v = t.at(s)
+    let q = turned_by(v.pan_deg, v.tilt_deg, v.roll_deg)
+    let w = 0.5 * t.gate_mm / v.mm
+    Finder { eye: v.eye, right: rotate(q, v3(1.0, 0.0, 0.0)), up: rotate(q, v3(0.0, 1.0, 0.0)), ahead: rotate(q, v3(0.0, 0.0, -1.0)), half_w: w, half_h: w / aspect, focus_m: v.focus_m }
+}
+
+/// Across and up as shares of the picture, from its middle, and depth. Nothing when it is outside the picture.
+priv fn Finder.sees(f: Finder, p: Vec3) -> Option<Vec3> {
+    let q = f.places(p) ?? v3(9.0, 9.0, 0.0)
+    if q.x.abs() <= 0.5 && q.y.abs() <= 0.5 { .Some(q) } else { .None }
+}
+priv fn Finder.places(f: Finder, p: Vec3) -> Option<Vec3> {
+    let d = p.sub(f.eye)
+    let z = d.dot(f.ahead)
+    if z < 0.04 { return .None }
+    .Some(v3(0.5 * d.dot(f.right) / z / f.half_w, 0.5 * d.dot(f.up) / z / f.half_h, z))
+}
+
+/// One moment: the camera and everybody, in the order the film lists them.
+priv struct Still { pub cam: Finder, pub who: Vec<Person> }
+
+/// One take of the edit, read around both of its ends.
+priv struct Clip { pub length_s: f64, pub first: Vec<Still>, pub last: Vec<Still>, pub line: Option<(u64, u64)> = .None }
+
+/// Takes in the order they are shown.
+pub struct Edit {
+    pub aspect: f64
+    /// Two pictures of the same person in a row need 30° or a skipped size. Strict asks for both.
+    pub strict: bool = false
+    priv shots: Vec<Clip> = []
+    priv line: Option<(u64, u64)> = .None
+}
+
+pub fn Edit.new(aspect: f64) -> Edit { Edit { aspect } }
+
+/// From the next take on, the scene is about these two, counted from 0 in the list of people: the camera should
+/// stay on one side of the line between them. Without this, the line runs between whoever fills the picture and
+/// the one they look at. Say it when they do not look at each other.
+pub fn Edit.between(mut e: Edit, first: u64, second: u64) { e.line = .Some((first, second)) }
+
+/// The next take, and who is there: `cast` gives everybody at a time of this take. List the same people in the
+/// same order for every take, whether they are in the picture or not.
+pub fn Edit.add(mut e: Edit, t: Take, cast: f64 -> Vec<Person>) {
+    let n = std.num.max<u64>(1, std.f64.round((t.to_s - t.from_s) * READ_FPS).to_u64())
+    let some = std.num.min<u64>(NEARBY, n)
+    let first: Vec<Still> = []
+    let last: Vec<Still> = []
+    // The last picture starts one frame before the cut.
+    for i in 0..n {
+        let s = t.from_s + i.to_f64() / READ_FPS
+        if i < some { first.push(Still { cam: finder_of(t, s, e.aspect), who: cast(s) }) }
+        if i >= n - some { last.push(Still { cam: finder_of(t, s, e.aspect), who: cast(s) }) }
+    }
+    e.shots.push(Clip { length_s: t.to_s - t.from_s, first: move first, last: move last, line: e.line })
+}
+
+/// How alike the two pictures at a cut are.
+@derive(Copy)
+priv struct Change {
+    /// Degrees the camera turns, and its picture tips; metres it moves; how far the view widens, in doublings.
+    pub turn: f64, pub tip: f64, pub metres: f64, pub wider: f64
+    /// Who fills most of both pictures: how far they shift, how far round them the camera goes, and how much
+    /// their size changes, in doublings.
+    pub who: Option<u64> = .None
+    pub shift: f64 = 0.0, pub round: f64 = 0.0, pub size: f64 = 0.0
+    pub alike: bool = false
+    /// Where both pictures stand among the sizes.
+    pub from: f64 = 0.0, pub to: f64 = 0.0
+}
+
+priv fn change_at(a: Still, b: Still) -> Change {
+    let turn = a.cam.ahead.angle_to(b.cam.ahead)
+    let tip = a.cam.up.angle_to(b.cam.up)
+    let metres = a.cam.eye.sub(b.cam.eye).length()
+    let wider = std.f64.log2(a.cam.half_w / b.cam.half_w).abs()
+    let out = Change { turn, tip, metres, wider }
+    let most: f64 = 0.0
+    for i in 0..std.num.min<u64>(a.who.len(), b.who.len()) {
+        let p = a.who[i]
+        let q = b.who[i]
+        let .Some(x) = a.cam.sees(p.eyes) else { continue }
+        let .Some(y) = b.cam.sees(q.eyes) else { continue }
+        // Half a head, as a share of the width of the picture.
+        let before = 0.25 * p.head() / (x.z * a.cam.half_w)
+        let after = 0.25 * q.head() / (y.z * b.cam.half_w)
+        if std.f64.min(before, after) <= most { continue }
+        most = std.f64.min(before, after)
+        out.who = .Some(i)
+        out.shift = std.f64.hypot(x.x - y.x, x.y - y.y)
+        out.round = a.cam.eye.sub(p.eyes).angle_to(b.cam.eye.sub(q.eyes))
+        out.size = std.f64.log2(before / after).abs()
+        out.from = rung_of(p, 2.0 * x.z * a.cam.half_h)
+        out.to = rung_of(q, 2.0 * y.z * b.cam.half_h)
+    }
+    let depth = std.f64.min(a.cam.focus_m, b.cam.focus_m)
+    let near = turn < 15.0 && tip < 15.0 && wider < 0.30 && metres < std.f64.max(0.6, 0.22 * depth)
+    let framed = out.who.is_some() && out.round < 22.0 && out.shift < 0.15 && out.size < 0.32 && tip < 23.0
+    out.alike = near || framed
+    out
+}
+
+/// Metres the camera stands to one side of the line through two people, seen from above. The sign is the side.
+/// Nothing when they stand on one spot, zero when it is as good as on the line.
+priv fn side_of(eye: Vec3, a: Vec3, b: Vec3) -> Option<f64> {
+    let d = b.sub(a)
+    let long = std.f64.hypot(d.x, d.z)
+    if long < 0.1 { return .None }
+    let m = (d.z * (eye.x - a.x) - d.x * (eye.z - a.z)) / long
+    .Some(if m.abs() < 0.04 { 0.0 } else { m })
+}
+
+/// Metres somebody goes across the picture over these moments, however the camera moves.
+priv fn goes(rows: [Still], who: u64) -> f64 {
+    let last = rows.len() - 1
+    if last == 0 || rows[0].who.len() <= who || rows[last].who.len() <= who { return 0.0 }
+    rows[last].who[who].eyes.sub(rows[0].who[who].eyes).dot(rows[last].cam.right)
+}
+
+/// Which way across the picture somebody looks: how far a quarter of a metre along their gaze takes them.
+priv fn glance(s: Still, who: u64) -> f64 {
+    let p = s.who[who]
+    let gaze = p.looks_at.sub(p.eyes)
+    let long = gaze.length()
+    if long < 1.0e-6 { return 0.0 }
+    let .Some(a) = s.cam.places(p.eyes) else { return 0.0 }
+    let .Some(b) = s.cam.places(p.eyes.add(gaze.scale(0.25 / long))) else { return 0.0 }
+    b.x - a.x
+}
+
+priv fn opposed(a: f64, b: f64, least: f64) -> bool { std.f64.min(a.abs(), b.abs()) > least && a * b < 0.0 }
+
+/// Whether `i` looks at `j`, give or take how loosely people are placed.
+priv fn regards(s: Still, i: u64, j: u64) -> bool {
+    let p = s.who[i]
+    p.looks_at.sub(p.eyes).angle_to(s.who[j].eyes.sub(p.eyes)) < 20.0
+}
+
+priv fn shows(s: Still, i: u64) -> bool { s.cam.sees(s.who[i].eyes).is_some() }
+
+/// Whether this one is still where they were, so that the cut stays in one place and one moment.
+priv fn stays(a: Still, b: Still, i: u64) -> bool { b.who[i].eyes.sub(a.who[i].eyes).length() < 1.5 }
+
+/// Whoever is largest in the picture.
+priv fn leading(s: Still) -> Option<u64> {
+    let out: Option<u64> = .None
+    let most: f64 = 0.0
+    for i in 0..s.who.len() {
+        let .Some(q) = s.cam.sees(s.who[i].eyes) else { continue }
+        if s.who[i].head() / q.z > most { most = s.who[i].head() / q.z; out = .Some(i) }
+    }
+    out
+}
+
+/// Two people who have to do with each other on both sides of a cut: one of them leads a picture, one of them
+/// is in each, and one looks at the other all the while.
+priv fn together(a: Still, b: Still, i: u64, j: u64) -> bool {
+    let x = leading(a) ?? 9999
+    let y = leading(b) ?? 9999
+    if !(x == i || x == j) || !(y == i || y == j) { return false }
+    (regards(a, i, j) && regards(b, i, j)) || (regards(a, j, i) && regards(b, j, i))
+}
+
+/// Whether any of them is in the picture: face, middle or feet. A pair of running legs has a direction too.
+priv fn in_part(rows: [Still], i: u64) -> bool {
+    for s in rows {
+        let p = s.who[i]
+        for y in [p.eyes.y, 0.5 * (p.eyes.y + sole_of(p)), sole_of(p)] { if s.cam.sees(v3(p.eyes.x, y, p.eyes.z)).is_some() { return true } }
+    }
+    false
+}
+
+/// A finding at the same moment as `here`, with its words going on from there.
+priv fn told_of(here: Finding, rule: str, value: f64, unit: str, note: str) -> Finding {
+    Finding { rule: rule.clone(), value, unit: unit.clone(), note: "${here.note}$note", level: here.level, at_s: here.at_s, from_s: here.from_s, to_s: here.to_s }
+}
+
+/// A size as it is written in a shot: `.Medium`.
+priv fn named(s: Size) -> str { let long = "$s"; long[4..long.len()].clone() }
+
+/// Everything that is off at one cut.
+priv fn cut_troubles(before: Clip, after: Clip, at_s: f64, number: u64, strict: bool) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    let a = before.last[before.last.len() - 1]
+    let b = after.first[0]
+    let here = Finding { level: .Look, rule: "", at_s, from_s: at_s, to_s: at_s, note: "Cut $number: " }
+    let c = change_at(a, b)
+    if c.alike {
+        out.push(if c.who is .Some(i) {
+            told_of(here, "cut.jump", c.round, "°", "the camera hardly changes, so person ${i + 1} seems to jump. Go at least 30° round them, or change their size by half or more.")
+        } else {
+            told_of(here, "cut.jump", c.turn, "°", "the camera hardly changes, so the picture seems to jump. Turn it by at least 30°, or show clearly more or less.")
+        })
+    } else if c.who is .Some(i) {
+        let far = c.round >= ROUND_DEG
+        let skips = (c.from - c.to).abs() >= RUNGS
+        if stays(a, b, i) && !(if strict { far && skips } else { far || skips }) {
+            let from = named(size_at(c.from))
+            let to = named(size_at(c.to))
+            let sizes = if from == to { "stays at $from" } else { "goes from $from to $to" }
+            out.push(told_of(here, "cut.step", c.round, "°", "the camera goes ${std.f64.round(c.round).to_i64()}° round person ${i + 1} and $sizes. Go at least 30° round them ${if strict { "and" } else { "or" }} skip a size."))
+        }
+    }
+    let n = std.num.min<u64>(a.who.len(), b.who.len())
+    for i in 0..n { for j in i + 1..n {
+        if !stays(a, b, i) || !stays(a, b, j) { continue }
+        let told = false
+        let declared = false
+        for line in [before.line, after.line] { if line is .Some((u, v)) { declared = true; if (u == i && v == j) || (u == j && v == i) { told = true } } }
+        if !told && (declared || !together(a, b, i, j)) { continue }
+        let x = side_of(a.cam.eye, a.who[i].eyes, a.who[j].eyes) ?? 0.0
+        let y = side_of(b.cam.eye, b.who[i].eyes, b.who[j].eyes) ?? 0.0
+        if x * y < 0.0 {
+            out.push(told_of(here, "cut.line", y.abs(), "m", "the camera crosses the line between person ${i + 1} and person ${j + 1}, so left and right swap. Stay on the side of the shot before, or show the camera going across."))
+            continue
+        }
+        for (p, q) in [(i, j), (j, i)] {
+            // One alone, then the other alone, and they look at each other.
+            if !(shows(a, p) && shows(b, q) && !shows(a, q) && !shows(b, p) && regards(a, p, q) && regards(b, q, p)) { continue }
+            let u = glance(a, p)
+            let v = glance(b, q)
+            if std.f64.min(u.abs(), v.abs()) > 0.006 && u * v > 0.0 {
+                out.push(told_of(here, "cut.eyeline", 0.0, "", "person ${p + 1} and person ${q + 1} look the same way across the picture, so they seem to look past each other."))
+            }
+        }
+    } }
+    for i in 0..n {
+        if !stays(a, b, i) || !in_part(before.last, i) || !in_part(after.first, i) { continue }
+        let x = goes(before.last, i)
+        let y = goes(after.first, i)
+        // Half a metre a second. Less is a lean or a turn of the head.
+        if opposed(x, y, 0.1) { out.push(told_of(here, "cut.direction", 0.0, "", "person ${i + 1} goes ${if x > 0.0 { "right" } else { "left" }} and then ${if y > 0.0 { "right" } else { "left" }}, as if they had turned round. Film both from the same side of their path, or cut to them from straight ahead in between.")) }
+    }
+    out
+}
+
+/// Every cut, with times counted from the start of the edit. All of it can be meant, so all of it is a `LOOK`.
+/// What each take does by itself is for `take.check`.
+pub fn Edit.check(e: Edit) -> Report {
+    let found: Vec<Finding> = []
+    let at: f64 = 0.0
+    for i in 0..e.shots.len() {
+        if i > 0 { found.append_move(cut_troubles(e.shots[i - 1], e.shots[i], at, i, e.strict)) }
+        at += e.shots[i].length_s
+    }
+    Report { name: "edit", from_s: 0.0, to_s: at, fps: READ_FPS, peak_speed: 0.0, peak_turn: 0.0, findings: move found, held: false, cuts: .Some(std.num.max<u64>(e.shots.len(), 1) - 1) }
+}
