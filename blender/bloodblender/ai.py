@@ -178,7 +178,7 @@ def one(o):
     if MINE in o:
         d["made_with_ai"] = True
     if (k := sims.told(o)) and k["kind"]:
-        d["simulation"] = {"kind": k["kind"], **({"now": k["doing"]} if k["doing"] else {}), "numbers": {x["id"]: round(x["value"], 4) for x in k["sliders"]}}
+        d["simulation"] = {"kind": k["kind"], **({"now": k["doing"]} if k["doing"] else {}), "numbers": {x["id"]: round(x["value"], 4) for x in k["sliders"]}, **({"note": k["note"]} if k["note"] else {})}
     if sims.MADE in o:
         d["made_by_the_simulation_of"] = o[sims.MADE]
     return d

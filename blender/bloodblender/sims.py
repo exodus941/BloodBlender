@@ -57,7 +57,7 @@ KINDS |= {
     "Water": ("Pours and splashes", LIQUID),
     "Honey": ("Pours slowly and folds", like(LIQUID, thick=0.5)),
     "Sea": ("Becomes open water", {"wind": ("Wind (m/s)", 10.0, 1.0, 30.0), "height": ("Wave height", 1.0, 0.0, 5.0), "across": ("Size (m)", 100.0, 5.0, 1000.0)}),
-    "Hair": ("Grows hair that hangs and swings", {"length": ("Length (cm)", 20.0, 1.0, 100.0), "count": ("Hairs", 400.0, 10.0, 5000.0), "stiff": ("Stiffness", 0.9, 0.0, 1.0)}),
+    "Hair": ("Grows hair that hangs and swings", {"length": ("Length (cm)", 20.0, 1.0, 100.0), "count": ("Hairs", 400.0, 10.0, 5000.0), "wide": ("Thickness (mm)", 3.0, 0.1, 20.0), "stiff": ("Stiffness", 0.9, 0.0, 1.0)}),
 }
 
 
@@ -81,7 +81,7 @@ def told(o):
     # What it is about to be counts, so that a slider does not jump back while the program works.
     if work and work.name == o.name:
         k = {"kind": work.kind, "numbers": work.numbers}
-    return {"kind": k["kind"], "doing": doing() if work and work.name == o.name else "", "sliders": [
+    return {"kind": k["kind"], "doing": doing() if work and work.name == o.name else "", "note": k.get("note", ""), "sliders": [
         {"id": i, "label": s[0], "kind": "BOOLEAN" if i in SWITCHES else "INT" if i in WHOLE else "FLOAT", "value": k["numbers"].get(i, s[1]), "low": s[2], "high": s[3]} for i, s in KINDS[k["kind"]][1].items()] if k["kind"] in KINDS else []}
 
 
@@ -1038,12 +1038,86 @@ def finer(o, k, pieces):
     return o.evaluated_get(bpy.context.evaluated_depsgraph_get()).data
 
 
+# Past this many faces Blender's cloth crawls: 40,000 took 4.7 s a frame.
+LIGHT = 5000
+
+
+def lighter(scene, o, k):
+    """A simpler copy of a fine mesh to work the cloth out on, which the mesh itself then follows. `None` if it needs none."""
+    import bmesh
+    deps = bpy.context.evaluated_depsgraph_get()
+    e = o.evaluated_get(deps)
+    full = len(e.data.polygons)
+    if full <= LIGHT:
+        return None
+    m = bpy.data.meshes.new_from_object(e, preserve_all_data_layers=True, depsgraph=deps)
+    x = new_object(scene, o, "light copy", m, k)
+    # In the same place, whatever carries the object about.
+    x.parent = o
+    for g in o.vertex_groups:
+        x.vertex_groups.new(name=g.name)
+    grid = sum(p.loop_total == 4 for p in m.polygons) > 0.9 * full
+    d = x.modifiers.new("Decimate", "DECIMATE")
+    lo, hi = (np.array([v.co[:] for v in m.vertices]).min(0), np.array([v.co[:] for v in m.vertices]).max(0))
+    done = False
+    if grid:
+        # Squares stay squares, which bend like cloth does. Each round leaves half of them.
+        d.decimate_type, d.iterations = "UNSUBDIV", max(1, math.ceil(math.log2(full / LIGHT)))
+        bpy.context.view_layer.update()
+        small = x.evaluated_get(bpy.context.evaluated_depsgraph_get()).data
+        co = np.array([v.co[:] for v in small.vertices]) if len(small.vertices) else np.zeros((1, 3))
+        done = LIGHT / 8 < len(small.polygons) <= LIGHT * 1.2 and np.abs(np.concatenate([co.min(0) - lo, co.max(0) - hi])).max() < 0.02 * (hi - lo).max()
+    if not done:
+        d.decimate_type, d.ratio = "COLLAPSE", min(1.0, 2.0 * LIGHT / max(sum(p.loop_total - 2 for p in m.polygons), 1))
+        bpy.context.view_layer.update()
+    small = bpy.data.meshes.new_from_object(x.evaluated_get(bpy.context.evaluated_depsgraph_get()), preserve_all_data_layers=True, depsgraph=bpy.context.evaluated_depsgraph_get())
+    x.modifiers.remove(d)
+    x.data = small
+    bpy.data.meshes.remove(m)
+    if not done:
+        # Pairs of triangles made squares again: cloth of triangles alone is far stiffer.
+        b = bmesh.new()
+        b.from_mesh(small)
+        bmesh.ops.join_triangles(b, faces=b.faces, angle_face_threshold=0.7, angle_shape_threshold=1.2)
+        b.to_mesh(small)
+        b.free()
+    small.materials.clear()
+    x.display_type, x.hide_render = "WIRE", True
+    s = o.modifiers.new("BloodBlender follow", "SURFACE_DEFORM")
+    k["modifiers"].append(s.name)
+    s.target = x
+    bpy.context.view_layer.update()
+    with bpy.context.temp_override(window=bpy.context.window_manager.windows[0], object=o, active_object=o, selected_objects=[o]):
+        bpy.ops.object.surfacedeform_bind(modifier=s.name)
+    if not s.is_bound:
+        raise NoSim(f"{o.name} is too fine for cloth at {full:,} faces, and could not be tied to a simpler copy. Take out faces that share an edge with more than one other, or make it coarser.")
+    x.hide_set(True)
+    # The copy lies in the mesh itself, so that must not be in its way, whoever made it solid.
+    for c in [c for c in o.modifiers if c.type == "COLLISION" and c.name.startswith("BloodBlender solid")]:
+        o.modifiers.remove(c)
+    if o.collision and o.collision.use:
+        o.collision.use, k["solid"] = False, True
+    k["note"] = f"For visualization, the motion is worked out on a simpler approximation of this mesh ({len(small.polygons):,} of {full:,} faces). Your full mesh follows it."
+    return x
+
+
 def cloth(scene, o, k, n):
     # Folds are round. A mesh that was shaded flat is again, once it is no cloth.
     if any(not p.use_smooth for p in o.data.polygons):
         k["flat"] = [p.index for p in o.data.polygons if not p.use_smooth]
         o.data.shade_smooth()
-    e = finer(o, k, 40)
+    was = scene.frame_current
+    scene.frame_set(scene.frame_start)
+    try:
+        light = lighter(scene, o, k)
+    finally:
+        scene.frame_set(was)
+    whole = o
+    if light:
+        o = light
+        e = o.evaluated_get(bpy.context.evaluated_depsgraph_get()).data
+    else:
+        e = finer(o, k, 40)
     area = sum(p.area for p in e.polygons) * abs(o.matrix_world.determinant()) ** (2 / 3)
     spacing2 = area / max(len(e.vertices), 1)
     if n["hang"] >= 0.5:
@@ -1051,10 +1125,15 @@ def cloth(scene, o, k, n):
         top, high = max(c.z for c in co), max(max(c.z for c in co) - min(c.z for c in co), 1e-6)
         g = o.vertex_groups.new(name="BloodBlender held")
         g.add([i for i, c in enumerate(co) if c.z > top - high * 0.01], 1.0, "REPLACE")
-        k["group"] = g.name
-    held = next((g for g in (k.get("group"), "Pins", "Pin") if g and g in o.vertex_groups), "")
+        held = g.name
+        if not light:
+            k["group"] = g.name
+    else:
+        held = ""
+    held = next((g for g in (held, "Pins", "Pin") if g and g in o.vertex_groups), "")
     m = o.modifiers.new("Cloth", "CLOTH")
-    k["modifiers"].append(m.name)
+    if not light:
+        k["modifiers"].append(m.name)
     c, q = m.settings, m.collision_settings
     m.point_cache.frame_start, m.point_cache.frame_end = scene.frame_start, scene.frame_end
     # Measured beside Bloodshot's cotton, silk and denim: 2, 4 and 5 cm apart on a sheet of a metre.
@@ -1068,20 +1147,20 @@ def cloth(scene, o, k, n):
     # A fold tighter than the mesh comes out as saw teeth from corner to corner. This rounds them, after the cloth is worked out.
     r = o.modifiers.new("BloodBlender round", "SMOOTH")
     r.factor, r.iterations = 0.5, 3
-    k["modifiers"].append(r.name)
-    if len(e.polygons) <= 20000:
+    if not light:
+        k["modifiers"].append(r.name)
         r = o.modifiers.new("BloodBlender fine", "SUBSURF")
         r.levels = r.render_levels = 1
         k["modifiers"].append(r.name)
     q.use_collision, q.distance_min, q.collision_quality, q.use_self_collision, q.self_distance_min = True, 0.002, 4, True, 0.002
     k["collide"] = []
-    for x in others(o):
+    for x in others(whole):
         if not any(m.type == "COLLISION" for m in x.modifiers):
             x.modifiers.new("BloodBlender solid", "COLLISION")
             x.collision.thickness_outer, x.collision.cloth_friction, x.collision.damping = 0.001, 5.0, 0.0
             k["collide"].append(x.name)
     if n["wind"] > 0:
-        w = new_object(scene, o, "wind", None, k)
+        w = new_object(scene, whole, "wind", None, k)
         w.empty_display_type, w.location, w.rotation_euler = "SINGLE_ARROW", (o.matrix_world.translation.x - max(o.dimensions) * 1.5, *o.matrix_world.translation[1:]), (0.0, math.pi / 2, 0.0)
         with bpy.context.temp_override(window=bpy.context.window_manager.windows[0], object=w, active_object=w, selected_objects=[w]):
             bpy.ops.object.forcefield_toggle()
@@ -1261,6 +1340,8 @@ def hair(scene, o, k, n):
     d = bpy.data.hair_curves.new(f"{o.name} hair")
     d.add_curves([points] * int(n["count"]))
     d.attributes["position"].data.foreach_set("vector", np.array(where, np.float32).ravel())
+    # Blender takes a strand without this for one of a centimetre. They thin out to the tip.
+    d.attributes.new("radius", "FLOAT", "POINT").data.foreach_set("value", np.tile(n["wide"] / 2000.0 / size * np.linspace(1.0, 0.35, points), int(n["count"])).astype(np.float32))
     k["rest"] = o.add_rest_position_attribute
     o.add_rest_position_attribute = True
     d.surface, d.surface_uv_map = o, uv.name
@@ -1463,6 +1544,8 @@ def take_off(scene, o):
             x.modifiers.remove(m)
     if k.get("group") in {g.name for g in o.vertex_groups}:
         o.vertex_groups.remove(o.vertex_groups[k["group"]])
+    if k.get("solid") and o.collision:
+        o.collision.use = True
     if "seen" in k:
         o.display_type, o.hide_render = k["seen"]
     for i in k.get("flat", ()):

@@ -813,6 +813,7 @@ priv fn sim_settings(s: Look, mut v: ui.View<Msg>) {
             dialled(mut v, "set$i", x.label, if x.kind == "INT" { "${std.f32.round(x.value).to_i64()}" } else if x.high >= 5.0 { figure(x.value) } else { fine(x.value) }, at, ui.kit.SliderSpec { min: low, max: high, step: if x.kind == "INT" && !wide { 1.0 } else { (high - low) / 200.0 }, width: INNER }, |q| Msg.Simmed(i, if wide { std.f32.pow(10.0, q) } else { q }))
         }
         press(mut v, "off", "Remove", ICON_X, false, .Fill, Msg.Unsim)
+        if sim.note != "" { v.text_box("note", sim.note, .Fill, .Hug, muted) }
         v.text_box("credit", "The solvers and the measured numbers are from Anomaly's Bloodshot", .Fill, .Hug, muted)
     }
 }

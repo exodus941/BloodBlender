@@ -117,8 +117,8 @@ priv const LONGEST: u64 = 1500000000
 /// angle in radians, which is shown in degrees.
 @derive(std.Json) pub struct Setting { pub id: str = "", pub label: str = "", pub kind: str = "", pub round: bool = false, pub value: f32 = 0.0, pub low: f32 = 0.0, pub high: f32 = 1.0, pub items: Vec<str> = [] }
 
-/// A simulation: its kind or nothing, what the program is doing for it, and its numbers.
-@derive(std.Json) pub struct Sim { pub kind: str = "", pub doing: str = "", pub sliders: Vec<Setting> = [] }
+/// A simulation: its kind or nothing, what the program is doing for it, what one should know about it, and its numbers.
+@derive(std.Json) pub struct Sim { pub kind: str = "", pub doing: str = "", pub note: str = "", pub sliders: Vec<Setting> = [] }
 
 /// A sound on Blender's timeline: `SOUNDS` has its kind, `frame` is where it lands, and it may have many hits.
 @derive(std.Json) pub struct Sounding { pub name: str = "", pub kind: str = "", pub frame: f32 = 0.0, pub pitch: f32 = 1.0, pub seconds: f32 = 1.0, pub room: f32 = 0.0, pub volume: f32 = 1.0, pub hits: u32 = 1 }

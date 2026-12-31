@@ -31,10 +31,10 @@ from gpu_extras.batch import batch_for_shader
 from mathutils import Matrix, Vector
 
 # After an update the old parts are still in memory. A part that is new has nothing to be read again.
-for _part in ("film", "grip", "sims", "foley", "mist", "ai"):
+for _part in ("film", "grip", "sims", "foley", "mist", "strands", "ai"):
     if f"{__name__}.{_part}" in sys.modules:
         importlib.reload(sys.modules[f"{__name__}.{_part}"])
-from . import ai, film, foley, grip, mist, sims
+from . import ai, film, foley, grip, mist, sims, strands
 
 bl_info = {
     "name": "BloodBlender",
@@ -118,6 +118,7 @@ class Sent:
 
     def __init__(self):
         self.meshes, self.images, self.scene, self.view = {}, {}, None, None
+        self.thin = {}  # Hair that is shown with fewer strands.
         self.mists = {}  # For each volume what decided its look, its file first, and whether there was anything in it.
 
 
@@ -248,6 +249,9 @@ def material(m):
         k = number(n, "Strength", 1.0)
         out["color"], out["ior"] = [0.0, 0.0, 0.0], 1.0
         out["emission"] = [c * k for c in n.inputs["Color"].default_value[:3]]
+        return out
+    if n and n.type in {"BSDF_HAIR_PRINCIPLED", "BSDF_HAIR"}:
+        out["color"], out["roughness"] = strands.colour(n), number(n, "Roughness", 0.4) if n.type == "BSDF_HAIR_PRINCIPLED" else 0.4
         return out
     if n and n.type in MATTE:
         out["ior"] = 1.0
@@ -1072,7 +1076,7 @@ def lead():
 
 def one_way(deps):
     """What the window shows only in a made-up or fixed state, in words for a person."""
-    kinds = {"VOLUME": "volumes", "CURVES": "hair", "GREASEPENCIL": "Grease Pencil", "POINTCLOUD": "point clouds", "LATTICE": None, "ARMATURE": None, "EMPTY": None, "CAMERA": None, "SPEAKER": None}
+    kinds = {"VOLUME": "volumes", "CURVES": None, "GREASEPENCIL": "Grease Pencil", "POINTCLOUD": "point clouds", "LATTICE": None, "ARMATURE": None, "EMPTY": None, "CAMERA": None, "SPEAKER": None}
     missing = sorted({kinds[o.type] for o in bpy.context.view_layer.objects if kinds.get(o.type) and o.visible_get() and not sent.mists.get(mist.key(o), (("",),))[0][0]} | {"fire and smoke" for o in bpy.context.view_layer.objects if o.type == "MESH" and gassy(o) and o.visible_get()})
     out = []
     if baker and (baker.done or baker.wanted):
@@ -1087,6 +1091,8 @@ def one_way(deps):
                                ("the shape of the blur", d.dof.use_dof and (d.dof.aperture_blades or d.dof.aperture_ratio != 1)), ("clipping", d.clip_start > 1)) if on]
         if odd:
             out.append(f"{c.name}: {', '.join(odd)} can be set from here, but only Blender's own render shows it.")
+    for name, each in sent.thin.items():
+        out.append(f"{name}: one strand in {each} is shown here, and thicker. Blender's own render has them all.")
     if any(i.is_instance for i in deps.object_instances):
         out.append("Copies made by collections or nodes can only be moved in Blender.")
     return out
@@ -1144,9 +1150,10 @@ def push():
                 airy.add(mist.key(o))
                 puff(o, inst.matrix_world)
             continue
-        if o.type not in {"MESH", "CURVE", "SURFACE", "FONT", "META"} or helper(o):
+        if o.type not in {"MESH", "CURVE", "SURFACE", "FONT", "META", "CURVES"} or helper(o):
             continue
-        have = baker.find(o)
+        hairy = o.type == "CURVES"
+        have = None if hairy else baker.find(o)
         key = f"b:{have['id']}" if have else mesh_key(o)
         if have:
             used = []
@@ -1159,7 +1166,7 @@ def push():
         else:
             used = [slot(s.material) for s in o.material_slots] or [slot(None)]
         if key not in live and (key not in sent.meshes or key in dirty_meshes):
-            mesh = o.to_mesh()
+            mesh = None if hairy else o.to_mesh()
             own = None
             if have and mesh:
                 loops = np.empty(len(mesh.loops), np.int32)
@@ -1172,8 +1179,14 @@ def push():
                     del baker.done[o.original.name]
                     changed_scene()
                     again = True
-            parts = mesh_bytes(mesh, len(used), own) if mesh else None
-            o.to_mesh_clear()
+            if hairy:
+                parts, each = strands.bytes_of(o)
+                sent.thin.pop(o.original.name, None)
+                if each > 1:
+                    sent.thin[o.original.name] = each
+            else:
+                parts = mesh_bytes(mesh, len(used), own) if mesh else None
+                o.to_mesh_clear()
             if parts is None:
                 continue
             seal = hashlib.blake2b(b"".join(parts), digest_size=16).digest()
@@ -1224,8 +1237,8 @@ def record():
     """Plays the timeline through and sends it: places, glows, and the meshes that bend."""
     scene, deps = bpy.context.scene, bpy.context.evaluated_depsgraph_get()
     was, first, last = scene.frame_current, scene.frame_start, scene.frame_end
-    bends = {mesh_key(o): o for o in scene.objects if o.type == "MESH" and o.visible_get() and not helper(o)
-             and (o.data.shape_keys or any(m.type in BENDERS and m.show_viewport for m in o.modifiers))}
+    bends = {mesh_key(o): o for o in scene.objects if o.type in {"MESH", "CURVES"} and o.visible_get() and not helper(o)
+             and (o.type == "CURVES" or o.data.shape_keys or any(m.type in BENDERS and m.show_viewport for m in o.modifiers))}
     names, mats, places, glows, extras, shapes, corners, ways = None, None, [], [], [], {k: [] for k in bends}, {}, {}
     smooth = set()  # Without a flat face or a sharp edge.
     lamps = [o["name"] for o in json.loads(sent.scene)["lights"]] if sent.scene else []
@@ -1260,6 +1273,13 @@ def record():
                     link.send(MISTS, struct.pack("<I", f - first), data)
             for key, o in bends.items():
                 e = o.evaluated_get(deps)
+                if o.type == "CURVES":
+                    co, tris, _ = strands.tubes(e)
+                    had = corners.setdefault(key, [])
+                    had.append(had[-1] if had and np.array_equal(had[-1], tris) else tris)
+                    smooth.add(o.name)
+                    shapes[key].append(co)
+                    continue
                 m = e.to_mesh()
                 co = np.empty(len(m.vertices) * 3, np.float32)
                 m.vertices.foreach_get("co", co)
