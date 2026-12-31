@@ -195,7 +195,10 @@ pub fn Look.value(s: Look, k: Knob) -> f32 {
 
 /// How large the picture is on the stage, in points: all of it, or as much as its shape allows.
 pub fn Look.picture_size(s: Look) -> (f32, f32) {
-    if s.shape <= 0.0 { (s.wide, s.high) } else if s.wide / s.high > s.shape { (s.high * s.shape, s.high) } else { (s.wide, s.wide / s.shape) }
+    // The picture stands clear of the bars, the drawer and the window's edge. An exported EXE is all picture.
+    let clear = if s.alone { 0.0 } else { PAD * 2.0 }
+    let (wide, high) = (most(s.wide - clear, 1.0), most(s.high - clear, 1.0))
+    if s.shape <= 0.0 { (wide, high) } else if wide / high > s.shape { (high * s.shape, high) } else { (wide, wide / s.shape) }
 }
 
 /// Takes in Blender's list of cameras, and finds the picked one in it again.
@@ -435,7 +438,8 @@ priv fn drawer(s: Look, mut v: ui.View<Msg>) {
     if s.drawer is .Settings {
         let back = v.style(ui.Style { bg: .Some(t.surface) })
         v.col("settings", ui.Box { style: back, w: .Fixed { pt: PANEL }, h: .Fill }) { mut v =>
-            tab_strip(s, mut v)
+            let clear = v.style(ui.Style { pad: ui.Insets { left: PAD, right: PAD, top: PAD } })
+            v.col("tabs", ui.Box { style: clear, w: .Fill }) { mut v => tab_strip(s, mut v) }
             // A tab fits a window of the usual height. Only a smaller one scrolls.
             v.scroll("tab${s.shown_tab()}", ui.Box { style: side, w: .Fill, h: .Fill, gap: 24.0 }) { mut v => settings(s, mut v) }
         }
@@ -484,18 +488,18 @@ priv fn tab_strip(s: Look, mut v: ui.View<Msg>) {
     let t = ui.Theme.dark()
     let tabs: Vec<u64> = []
     for i in 0..TABS.len { if s.has_tab(i) { tabs.push(i) } }
-    let most_ = most_u64((PANEL / (TAB_WIDE + 4.0)).to_u64(), 1)
+    let most_ = most_u64((INNER / (TAB_WIDE + 1.0)).to_u64(), 1)
     let rows = (tabs.len() + most_ - 1) / most_
     let gap: f32 = 1.0
     let high: f32 = 30.0
-    let around = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets { bottom: 1.0 } })
+    let around = v.style(ui.Style { bg: .Some(t.bg), radius: 6.0, clip_children: true, pad: ui.Insets.xy(1.0, 1.0) })
     v.col("rows", ui.Box { style: around, w: .Fill, gap }) { mut v =>
         let at: u64 = 0
         for r in 0..rows {
             // The first rows take what does not divide evenly.
             let n = tabs.len() / rows + if r < tabs.len() % rows { 1 } else { 0 }
             // Whole widths, as a divider that falls between two pixels does not show.
-            let room = PANEL - gap * (n - 1).to_f32()
+            let room = INNER - 2.0 - gap * (n - 1).to_f32()
             let (each, left) = (room.to_u64() / n, room.to_u64() % n)
             v.row("row$r", ui.Box { w: .Fill, gap }) { mut v =>
                 for c in 0..n {
