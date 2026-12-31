@@ -50,7 +50,12 @@ pub fn matrix_shot(m: [f32], half: f32, focus: f32) -> Option<Shot> {
 pub fn Shot.tile(s: Shot, x: f32, y: f32, share: f32, aspect: f32) -> Shot {
     let (dx, dy) = ((x - 0.5) * 2.0 * s.half * aspect, (y - 0.5) * 2.0 * s.half)
     let out = s
-    for i in 0..3u64 { out.ahead[i] = s.ahead[i] + s.right[i] * dx - s.up[i] * dy }
+    // A shifted middle goes the same way.
+    let (dx, dy) = (dx + s.cx, dy - s.cy)
+    if s.flat { for i in 0..3u64 { out.eye[i] = s.eye[i] + s.right[i] * dx - s.up[i] * dy } }
+    else { for i in 0..3u64 { out.ahead[i] = s.ahead[i] + s.right[i] * dx - s.up[i] * dy } }
+    out.cx = 0.0
+    out.cy = 0.0
     out.half = s.half * share
     out
 }
@@ -58,6 +63,17 @@ pub fn Shot.tile(s: Shot, x: f32, y: f32, share: f32, aspect: f32) -> Shot {
 /// Blender's scene camera.
 pub fn Eye.shot(e: Eye, aspect: f32) -> Option<Shot> {
     let half = std.f32.sin(e.fov * 0.5) / std.f32.cos(e.fov * 0.5)
+    if e.high > 0.0 {
+        let k = if e.flat { 1.0 } else { half }
+        // A picture narrower than Blender's keeps all of its width.
+        let fit = if aspect < e.wide * 0.999 { e.wide / aspect } else { 1.0 }
+        let .Some(s) = matrix_shot(e.matrix, e.high * k * fit, e.focus) else { return .None }
+        s.cx = e.cx * k
+        s.cy = e.cy * k
+        s.flat = e.flat
+        if e.fstop > 0.0 && !e.flat { s.lens = e.lens / 1000.0 / e.fstop * 0.5 }
+        return .Some(s)
+    }
     let .Some(s) = matrix_shot(e.matrix, if aspect > 1.0 { half / aspect } else { half }, e.focus) else { return .None }
     // The lens opening is its length over the f-stop, in metres; the radius is half of that.
     if e.fstop > 0.0 { s.lens = e.lens / 1000.0 / e.fstop * 0.5 }
@@ -65,7 +81,14 @@ pub fn Eye.shot(e: Eye, aspect: f32) -> Option<Shot> {
 }
 
 /// Blender's 3D view, which sees twice as wide as a camera with the same lens.
-pub fn Seat.shot(e: Seat, aspect: f32) -> Option<Shot> { matrix_shot(e.matrix, half_height(e.lens * 0.5, aspect), e.distance) }
+pub fn Seat.shot(e: Seat, aspect: f32) -> Option<Shot> {
+    let half = half_height(e.lens * 0.5, aspect)
+    // The red frame in Blender's view, exactly.
+    let half = if e.high > 0.0 { e.high * if aspect < e.wide * 0.999 { e.wide / aspect } else { 1.0 } } else if e.flat { half * e.distance } else { half }
+    let .Some(s) = matrix_shot(e.matrix, half, e.distance) else { return .None }
+    s.flat = e.flat
+    .Some(s)
+}
 
 /// An orbit that starts from another camera's place.
 pub fn orbit_from(s: Shot) -> Orbit {
@@ -136,6 +159,27 @@ test "a camera left as Blender makes it looks straight down" {
     let e = Eye { matrix: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 5.0] }
     let s = e.shot(1.5) ?? Shot {}
     assert s.ahead[2] == -1.0 && s.up[1] == 1.0 && s.right[0] == 1.0 && s.eye[2] == 5.0
+}
+
+test "a shifted camera sees what Blender's frame says" {
+    // 50 mm on 36 by 24, shifted by a tenth of its width to the right.
+    let t: f32 = 0.36
+    let e = Eye { matrix: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 5.0], fov: 2.0 * std.f32.atan2(t, 1.0), high: 1.0 / 1.5, wide: 1.5, cx: 0.2 }
+    let s = e.shot(1.5) ?? Shot {}
+    assert (s.half - 0.24).abs() < 0.0001 && (s.cx - 0.072).abs() < 0.0001
+    let p = Pane { shot: s, wide: 1500.0, high: 1000.0 }
+    // Straight ahead is now left of the middle, by a tenth of the width.
+    let (x, y) = p.see([0.0, 0.0, 0.0]) ?? (0.0, 0.0)
+    assert (x - 600.0).abs() < 0.1 && (y - 500.0).abs() < 0.1
+}
+
+test "an orthographic view shows things as large at any distance" {
+    let e = Eye { matrix: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 5.0], high: 2.0, wide: 1.5, flat: true }
+    let p = Pane { shot: e.shot(1.5) ?? Shot {}, wide: 1500.0, high: 1000.0 }
+    for z in [0.0f32, -20.0] {
+        let (x, y) = p.see([1.0, 1.0, z]) ?? (0.0, 0.0)
+        assert (x - 1000.0).abs() < 0.1 && (y - 250.0).abs() < 0.1
+    }
 }
 
 test "a floor does not push the camera back" {

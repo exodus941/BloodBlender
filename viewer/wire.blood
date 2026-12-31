@@ -18,6 +18,18 @@ pub const SOUND: u32 = 9
 /// Asks Blender for its timeline, and for the scene as it stands.
 pub const RECORD: u32 = 22
 pub const AGAIN: u32 = 23
+/// What the window asks Blender to change: a place, what is selected, who leads, and a step in its history.
+pub const EDIT: u32 = 24
+pub const PICK: u32 = 25
+pub const MASTER: u32 = 26
+pub const UNDO: u32 = 27
+pub const REDO: u32 = 28
+/// Makes, uses or sets a camera, and turns Blender's 3D view.
+pub const CAMERA: u32 = 29
+pub const LOOK: u32 = 30
+/// The picture shown now, which Blender asks for with `WANT` when an AI wants to see it.
+pub const PICTURE: u32 = 31
+pub const WANT: u32 = 10
 /// `BB01`, the kind, the length.
 pub const HEAD: u64 = 12
 /// Numbers for each corner of a triangle: position, normal, uv.
@@ -35,7 +47,12 @@ priv const LONGEST: u64 = 1500000000
     /// Three rows of four.
     pub matrix: Vec<f32> = []
     pub materials: Vec<u32> = []
+    /// Whether it can be moved: a copy that a collection or nodes made cannot.
+    pub free: bool = true
 }
+
+/// `done` ends a drag, which is one step of undo in Blender.
+@derive(std.Json) pub struct Edit { pub serial: u32 = 0, pub name: str = "", pub matrix: Vec<f32> = [], pub tool: u32 = 0, pub done: bool = false }
 
 @derive(std.Json) pub struct Material {
     pub name: str = ""
@@ -81,10 +98,29 @@ priv const LONGEST: u64 = 1500000000
     pub focus: f32 = 5.0
     pub fstop: f32 = 0.0
     pub lens: f32 = 50.0
+    /// Blender's frame: half its height and where its middle is, in parts of half the lens' angle, and its width for
+    /// its height. A `flat` one is orthographic, and in metres.
+    pub high: f32 = 0.0
+    pub wide: f32 = 1.0
+    pub cx: f32 = 0.0
+    pub cy: f32 = 0.0
+    pub flat: bool = false
 }
+
+/// `what` is `add`, `use` or `set`. A new camera's lens comes in `value`.
+@derive(std.Json) pub struct Order { pub what: str = "", pub name: str = "", pub matrix: Vec<f32> = [], pub id: str = "", pub value: f32 = 0.0 }
+
+/// One of Blender's settings: `FLOAT`, `INT`, `BOOLEAN`, or `ENUM` with its choices.
+@derive(std.Json) pub struct Setting { pub id: str = "", pub label: str = "", pub kind: str = "", pub value: f32 = 0.0, pub low: f32 = 0.0, pub high: f32 = 1.0, pub items: Vec<str> = [] }
 
 @derive(std.Json) pub struct Scene {
     pub name: str = ""
+    /// The last change of the window's that is in this scene, what Blender has selected, something it has to say, and
+    /// what reaches the window only one way.
+    pub edit: u32 = 0
+    pub picked: str = ""
+    pub word: str = ""
+    pub one_way: Vec<str> = []
     pub objects: Vec<Thing> = []
     pub materials: Vec<Material> = []
     pub lights: Vec<Light> = []
@@ -92,11 +128,19 @@ priv const LONGEST: u64 = 1500000000
     /// Every camera in Blender's file, and the name of the one in use there.
     pub cameras: Vec<Eye> = []
     pub active: str = ""
+    /// The AI that is linked by its name, what it is doing, and what the camera in use focuses on.
+    pub ai: str = ""
+    pub doing: str = ""
+    pub focus: str = ""
+    /// All the settings of the camera in use.
+    pub settings: Vec<Setting> = []
+    /// Width, height and percentage, as Blender has them set.
+    pub size: Vec<u32> = []
     /// The size Blender renders at.
     pub output: Vec<u32> = []
 }
 
-@derive(std.Json) pub struct Seat { pub matrix: Vec<f32> = [], pub lens: f32 = 50.0, pub distance: f32 = 5.0 }
+@derive(std.Json) pub struct Seat { pub matrix: Vec<f32> = [], pub lens: f32 = 50.0, pub distance: f32 = 5.0, pub through: bool = false, pub flat: bool = false, pub high: f32 = 0.0, pub wide: f32 = 0.0 }
 
 // ── What the window keeps ───────────────────────────────────────────────────
 
@@ -133,6 +177,8 @@ pub struct Stage {
     pub scene: Scene = Scene {}
     pub meshes: Vec<Mesh> = []
     pub pictures: Vec<Picture> = []
+    /// How often a picture was asked for.
+    pub wanted: u64 = 0
     /// For videos. An EXE does not play it, so `record` leaves it out.
     pub sound: Vec<u8> = []
     /// Goes up when a material or a picture is another one.
@@ -254,6 +300,8 @@ pub fn Stage.take(mut s: Stage, kind: u32, b: [u8]) fails { Bad } {
             if i < s.meshes.len() { s.meshes[i] = move last }
             s.shapes += 1
         }
+    } else if kind == WANT {
+        s.wanted += 1
     } else if kind == SOUND {
         s.sound = b.to_vec()
     } else if kind == MOTION {

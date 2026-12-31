@@ -1,0 +1,419 @@
+/// Taking hold of things in the preview: which one is under the mouse, the handles on it, and where a drag puts it.
+/// Handles are red, green and blue for X, Y and Z, as in Blender.
+namespace bloodblender
+
+/// What the handles do.
+pub const MOVE: u32 = 0
+pub const ROTATE: u32 = 1
+pub const SCALE: u32 = 2
+/// Handles 1 to 3 are the axes. This one is the middle: along the picture, round the line of sight, or evenly.
+pub const FREE: u32 = 4
+
+/// How long an axis is on the screen, and how near a press has to be, in points.
+priv const REACH: f32 = 88.0
+priv const TOUCH: f32 = 9.0
+/// Pieces of a ring.
+priv const RING: u64 = 48
+
+/// A picture as it lies on the stage: from which camera, how large, and where its corner is.
+@derive(Copy)
+pub struct Pane { pub shot: Shot, pub wide: f32, pub high: f32, pub x: f32 = 0.0, pub y: f32 = 0.0 }
+
+priv fn less(a: [f32; 3], b: [f32; 3]) -> [f32; 3] { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
+priv fn along(a: [f32; 3], d: [f32; 3], t: f32) -> [f32; 3] { [a[0] + d[0] * t, a[1] + d[1] * t, a[2] + d[2] * t] }
+priv fn across(a: [f32; 3], b: [f32; 3]) -> [f32; 3] { [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]] }
+priv fn unit(a: [f32; 3]) -> [f32; 3] {
+    let n = most(std.f32.sqrt(dot3(a, a)), 1.0e-20)
+    [a[0] / n, a[1] / n, a[2] / n]
+}
+priv fn place_of(m: [f32; 12]) -> [f32; 3] { [m[3], m[7], m[11]] }
+
+/// Where a point is on the stage, unless it is behind the camera.
+pub fn Pane.see(p: Pane, at: [f32; 3]) -> Option<(f32, f32)> {
+    let v = less(at, p.shot.eye)
+    let z = dot3(v, p.shot.ahead)
+    if z < 0.0001 { return .None }
+    let (k, w) = (p.high * 0.5 / p.shot.half, if p.shot.flat { 1.0 } else { z })
+    .Some((p.x + p.wide * 0.5 + (dot3(v, p.shot.right) / w - p.shot.cx) * k, p.y + p.high * 0.5 - (dot3(v, p.shot.up) / w - p.shot.cy) * k))
+}
+
+/// Which way a place on the stage looks.
+pub fn Pane.ray(p: Pane, x: f32, y: f32) -> [f32; 3] {
+    if p.shot.flat { return unit(p.shot.ahead) }
+    let k = p.shot.half * 2.0 / p.high
+    let (a, b) = ((x - p.x - p.wide * 0.5) * k + p.shot.cx, (p.y + p.high * 0.5 - y) * k + p.shot.cy)
+    let out: [f32; 3] = [0.0; 3]
+    for i in 0..3u64 { out[i] = p.shot.ahead[i] + p.shot.right[i] * a + p.shot.up[i] * b }
+    unit(out)
+}
+
+/// Where that way starts: at the eye, or anywhere on the picture if it is orthographic.
+pub fn Pane.start(p: Pane, x: f32, y: f32) -> [f32; 3] {
+    if !p.shot.flat { return p.shot.eye }
+    let k = p.shot.half * 2.0 / p.high
+    along(along(p.shot.eye, p.shot.right, (x - p.x - p.wide * 0.5) * k + p.shot.cx), p.shot.up, (p.y + p.high * 0.5 - y) * k + p.shot.cy)
+}
+
+/// How long a handle at `at` is in the scene, so that it is always the same length on the screen.
+priv fn Pane.reach(p: Pane, at: [f32; 3]) -> f32 { if p.shot.flat { 1.0 } else { most(dot3(less(at, p.shot.eye), p.shot.ahead), 0.0001) } * p.shot.half * 2.0 / p.high * REACH }
+
+/// The way axis `i` points: the world's, or for scaling the thing's own.
+priv fn axis_of(m: [f32; 12], tool: u32, i: u64) -> [f32; 3] {
+    if tool == SCALE { return unit([m[i], m[i + 4], m[i + 8]]) }
+    let out: [f32; 3] = [0.0; 3]
+    out[i] = 1.0
+    out
+}
+
+/// Two ways that are square to `n` and to each other.
+priv fn beside(n: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+    let a = unit(across(n, if n[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] }))
+    (a, across(n, a))
+}
+
+/// The points of a ring, and whether each is on the near side.
+priv fn Pane.ring(p: Pane, at: [f32; 3], n: [f32; 3], r: f32) -> Vec<(f32, f32, bool)> {
+    let (a, b) = beside(n)
+    let out: Vec<(f32, f32, bool)> = []
+    for i in 0..RING + 1 {
+        let t = i.to_f32() / RING.to_f32() * 2.0 * PI
+        let way = along([a[0] * std.f32.cos(t), a[1] * std.f32.cos(t), a[2] * std.f32.cos(t)], b, std.f32.sin(t))
+        let q = along(at, way, r)
+        if p.see(q) is .Some((x, y)) { out.push((x, y, dot3(way, less(p.shot.eye, at)) > -0.02 * r)) }
+    }
+    out
+}
+
+/// How far a point is from a line on the screen.
+priv fn off_line(x: f32, y: f32, a: (f32, f32), b: (f32, f32)) -> f32 {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1)
+    let n = dx * dx + dy * dy
+    let t = if n > 0.0 { most(0.0, least(1.0, ((x - a.0) * dx + (y - a.1) * dy) / n)) } else { 0.0 }
+    let (ex, ey) = (x - a.0 - dx * t, y - a.1 - dy * t)
+    std.f32.sqrt(ex * ex + ey * ey)
+}
+
+/// Which handle of a thing at `m` lies under the mouse, or 0.
+pub fn Pane.touched(p: Pane, m: [f32; 12], tool: u32, x: f32, y: f32) -> u32 {
+    let at = place_of(m)
+    let .Some(mid) = p.see(at) else { return 0u32 }
+    let r = p.reach(at)
+    if tool != ROTATE && off_line(x, y, mid, mid) < TOUCH + 3.0 { return FREE }
+    let (best, near): (u32, f32) = (0, TOUCH)
+    for i in 0..3u64 {
+        let n = axis_of(m, tool, i)
+        if tool == ROTATE {
+            let points = p.ring(at, n, r)
+            for k in 1..points.len() {
+                if !points[k].2 { continue }
+                let d = off_line(x, y, (points[k - 1].0, points[k - 1].1), (points[k].0, points[k].1))
+                if d < near { near = d; best = i.to_u32() + 1 }
+            }
+        } else if p.see(along(at, n, r)) is .Some(end) {
+            // Seen end on, an axis is a dot that cannot be drawn along.
+            if off_line(end.0, end.1, mid, mid) < 12.0 { continue }
+            let d = off_line(x, y, mid, end)
+            if d < near { near = d; best = i.to_u32() + 1 }
+        }
+    }
+    if best == 0u32 && tool == ROTATE && (off_line(x, y, mid, mid) - REACH * 1.18).abs() < TOUCH { return FREE }
+    best
+}
+
+/// How far along a line from `at` the mouse is: where the line comes nearest to what the mouse points at.
+priv fn Pane.reached(p: Pane, at: [f32; 3], n: [f32; 3], x: f32, y: f32) -> f32 {
+    let d = p.ray(x, y)
+    let w = less(at, p.start(x, y))
+    let b = dot3(n, d)
+    let k = 1.0 - b * b
+    if k < 0.0004 { return 0.0 }
+    (b * dot3(d, w) - dot3(n, w)) / k
+}
+
+/// Where the mouse points at on the plane through `at` that `n` stands on.
+priv fn Pane.on_plane(p: Pane, at: [f32; 3], n: [f32; 3], x: f32, y: f32) -> Option<[f32; 3]> {
+    let d = p.ray(x, y)
+    let k = dot3(d, n)
+    if k.abs() < 0.0001 { return .None }
+    let from = p.start(x, y)
+    let t = dot3(less(at, from), n) / k
+    if t <= 0.0 { .None } else { .Some(along(from, d, t)) }
+}
+
+/// `m` turned round its own place.
+priv fn turned(m: [f32; 12], n: [f32; 3], angle: f32) -> [f32; 12] {
+    let (c, s) = (std.f32.cos(angle), std.f32.sin(angle))
+    let out = m
+    for k in 0..3u64 {
+        let v: [f32; 3] = [m[k], m[k + 4], m[k + 8]]
+        let (w, d) = (across(n, v), dot3(n, v) * (1.0 - c))
+        for i in 0..3u64 { out[i * 4 + k] = v[i] * c + w[i] * s + n[i] * d }
+    }
+    out
+}
+
+/// Where a drag from `from` to `to` puts a thing that stood at `m`. `steps` moves it in round numbers.
+pub fn Pane.dragged(p: Pane, m: [f32; 12], tool: u32, grip: u32, from: (f32, f32), to: (f32, f32), steps: bool) -> [f32; 12] {
+    let at = place_of(m)
+    let out = m
+    if grip == 0u32 { return out }
+    let i = if grip == FREE { 0 } else { grip.to_u64() - 1 }
+    if tool == MOVE {
+        let by: [f32; 3] = [0.0; 3]
+        if grip == FREE {
+            if p.on_plane(at, p.shot.ahead, from.0, from.1) is .Some(a) { if p.on_plane(at, p.shot.ahead, to.0, to.1) is .Some(b) { by = less(b, a) } }
+        } else {
+            let n = axis_of(m, tool, i)
+            by = along([0.0; 3], n, p.reached(at, n, to.0, to.1) - p.reached(at, n, from.0, from.1))
+        }
+        for k in 0..3u64 { out[k * 4 + 3] += if steps { std.f32.round(by[k] * 10.0) / 10.0 } else { by[k] } }
+        return out
+    }
+    let mid = p.see(at) ?? from
+    if tool == ROTATE {
+        let n = if grip == FREE { [-p.shot.ahead[0], -p.shot.ahead[1], -p.shot.ahead[2]] } else { axis_of(m, tool, i) }
+        // Round the middle on the screen. That is the same turn whichever way the ring lies, and holds where the
+        // ring is seen from its edge.
+        let toward = dot3(n, less(p.shot.eye, at)) >= 0.0
+        let edge = dot3(n, unit(less(p.shot.eye, at))).abs() < 0.2
+        let angle = if edge {
+            // An edge on ring is a line: along it is round it.
+            let way = across(n, less(p.shot.eye, at))
+            let (ex, ey) = (dot3(way, p.shot.right), -dot3(way, p.shot.up))
+            let size = most(std.f32.sqrt(ex * ex + ey * ey), 1.0e-20)
+            ((to.0 - from.0) * ex + (to.1 - from.1) * ey) / size / REACH
+        } else {
+            let a = std.f32.atan2(mid.1 - from.1, from.0 - mid.0)
+            let b = std.f32.atan2(mid.1 - to.1, to.0 - mid.0)
+            if toward { b - a } else { a - b }
+        }
+        let step: f32 = PI / 36.0
+        return turned(m, n, if steps { std.f32.round(angle / step) * step } else { angle })
+    }
+    let k = if grip == FREE { 1.0 + ((to.0 - from.0) - (to.1 - from.1)) / REACH } else {
+        let n = axis_of(m, tool, i)
+        let a = p.reached(at, n, from.0, from.1)
+        if a.abs() < 1.0e-9 { 1.0 } else { p.reached(at, n, to.0, to.1) / a }
+    }
+    let k = most(if steps { std.f32.round(k * 10.0) / 10.0 } else { k }, 0.01)
+    for c in 0..3u64 { if grip == FREE || c == i { for r in 0..3u64 { out[r * 4 + c] = m[r * 4 + c] * k } } }
+    out
+}
+
+priv fn pt(a: (f32, f32)) -> ui.canvas.Pt { ui.canvas.Pt { x: a.0, y: a.1 } }
+
+/// `m` swung round a point.
+priv fn swung(m: [f32; 12], at: [f32; 3], n: [f32; 3], angle: f32) -> [f32; 12] {
+    let out = turned(m, n, angle)
+    let v = less(place_of(m), at)
+    let (c, s) = (std.f32.cos(angle), std.f32.sin(angle))
+    let (w, d) = (across(n, v), dot3(n, v) * (1.0 - c))
+    for i in 0..3u64 { out[i * 4 + 3] = at[i] + v[i] * c + w[i] * s + n[i] * d }
+    out
+}
+
+/// A camera at `m` after a drag of `dx` and `dy` points: round what is `depth` ahead of it, as the free view turns.
+/// It keeps any tilt it has.
+pub fn wheeled(m: [f32; 12], depth: f32, dx: f32, dy: f32) -> [f32; 12] {
+    let ahead = unit([-m[2], -m[6], -m[10]])
+    let at = along(place_of(m), ahead, depth)
+    let out = swung(m, at, [0.0, 0.0, 1.0], -dx * 0.008)
+    let next = swung(out, at, unit([out[0], out[4], out[8]]), -dy * 0.008)
+    // Not over the top.
+    if next[10].abs() > 0.9998 { out } else { next }
+}
+
+/// The same camera moved along the picture and into it, by lengths in the scene.
+pub fn wheeled_by(m: [f32; 12], right: f32, up: f32, ahead: f32) -> [f32; 12] {
+    let out = m
+    let (r, u, a) = (unit([m[0], m[4], m[8]]), unit([m[1], m[5], m[9]]), unit([-m[2], -m[6], -m[10]]))
+    for k in 0..3u64 { out[k * 4 + 3] += r[k] * right + u[k] * up + a[k] * ahead }
+    out
+}
+
+/// The place of a camera that sees this.
+pub fn Shot.matrix(s: Shot) -> [f32; 12] {
+    let out: [f32; 12] = [0.0; 12]
+    for k in 0..3u64 { out[k * 4] = s.right[k]; out[k * 4 + 1] = s.up[k]; out[k * 4 + 2] = -s.ahead[k]; out[k * 4 + 3] = s.eye[k] }
+    out
+}
+
+/// Draws the handles, with the one in `grip` lit.
+pub fn Pane.handles(p: Pane, m: [f32; 12], tool: u32, grip: u32, mut c: ui.canvas.Ctx) {
+    let at = place_of(m)
+    let .Some(mid) = p.see(at) else { return }
+    let r = p.reach(at)
+    let lit = ui.Color.from_rgb(0xffffffu32, 1.0)
+    let inks = [ui.Color.from_rgb(0xff3352u32, 1.0), ui.Color.from_rgb(0x8bdc00u32, 1.0), ui.Color.from_rgb(0x2890ffu32, 1.0)]
+    for i in 0..3u64 {
+        let ink = if grip == i.to_u32() + 1 { lit } else { inks[i] }
+        let st = ui.canvas.StrokeStyle { width: 2.0, ink, caps: ui.CAP_ROUND }
+        let n = axis_of(m, tool, i)
+        if tool == ROTATE {
+            let points = p.ring(at, n, r)
+            for k in 1..points.len() { if points[k].2 { c.line(pt((points[k - 1].0, points[k - 1].1)), pt((points[k].0, points[k].1)), st) } }
+            continue
+        }
+        let .Some(end) = p.see(along(at, n, r)) else { continue }
+        let (dx, dy) = (end.0 - mid.0, end.1 - mid.1)
+        let long = std.f32.sqrt(dx * dx + dy * dy)
+        if long < 12.0 { continue }
+        c.line(pt(mid), pt(end), st)
+        let (ux, uy) = (dx / long, dy / long)
+        if tool == MOVE {
+            c.tri_solid(pt((end.0 + ux * 12.0, end.1 + uy * 12.0)), pt((end.0 - uy * 5.0, end.1 + ux * 5.0)), pt((end.0 + uy * 5.0, end.1 - ux * 5.0)), ink, 0u32)
+        } else { c.line(pt((end.0 - ux * 4.0, end.1 - uy * 4.0)), pt((end.0 + ux * 4.0, end.1 + uy * 4.0)), ui.canvas.StrokeStyle { width: 9.0, ink }) }
+    }
+    let ink = if grip == FREE { lit } else { ui.Color.from_rgb(0xe4e4e7u32, 1.0) }
+    c.arc(pt(mid), if tool == ROTATE { REACH * 1.18 } else { 7.0 }, 0.0, 2.0 * PI, ui.canvas.StrokeStyle { width: 2.0, ink })
+}
+
+/// The nearest thing under a place on the stage.
+pub fn Stage.under(s: Stage, p: Pane, x: f32, y: f32) -> Option<str> {
+    let (d, from) = (p.ray(x, y), p.start(x, y))
+    let (best, name): (f32, Option<u64>) = (1.0e30, .None)
+    let still = [1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+    for i in 0..s.scene.objects.len() {
+        if s.scene.objects[i].matrix.len() != 12 { continue }
+        let .Some(at) = s.mesh(s.scene.objects[i].mesh) else { continue }
+        // In the thing's own space, where its triangles are. The way keeps its length, so distances still compare.
+        let back = way_back(still, s.scene.objects[i].matrix)
+        let (o, w): ([f32; 3], [f32; 3]) = ([0.0; 3], [0.0; 3])
+        for r in 0..3u64 { for k in 0..3u64 { o[r] += back[r * 4 + k] * from[k]; w[r] += back[r * 4 + k] * d[k] }; o[r] += back[r * 4 + 3] }
+        if !crosses(s.meshes[at].lo, s.meshes[at].hi, o, w, best) { continue }
+        for t in 0..s.meshes[at].slots.len() {
+            let far = meets(s.meshes[at].corners, t * 3 * CORNER, o, w)
+            if far > 0.0 && far < best { best = far; name = .Some(i) }
+        }
+    }
+    if name is .Some(i) { .Some(s.scene.objects[i].name.clone()) } else { .None }
+}
+
+/// Whether a ray goes through a box before `far`.
+priv fn crosses(lo: [f32; 3], hi: [f32; 3], o: [f32; 3], d: [f32; 3], far: f32) -> bool {
+    let (a, b): (f32, f32) = (0.0, far)
+    for k in 0..3u64 {
+        if d[k].abs() < 1.0e-20 { if o[k] < lo[k] || o[k] > hi[k] { return false }; continue }
+        let (x, y) = ((lo[k] - o[k]) / d[k], (hi[k] - o[k]) / d[k])
+        a = most(a, least(x, y))
+        b = least(b, most(x, y))
+    }
+    // A flat thing has a box without depth.
+    a <= b * 1.00001 + 1.0e-9
+}
+
+/// How far along a ray it meets a triangle, or -1.
+priv fn meets(c: Vec<f32>, i: u64, o: [f32; 3], d: [f32; 3]) -> f32 {
+    let a: [f32; 3] = [c[i], c[i + 1], c[i + 2]]
+    let e: [f32; 3] = [c[i + CORNER] - a[0], c[i + CORNER + 1] - a[1], c[i + CORNER + 2] - a[2]]
+    let f: [f32; 3] = [c[i + 2 * CORNER] - a[0], c[i + 2 * CORNER + 1] - a[1], c[i + 2 * CORNER + 2] - a[2]]
+    let h = across(d, f)
+    let k = dot3(e, h)
+    if k.abs() < 1.0e-20 { return -1.0 }
+    let s = less(o, a)
+    let u = dot3(s, h) / k
+    if u < 0.0 || u > 1.0 { return -1.0 }
+    let q = across(s, e)
+    let v = dot3(d, q) / k
+    if v < 0.0 || u + v > 1.0 { return -1.0 }
+    dot3(f, q) / k
+}
+
+/// Where a thing, a lamp or a camera of that name stands, if it may be moved.
+pub fn Stage.standing(s: Stage, name: str) -> Option<[f32; 12]> {
+    let found: Option<[f32; 12]> = .None
+    for o in s.scene.objects { if o.name == name && o.free && o.matrix.len() == 12 { found = .Some(twelve(o.matrix)) } }
+    for o in s.scene.lights { if o.name == name && o.matrix.len() == 12 { found = .Some(twelve(o.matrix)) } }
+    for o in s.scene.cameras { if o.name == name && o.matrix.len() == 12 { found = .Some(twelve(o.matrix)) } }
+    found
+}
+
+pub fn twelve(v: Vec<f32>) -> [f32; 12] {
+    let out: [f32; 12] = [0.0; 12]
+    for i in 0..12u64 { out[i] = v[i] }
+    out
+}
+
+/// Puts it somewhere else.
+pub fn Stage.put(mut s: Stage, name: str, m: [f32; 12]) {
+    let list: Vec<f32> = []
+    for x in m { list.push(x) }
+    for i in 0..s.scene.objects.len() { if s.scene.objects[i].name == name { s.scene.objects[i].matrix = list.clone() } }
+    for i in 0..s.scene.lights.len() { if s.scene.lights[i].name == name { s.scene.lights[i].matrix = list.clone() } }
+    for i in 0..s.scene.cameras.len() { if s.scene.cameras[i].name == name { s.scene.cameras[i].matrix = list.clone() } }
+    s.places += 1
+}
+
+priv fn test_pane() -> Pane { Pane { shot: Orbit { at: [0.0, 0.0, 0.0], turn: 0.5, high: 0.4, far: 10.0 }.shot(50.0, 1.5), wide: 900.0, high: 600.0, x: 20.0, y: 10.0 } }
+priv const HERE: [f32; 12] = [1.0, 0.0, 0.0, 0.5, 0.0, 1.0, 0.0, 0.2, 0.0, 0.0, 1.0, 0.3]
+
+test "the stage shows a point where its ray goes" {
+    let p = test_pane()
+    let (x, y) = p.see([0.5, 0.2, 0.3]) ?? (0.0, 0.0)
+    let d = p.ray(x, y)
+    let w = unit(less([0.5, 0.2, 0.3], p.shot.eye))
+    for k in 0..3u64 { assert (d[k] - w[k]).abs() < 0.0001 }
+}
+
+test "a thing pulled along an axis follows the mouse, on that axis alone" {
+    let p = test_pane()
+    for i in 0..3u64 {
+        let goal = place_of(HERE)
+        goal[i] += 0.7
+        let from = p.see(place_of(HERE)) ?? (0.0, 0.0)
+        let to = p.see(goal) ?? (0.0, 0.0)
+        let m = p.dragged(HERE, MOVE, i.to_u32() + 1, from, to, false)
+        for k in 0..3u64 { assert (m[k * 4 + 3] - goal[k]).abs() < 0.001 }
+    }
+}
+
+test "a handle is found under the mouse, and nothing where there is none" {
+    let p = test_pane()
+    let r = p.reach(place_of(HERE))
+    for i in 0..3u64 {
+        let (x, y) = p.see(along(place_of(HERE), axis_of(HERE, MOVE, i), r * 0.8)) ?? (0.0, 0.0)
+        assert p.touched(HERE, MOVE, x, y) == i.to_u32() + 1
+    }
+    let (x, y) = p.see(place_of(HERE)) ?? (0.0, 0.0)
+    assert p.touched(HERE, MOVE, x, y) == FREE && p.touched(HERE, MOVE, x + 300.0, y) == 0u32
+}
+
+test "a quarter turn on a ring is a quarter turn of the thing" {
+    // From straight above, X on the screen is X in the scene, and Z points at the eye.
+    let p = Pane { shot: Shot { eye: [0.5, 0.2, 9.0], right: [1.0, 0.0, 0.0], up: [0.0, 1.0, 0.0], ahead: [0.0, 0.0, -1.0] }, wide: 600.0, high: 600.0 }
+    let m = p.dragged(HERE, ROTATE, 3u32, (388.0, 300.0), (300.0, 212.0), false)
+    // X now points along Y, and it stands where it stood.
+    assert m[0].abs() < 0.001 && (m[4] - 1.0).abs() < 0.001 && (m[3] - 0.5).abs() < 0.001 && (m[7] - 0.2).abs() < 0.001
+}
+
+test "a camera turns round what it looks at, as the free view does" {
+    let a = Orbit { at: [1.0, 2.0, 0.5], turn: 0.7, high: 0.4, far: 6.0 }
+    let b = Orbit { turn: 0.7 - 50.0 * 0.008, high: 0.4 + 20.0 * 0.008, ..a }
+    let (m, goal) = (wheeled(a.shot(50.0, 1.6).matrix(), 6.0, 50.0, 20.0), b.shot(50.0, 1.6).matrix())
+    for i in 0..12u64 { assert (m[i] - goal[i]).abs() < 0.001 }
+}
+
+test "scaling one axis leaves the others" {
+    let p = test_pane()
+    let r = p.reach(place_of(HERE))
+    let from = p.see(along(place_of(HERE), [1.0, 0.0, 0.0], r)) ?? (0.0, 0.0)
+    let to = p.see(along(place_of(HERE), [1.0, 0.0, 0.0], r * 2.0)) ?? (0.0, 0.0)
+    let m = p.dragged(HERE, SCALE, 1u32, from, to, false)
+    assert (m[0] - 2.0).abs() < 0.01 && m[5] == 1.0 && m[10] == 1.0
+}
+
+test "a click finds the nearest thing, wherever it stands" {
+    let s = Stage {}
+    let corners: Vec<f32> = []
+    for p in [[-1.0f32, 0.0, -1.0], [1.0f32, 0.0, -1.0], [0.0f32, 0.0, 1.0]] { for x in p { corners.push(x) }; for _ in 3..CORNER { corners.push(0.0) } }
+    let m = Mesh { name: "m", slots: [0u32], corners }
+    m.measure()
+    s.meshes.push(move m)
+    s.scene.objects.push(Thing { name: "far", mesh: "m", matrix: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 5.0, 0.0, 0.0, 1.0, 0.0] })
+    s.scene.objects.push(Thing { name: "near", mesh: "m", matrix: [0.5, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 2.0, 0.0, 0.0, 0.5, 0.0] })
+    let p = Pane { shot: Shot { eye: [0.0, -5.0, 0.0] }, wide: 600.0, high: 600.0 }
+    assert (s.under(p, 300.0, 300.0) ?? "") == "near"
+    // Past the small one's edge the other shows.
+    let (x, y) = p.see([0.0, 5.0, 0.8]) ?? (0.0, 0.0)
+    assert (s.under(p, x, y) ?? "") == "far" && s.under(p, 5.0, 5.0) is .None
+}

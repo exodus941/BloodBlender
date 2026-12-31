@@ -16,6 +16,23 @@ Plasticity: connect its own bridge to Blender. Its meshes then arrive here too.
 | Settings, Quality | How large it draws before it enlarges the picture: half, two thirds, or all |
 | Settings, Upscaler | How it enlarges: AMD's FSR 3, or its own way. An EXE keeps the choice |
 
+| Click a thing, drag its handles | Moves, rotates or scales it in Blender too. G, R, S and Ctrl Z work as in Blender |
+| Blender / Both / BloodBlender | Who leads. The other one follows |
+| Settings, Look through | Free is this window's own view. 3D view and Camera are shared: a drag turns or moves them in Blender |
+| Settings, Frame | The picture's size and shape, in Blender too. Blender's view marks the frame in red |
+
+A scene without lights gets a studio when the window links: a real sun and world in Blender, which says so.
+There is one history, Blender's: undo in either window is the same undo.
+
+## AI
+
+While the add-on is on, an AI on this computer can link over MCP:
+
+    claude mcp add --transport http bloodblender http://127.0.0.1:9798/mcp
+
+It builds with Blender's own objects, modifiers, nodes and keyframes. It cannot run code or open files. Each change is
+one step of undo. What you changed by hand stays, unless you ask for it. The window names the AI that is linked.
+
 | Export | Gives |
 |---|---|
 | Picture | A PNG of what is shown, 16 bits a colour, in Blender's size or up to 8K |
@@ -40,9 +57,10 @@ An EXE enlarges a smaller picture and draws pictures in between by itself, as mu
 
 ## Build
 
-LLVM and Blood 0.0.27 on PATH, then:
+LLVM and Blood 0.0.28 on PATH, then:
 
     blood build bloodblender.main --release -o BloodBlender.exe
+    python viewer\icon\stamp.py BloodBlender.exe
     BloodBlender.exe --windowed blender\bloodblender\BloodBlender.exe
 
 Then zip `blender\bloodblender` for the add-on.
@@ -51,6 +69,6 @@ Then zip `blender\bloodblender` for the add-on.
 
 AGPL-3.0, see `LICENSE`. An exported EXE contains this program, so it is under the AGPL too. Your models are not.
 
-`vendor/bgpu` is bgpu at e347f0c (MIT), with the change in its `CHANGES.md`. Icons are Tabler (MIT).
+`vendor/bgpu` is bgpu at e347f0c (MIT), with the change in its `CHANGES.md`. Icons are Tabler (MIT). The letters of the red frame are Five-Pixel-Font (public domain).
 `viewer/fsr_shaders.blood` is AMD's FSR 3.1 upscaler (MIT, `vendor/fsr3/LICENSE.txt`), made from FidelityFX SDK v1.1.4
 by `vendor/fsr3/build.py`.

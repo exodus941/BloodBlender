@@ -15,6 +15,11 @@ pub struct Shot {
     pub focus: f32 = 5.0
     /// Radius of the lens in metres; 0 keeps everything sharp.
     pub lens: f32 = 0.0
+    /// How far the picture's middle is from straight ahead, one metre away.
+    pub cx: f32 = 0.0
+    pub cy: f32 = 0.0
+    /// Orthographic: `half`, `cx` and `cy` are then the same at any distance.
+    pub flat: bool = false
 }
 
 /// What the settings panel changes in the light itself. Any change starts the picture again.
@@ -211,7 +216,7 @@ pub fn Tracer.new(d: bgpu.Device) -> Tracer needs { Card, std.Unsafe } {
         carry: d.create_compute_pipeline(label: "carry", module: carry, entry_point: "carry")
         blur: d.create_compute_pipeline(label: "smooth", module: blur, entry_point: "smooth_pass")
         finish: d.create_compute_pipeline(label: "finish", module: finish, entry_point: "finish")
-        frame: d.create_buffer(size: 224, usage: small)
+        frame: d.create_buffer(size: 240, usage: small)
         steps
         ending: d.create_buffer(size: 48, usage: small)
         carrying: d.create_buffer(size: 32, usage: small)
@@ -684,7 +689,8 @@ pub fn Tracer.draw(mut t: Tracer, d: bgpu.Device, s: Stage, shot: Shot, light: L
     let fresh = changed || larger
     let was = t.shot
     let ratio = wide.to_f32() / take.out_wide.to_f32()
-    let amd = take.fsr && larger && wide >= FSR_LEAST && high >= FSR_LEAST && t.fsr.len() > 0 && t.fsr[0].ready()
+    // FSR reads depth as a lens sees it, which an orthographic view has none of.
+    let amd = take.fsr && !shot.flat && larger && wide >= FSR_LEAST && high >= FSR_LEAST && t.fsr.len() > 0 && t.fsr[0].ready()
     let round = if amd { fsr_shifts(wide, take.out_wide) } else { 32 }
     let shift: [f32; 2] = if larger { [spread(t.turn % round, 2), spread(t.turn % round, 3)] } else { [0.0, 0.0] }
     if fresh {
@@ -724,10 +730,11 @@ pub fn Tracer.draw(mut t: Tracer, d: bgpu.Device, s: Stage, shot: Shot, light: L
         ground[0], ground[1], ground[2], 0.0f32,
         colour(w.seen, 0), colour(w.seen, 1), colour(w.seen, 2), if w.seen.len() == 3 && !light.studio { 1.0f32 } else { 0.0f32 },
         was.eye[0], was.eye[1], was.eye[2], if carried { 1.0f32 } else { 0.0f32 },
-        was.right[0], was.right[1], was.right[2], 0.0f32,
-        was.up[0], was.up[1], was.up[2], 0.0f32,
+        was.right[0], was.right[1], was.right[2], was.cx,
+        was.up[0], was.up[1], was.up[2], was.cy,
         was.ahead[0], was.ahead[1], was.ahead[2], was.half,
         shift[0], shift[1], if larger { ratio } else { 1.0f32 }, if take.between && carried { 1.0f32 } else { 0.0f32 },
+        shot.cx, shot.cy, if shot.flat { 1.0f32 } else { 0.0f32 }, if was.flat { 1.0f32 } else { 0.0f32 },
     ]
     d.write_buffer(t.frame, 0, bgpu.bytes_of(numbers))
     t.samples += each
@@ -779,7 +786,7 @@ pub fn Tracer.draw(mut t: Tracer, d: bgpu.Device, s: Stage, shot: Shot, light: L
         let q = t.sheets[0]
         if !t.fsr[0].fits(q.shown) { t.fsr[0].lay(d, wide, high, take.out_wide, take.out_high, q.one, q.mixed_paint, q.guide, q.track, t.ending, q.shown, q.out) }
         if !carried || !t.fsr_was { t.fsr[0].restart() }
-        t.fsr[0].draw(d, mut encoder, shot.half, shift)
+        t.fsr[0].draw(d, mut encoder, shot.half, [shot.cx, shot.cy], shift)
     }
     t.fsr_was = amd
     let bytes = take.out_wide * take.out_high * if take.deep { 8 } else { 4 }

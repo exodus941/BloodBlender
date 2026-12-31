@@ -16,6 +16,9 @@ struct Frame {
     // How far this picture is shifted, in parts of a pixel; how much of a pixel its samples cover; and 1 for a
     // picture in between, which only looks for where surfaces went and keeps their light.
     shift: vec4f,
+    // Where the picture's middle is, and 1 if the view is orthographic, now and then. The one before is with was_right
+    // and was_up.
+    plane: vec4f,
 }
 // One object in the scene: where its triangles start, and its normals turned to the world.
 struct Thing { first: vec4u, nx: vec4f, ny: vec4f, nz: vec4f }
@@ -350,19 +353,21 @@ fn trace(@builtin(global_invocation_id) id: vec3u) {
         // Half see-through is there half the time, but for the first ray, which must not jump about.
         bar = max(dice().x, 0.004);
         if (first) { r = vec4f(0.5, 0.5, 0.0, 0.0); bar = 0.5; }
-        let spot = (vec2f(id.xy) + 0.5 + F.shift.xy + (r.xy - 0.5) * F.shift.z - F.size.xy * 0.5) / F.size.y * 2.0 * F.ahead.w;
+        let spot = (vec2f(id.xy) + 0.5 + F.shift.xy + (r.xy - 0.5) * F.shift.z - F.size.xy * 0.5) / F.size.y * 2.0 * F.ahead.w + vec2f(F.plane.x, -F.plane.y);
         let aim = F.ahead.xyz + F.right.xyz * spot.x - F.up.xyz * spot.y;
         let lens = disc(r.zw) * F.eye.w;
-        let o = F.eye.xyz + F.right.xyz * lens.x + F.up.xyz * lens.y;
-        let d = normalize(F.eye.xyz + aim * F.right.w - o);
+        var o = F.eye.xyz + F.right.xyz * lens.x + F.up.xyz * lens.y;
+        var d = normalize(F.eye.xyz + aim * F.right.w - o);
+        if (F.plane.z > 0.5) { o = F.eye.xyz + F.right.xyz * spot.x - F.up.xyz * spot.y; d = normalize(F.ahead.xyz); }
         let h = look(o, d);
         let own = select(vec4f(1.0, 1.0, 1.0, 0.0), vec4f(whole(h, -d), f32(h.thing) + 1.0), h.t >= 0.0);
         if (first) {
             var p = o + d * select(100000.0, h.t, h.t >= 0.0);
             if (h.t >= 0.0) { let k = h.thing * 3u; let q = vec4f(p, 1.0); p = vec3f(dot(backs[k], q), dot(backs[k + 1u], q), dot(backs[k + 2u], q)); }
             let v = p - F.was_eye.xyz; let z = dot(v, F.was_ahead.xyz);
-            let seen = vec2f(dot(v, F.was_right.xyz), -dot(v, F.was_up.xyz)) / max(z, 1e-9) / (2.0 * F.was_ahead.w) * F.size.y + F.size.xy * 0.5;
-            track[i] = vec4f(seen, length(v), select(0.0, F.was_eye.w, z > 0.0));
+            let flat_ = F.plane.w > 0.5;
+            let seen = (vec2f(dot(v, F.was_right.xyz), -dot(v, F.was_up.xyz)) / select(max(z, 1e-9), 1.0, flat_) - vec2f(F.was_right.w, -F.was_up.w)) / (2.0 * F.was_ahead.w) * F.size.y + F.size.xy * 0.5;
+            track[i] = vec4f(seen, select(length(v), z, flat_), select(0.0, F.was_eye.w, z > 0.0));
             guide[i] = select(vec4f(0.0, 0.0, 0.0, 1e9), vec4f(fold(h.n), sharpness(h, -d), h.t), h.t >= 0.0);
             paint[i] = own;
         } else {

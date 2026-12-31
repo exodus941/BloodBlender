@@ -113,9 +113,12 @@ pub fn Line.listen(mut l: Line, mut heard: std.bytes.Bytes, mut s: Stage) -> boo
 }
 
 /// Asks Blender for something.
-pub fn Line.ask(l: Line, kind: u32) -> bool needs { std.sys.Net } {
+pub fn Line.ask(l: Line, kind: u32) -> bool needs { std.sys.Net } { l.tell(kind, []) }
+
+/// Asks Blender for something, and says more about it.
+pub fn Line.tell(l: Line, kind: u32, body: [u8]) -> bool needs { std.sys.Net } {
     if l.talk.len() == 0 { return false }
-    let m = message(kind, [])
+    let m = message(kind, body)
     let done = try { std.sys.Net.send(l.talk[0], m.view_of())? }
     done is .Ok(_)
 }

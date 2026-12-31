@@ -27,6 +27,7 @@ priv const ENOUGH: u64 = 1024
 priv const RUNGS: [(f32, u32); 5] = [(1.0, 6), (0.667, 6), (0.5, 6), (0.5, 3), (0.4, 2)]
 /// Milliseconds a full picture may take before `Auto` steps down. With one in between, that is 60 a second.
 priv const SLOW: f32 = 24.0
+priv const STUDIO: str = "The studio lights are only in this preview. Settings can put them in Blender."
 /// What one round of drawing may take, in milliseconds, before the window feels slow.
 priv const ROUND: f32 = 12.0
 
@@ -51,7 +52,9 @@ priv fn through_camera(s: Stage, k: Knobs) -> bool { k.eye != 0u32 && picked_cam
 
 priv fn lighting_of(s: Stage, k: Knobs, bounces: u32) -> Lighting {
     // With nothing in the scene to see by, the studio steps in.
-    let dark = s.scene.lights.len() == 0 && s.scene.world.image == ""
+    let w = s.scene.world
+    let sky = most(colour(w.color, 0), most(colour(w.color, 1), colour(w.color, 2))) * w.strength
+    let dark = s.scene.lights.len() == 0 && w.image == "" && sky <= 0.2
     Lighting { bounces, studio: k.light == 2u32 || (k.light == 0u32 && dark), sky: k.sky }
 }
 
@@ -416,6 +419,15 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
     let still = Still {}
     let wish: Job = .None
     let motions: u64 = 0
+    let given: u64 = 0
+    // The bridge: our last change's number, where it put the thing, and who led last.
+    let (serial, master): (u32, u32) = (0, look.master)
+    let ours: Option<[f32; 12]> = .None
+    // When a view was last led from here, a setting turned and the wheel rolled; Blender's camera, and whether its
+    // 3D view looks through it.
+    let (led_at, set_at, rolled_at): (u64, u64, u64) = (0, 0, 0)
+    let (active, through): (str, bool) = ("", false)
+    let (mirrored, sized_at): (bool, u64) = (look.knobs.eye != 0u32, 0)
     let finish = Finish {}
     let (out_wide, out_high, wide): (u64, u64, u64) = (0, 0, 0)
     let each: u64 = 1
@@ -447,8 +459,127 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
 
         // Blender has to wait while a video is made of what it sent.
         let heard = !reel.on && !still.on && line.listen(mut arriving, mut stage)
+        if line.connected && !look.connected { let _ = line.tell(MASTER, [look.master.to_u8(), if look.knobs.eye != 0u32 { 1u8 } else { 0u8 }]) }
         look.connected = line.connected
-        if heard { look.source = leaf(stage.hello.file) }
+        // ── The bridge ──
+        let now_ns = std.perf.now_ns()
+        // Blender's scene lags a little behind the hand. Until it has the last change, that change goes on top.
+        if heard && serial > stage.scene.edit { if ours is .Some(m) { stage.put(look.picked, m) } }
+        if heard && look.grip == 0u32 && serial <= stage.scene.edit {
+            look.picked = stage.scene.picked.clone()
+            look.place = stage.standing(look.picked)
+            ours = .None
+        }
+        if heard {
+            look.words = []
+            if stage.scene.word != "" { look.words.push(stage.scene.word.clone()) }
+            for w in stage.scene.one_way { look.words.push(w.clone()) }
+        }
+        let studio = look.connected && stage.scene.objects.len() > 0 && lighting_of(stage, look.knobs, 6u32).studio
+        if studio != look.studio || heard {
+            look.studio = studio
+            if studio && look.master == 0u32 && !look.words.contains(STUDIO) { look.words.push(STUDIO.clone()) } else if !studio && !heard { look.words = [] ; for w in stage.scene.one_way { look.words.push(w.clone()) } }
+        }
+        let handled = false
+        if heard {
+            look.settings = if look.order is .None && now_ns - set_at > 400000000 { stage.scene.settings.clone() } else { look.settings }
+            // Whichever side changes camera or steps through it takes the other along.
+            if stage.scene.active != active {
+                if active != "" && look.knobs.eye == 2u32 && look.knobs.camera > 0u32 && look.master != 2u32 {
+                    look.camera = stage.scene.active.clone()
+                    look.list_cameras(look.cameras.clone())
+                }
+                active = stage.scene.active.clone()
+            }
+            if stage.seat is .Some(e) {
+                if now_ns - set_at > 400000000 { look.seat_lens = e.lens }
+                if e.through != through && look.master != 2u32 && look.knobs.eye != 0u32 {
+                    look.knobs.eye = if e.through { 2 } else { 1 }
+                    if e.through { look.knobs.camera = 0; look.camera = "" }
+                }
+                through = e.through
+            }
+        }
+        if look.grip == 0u32 && !look.pushed && !look.turned && now_ns - led_at > 400000000 {
+            look.through = if picked_camera(stage, look.knobs) is .Some(i) { if stage.standing(stage.scene.cameras[i].name) is .Some(m) { .Some((stage.scene.cameras[i].name.clone(), m)) } else { .None } } else { .None }
+            look.seat = if stage.seat is .Some(e) { if e.matrix.len() == 12 { .Some(twelve(e.matrix)) } else { .None } } else { .None }
+            if heard || frames == 0 {
+                look.depth = if look.knobs.eye == 1u32 && stage.seat is .Some(e) { most(e.distance, 0.05) } else if stage.bounds() is .Some((middle, _)) {
+                    let far: f32 = 0.0
+                    for k in 0..3u64 { far += (middle[k] - look.shot.eye[k]) * look.shot.ahead[k] }
+                    most(far, 0.5)
+                } else { 5.0 }
+            }
+        }
+        if look.turned {
+            look.turned = false
+            led_at = now_ns
+            handled = true
+            if look.seat is .Some(m) {
+                let list: Vec<f32> = []
+                for x in m { list.push(x) }
+                if stage.seat is .Some(e) { stage.seat = .Some(Seat { matrix: list.clone(), lens: e.lens, distance: look.depth, through: false, flat: e.flat, high: e.high, wide: e.wide }) }
+                through = false
+                let _ = line.tell(LOOK, std.bytes.of_str(std.json.encode(Order { matrix: list, value: look.depth })))
+            }
+        } else if now_ns - led_at < 400000000 && look.seat is .Some(m) && heard {
+            // Blender's answer is a little behind the hand.
+            if stage.seat is .Some(e) {
+                let list: Vec<f32> = []
+                for x in m { list.push(x) }
+                stage.seat = .Some(Seat { matrix: list, lens: e.lens, distance: look.depth, through: false, flat: e.flat, high: e.high, wide: e.wide })
+            }
+        }
+        if look.order is .Some(o) {
+            let _ = line.tell(CAMERA, std.bytes.of_str(std.json.encode(o)))
+            set_at = now_ns
+            look.order = .None
+        }
+        // Turns of the wheel that follow each other are one move.
+        if look.rolled { rolled_at = now_ns; look.rolled = false } else if rolled_at > 0 && now_ns - rolled_at > 400000000 { rolled_at = 0; look.dropped = true }
+        let camera_led = look.pushed && look.through is .Some((name, _)) && name == look.picked && look.grip == 0u32
+        if camera_led || rolled_at > 0 { led_at = now_ns }
+        if look.click is .Some((x, y)) {
+            look.click = .None
+            serial += 1
+            ours = .None
+            look.picked = stage.under(look.pane(), x, y) ?? ""
+            look.place = stage.standing(look.picked)
+            let _ = line.tell(PICK, std.bytes.of_str(std.json.encode(Edit { serial, name: look.picked.clone() })))
+        }
+        if look.pushed || look.dropped {
+            if look.place is .Some(m) {
+                serial += 1
+                ours = .Some(m)
+                stage.put(look.picked, m)
+                let list: Vec<f32> = []
+                for x in m { list.push(x) }
+                let _ = line.tell(EDIT, std.bytes.of_str(std.json.encode(Edit { serial, name: look.picked.clone(), matrix: list, tool: if look.grip == 0u32 && look.through is .Some((name, _)) && name == look.picked && look.knobs.eye == 2u32 { 3 } else { look.tool }, done: look.dropped })))
+                handled = true
+            }
+            look.pushed = false
+            look.dropped = false
+        }
+        let mirror = look.knobs.eye != 0u32
+        if look.master != master || mirror != mirrored { master = look.master; mirrored = mirror; let _ = line.tell(MASTER, [master.to_u8(), if mirror { 1u8 } else { 0u8 }]) }
+        // A number is only typed once the typing stops.
+        if look.sized { sized_at = now_ns; look.sized = false }
+        if sized_at > 0 && now_ns - sized_at > 500000000 {
+            sized_at = 0
+            if look.size[0] >= 4u32 && look.size[1] >= 4u32 && look.size[2] > 0u32 { look.order = .Some(Order { what: "frame", matrix: [look.size[0].to_f32(), look.size[1].to_f32(), look.size[2].to_f32()] }) }
+        } else if sized_at == 0 && heard && now_ns - set_at > 400000000 && stage.scene.size.len() == 3 { for i in 0..3u64 { look.size[i] = stage.scene.size[i] } }
+        while look.steps != 0 {
+            // One history, and it is Blender's.
+            let _ = line.ask(if look.steps < 0 { UNDO } else { REDO })
+            look.steps += if look.steps < 0 { 1 } else { -1 }
+        }
+        if heard {
+            look.ai = stage.scene.ai.clone()
+            look.doing = stage.scene.doing.clone()
+            look.focus = stage.scene.focus.clone()
+        }
+        if !line.connected { look.ai = ""; look.doing = "" }
+        if heard { look.source = leaf(stage.hello.file); look.blender = if stage.hello.version == "" { "Blender" } else { "Blender ${stage.hello.version}" } }
         if heard || frames == 0 {
             let names: Vec<str> = []
             for c in stage.scene.cameras { names.push(c.name.clone()) }
@@ -565,6 +696,12 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
                 o.frame(stage, look.knobs.lens, look.wide / look.high)
                 look.knobs.set_orbit(o)
                 look.refit = false
+                if look.knobs.eye == 1u32 && look.hands() && frames > 0 && !heard {
+                    // Blender's view goes along.
+                    look.seat = .Some(o.shot(look.knobs.lens, look.wide / look.high).matrix())
+                    look.depth = o.far
+                    look.turned = true
+                }
             }
 
             // As many pixels as the window really has. Fewer are drawn, and enlarged to fit.
@@ -576,6 +713,8 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
                 let (fw, fh) = film_size(stage.scene.output, 0u32)
                 look.shape = fw.to_f32() / fh.to_f32()
             }
+            // So does the 3D view: what is in Blender's red frame, and no more.
+            if look.knobs.eye == 1u32 && stage.seat is .Some(e) { if e.wide > 0.0 { look.shape = e.wide } }
             let (pic_wide, pic_high) = look.picture_size()
             if frames % 15 == 0 { look.film = film_words(stage, look); look.picture = still_words(stage, look) }
             // Fast, Balanced and Full are the third, second and first rung.
@@ -589,8 +728,8 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
             if look.knobs.enlarge == 1u32 && ratio < 1.0 && !t.fsr_ready(d) { loop { t.warm_fsr(d); if keep == "" || t.fsr_ready(d) { break } } }
             let new_finish = Finish { exposure: look.knobs.exposure, tone: look.knobs.tone }
             let resized = new_out_wide != out_wide || new_out_high != out_high || new_wide != wide
-            let stale = heard || moved || resized || shot != look.shot || new_finish != finish || !t.lit_by(light)
-            if stage.scene.objects.len() > 0 && (stale || (t.gathered < ENOUGH && !playing)) {
+            let stale = heard || handled || moved || resized || shot != look.shot || new_finish != finish || !t.lit_by(light)
+            if stage.scene.objects.len() > 0 && (stale || (t.gathered < ENOUGH && !playing) || stage.wanted != given) {
                 out_wide = new_out_wide
                 out_high = new_out_high
                 wide = new_wide
@@ -624,6 +763,15 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
                             watched = 0
                         }
                     }
+                }
+                // An AI sees what the person sees, once it has settled a little.
+                if stage.wanted != given && t.gathered >= 24 {
+                    given = stage.wanted
+                    let b = std.bytes.Bytes.with_capacity(pixels.len() + 8)
+                    put_u32(mut b, out_wide.to_u32())
+                    put_u32(mut b, out_high.to_u32())
+                    b.push_bytes(pixels)
+                    let _ = line.tell(PICTURE, b.view_of())
                 }
                 if frames % 10 == 0 { look.pace = "$out_wide × $out_high, ${std.f32.round(ms).to_u64()} ms" }
                 if keep != "" && frames > 10 { let _ = try { std.sys.Fs.write("$keep/${1000 + frames}_${look.knobs.frame.to_u64()}_${out_wide}x$out_high.raw", pixels.clone())? } catch { _ => return 8u8 } }

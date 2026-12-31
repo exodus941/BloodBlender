@@ -4,7 +4,7 @@ namespace bloodblender
 
 /// Hands FSR what it asks of a game: colour in linear light, depth, and how far each pixel moved.
 pub const FEED_WGSL: str = r#"
-struct Feed { size: vec2f, shift: vec2f, half: f32, near: f32, a: f32, b: f32 }
+struct Feed { size: vec2f, shift: vec2f, half: f32, near: f32, middle: vec2f }
 @group(0) @binding(0) var<uniform> P: Feed;
 @group(0) @binding(1) var<storage, read> from_: array<vec4f>;
 @group(0) @binding(2) var<storage, read> paint: array<vec4f>;
@@ -20,7 +20,7 @@ fn feed(@builtin(global_invocation_id) id: vec3u) {
     let i = id.y * u32(P.size.x) + id.x; let here = vec2f(id.xy) + 0.5 + P.shift;
     textureStore(colour, id.xy, vec4f(clamp(from_[i].rgb * paint[i].rgb, vec3f(0.0), vec3f(60000.0)), 1.0));
     // `guide` has the way along the ray; a depth is straight ahead. Near is 1 and far is 0.
-    let slope = (here - P.size * 0.5) / P.size.y * 2.0 * P.half;
+    let slope = (here - P.size * 0.5) / P.size.y * 2.0 * P.half + vec2f(P.middle.x, -P.middle.y);
     let z = guide[i].w / length(vec3f(slope, 1.0));
     textureStore(depth, id.xy, vec4f(select(min(P.near / max(z, P.near), 1.0), 0.0, guide[i].w >= 1e8)));
     let way = track[i];
@@ -196,7 +196,7 @@ pub fn Fsr.lay(mut f: Fsr, d: bgpu.Device, wide: u64, high: u64, out_wide: u64, 
 priv fn eighth(x: u64) -> u32 { ((x + 7) / 8).to_u32() }
 
 /// Enlarges the picture that `light` holds. `shift` is where in its pixel each ray went.
-pub fn Fsr.draw(mut f: Fsr, d: bgpu.Device, mut encoder: bgpu.CommandEncoder, half: f32, shift: [f32; 2]) needs { Card } {
+pub fn Fsr.draw(mut f: Fsr, d: bgpu.Device, mut encoder: bgpu.CommandEncoder, half: f32, middle: [f32; 2], shift: [f32; 2]) needs { Card } {
     let (wide, high, out_wide, out_high) = (f.size[0], f.size[1], f.size[2], f.size[3])
     let (w, h, ow, oh) = (wide.to_f32(), high.to_f32(), out_wide.to_f32(), out_high.to_f32())
     let odd = f.turn % 2
@@ -209,7 +209,7 @@ pub fn Fsr.draw(mut f: Fsr, d: bgpu.Device, mut encoder: bgpu.CommandEncoder, ha
     }
     encoder.clear_texture(f.textures[21])
     encoder.clear_buffer(f.near[0])
-    d.write_buffer(f.feeding, 0, bgpu.bytes_of([w, h, shift[0], shift[1], half, NEAR, 0.0, 0.0]))
+    d.write_buffer(f.feeding, 0, bgpu.bytes_of([w, h, shift[0], shift[1], half, NEAR, middle[0], middle[1]]))
     // FSR takes a shift the other way round: from where a ray went to the pixel's middle.
     let sizes: [u64; 12] = [wide, high, wide, high, out_wide, out_high, out_wide, out_high, wide, high, out_wide, out_high]
     let words: Vec<u32> = []

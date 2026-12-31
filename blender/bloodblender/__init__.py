@@ -6,7 +6,9 @@ scene whole once, then only what changed. Coordinates stay Blender's own: Z up, 
 import atexit
 import ctypes
 import hashlib
+import importlib
 import json
+import math
 import os
 import queue
 import select
@@ -14,13 +16,23 @@ import shutil
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 
 import bpy
+import gpu
 import numpy as np
 from bpy.app.handlers import persistent
+from bpy_extras.view3d_utils import location_3d_to_region_2d
+from gpu_extras.batch import batch_for_shader
+from mathutils import Matrix, Vector
+
+if "ai" in locals():
+    importlib.reload(ai)
+else:
+    from . import ai
 
 bl_info = {
     "name": "BloodBlender",
@@ -35,7 +47,8 @@ bl_info = {
 HOST, PORT = "127.0.0.1", 9797
 MAGIC = b"BB01"
 HELLO, MESH, SCENE, IMAGE, DROP, VIEW, MOTION, SOUND = 1, 2, 3, 4, 5, 6, 8, 9
-RECORD, AGAIN = 22, 23
+RECORD, AGAIN, EDIT, PICK, MASTER, UNDO, REDO, CAMERA, LOOK, PICTURE, FOCUS = 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32
+WANT = 10  # Asks the window for the picture it shows.
 TICK = 0.03
 LARGEST_IMAGE = 2048
 # How long nothing may have changed before materials are baked.
@@ -505,8 +518,106 @@ def camera(o, deps):
     o = o.evaluated_get(deps)
     d = o.data
     focus = (d.dof.focus_object.matrix_world.translation - o.matrix_world.translation).length if d.dof.focus_object else d.dof.focus_distance
-    return {"name": o.name, "matrix": rows(o.matrix_world), "fov": float(d.angle), "focus": float(focus),
+    # Blender's own frame, with sensor, fit, shift and the shape of the pixels in it. In parts of the lens' angle,
+    # so that it still fits when that is animated.
+    ur, lr, _, ul = d.view_frame(scene=bpy.context.scene)
+    flat = d.type == "ORTHO"
+    k = 1.0 if flat else max(abs(ur.z), 1e-9) * math.tan(d.angle / 2)
+    high = (ur.y - lr.y) / 2
+    return {"high": high / k, "wide": (ur.x - ul.x) / 2 / max(high, 1e-9), "cx": (ur.x + ul.x) / 2 / k, "cy": (ur.y + lr.y) / 2 / k, "flat": flat,
+            "name": o.name, "matrix": rows(o.matrix_world), "fov": float(d.angle), "focus": float(focus),
             "fstop": float(d.dof.aperture_fstop) if d.dof.use_dof else 0.0, "lens": float(d.lens)}
+
+
+# Five-Pixel-Font by Christopher Stones, public domain (github.com/ChrisG0x20/five-pixel-font): five rows of five.
+LETTERS = {
+    ":": (0, 4, 0, 4, 0),
+    "A": (14, 17, 31, 17, 17),
+    "B": (30, 17, 30, 17, 30),
+    "C": (15, 16, 16, 16, 15),
+    "D": (30, 17, 17, 17, 30),
+    "E": (31, 16, 30, 16, 31),
+    "I": (14, 4, 4, 4, 14),
+    "L": (16, 16, 16, 16, 30),
+    "N": (17, 25, 21, 19, 17),
+    "O": (14, 17, 17, 17, 14),
+    "R": (30, 17, 30, 20, 18),
+    "T": (31, 4, 4, 4, 4),
+    "V": (17, 17, 17, 10, 4),
+    "W": (17, 17, 21, 21, 10),
+}
+
+
+def pixels_of(text, x, y, size):
+    """Squares, as triangles, for a line of text that ends at `x` and hangs from `y`."""
+    out, x = [], x - (len(text) * 6 - 1) * size
+    for c in text:
+        for r, bits in enumerate(LETTERS.get(c, ())):
+            for k in range(5):
+                if bits >> (4 - k) & 1:
+                    a, b, d, e = x + k * size, y - r * size, x + (k + 1) * size, y - (r + 1) * size
+                    out += [(a, b), (d, b), (d, e), (a, b), (d, e), (a, e)]
+        x += 6 * size
+    return out
+
+
+def shape():
+    """The width of a rendered picture for its height."""
+    r = bpy.context.scene.render
+    return r.resolution_x * r.pixel_aspect_x / max(r.resolution_y * r.pixel_aspect_y, 1e-9)
+
+
+def frame_in(region):
+    """The frame in a 3D view that is not a camera's: the largest of the picture's shape that fits, with a little air."""
+    # And room for the label under it.
+    wide, high = max(region.width * 0.94, 8), max(min(region.height * 0.94, region.height - 56), 8)
+    a = shape()
+    return (wide, wide / a) if wide / high < a else (high * a, high)
+
+
+def outline():
+    """Marks what the window shows, in red."""
+    c = bpy.context
+    if not (link and link.connected and hand.mirror) or c.space_data != eye():
+        return
+    r, region = c.region_data, c.region
+    if r.view_perspective == "CAMERA":
+        o = c.scene.camera
+        if o is None or o.type != "CAMERA":
+            return
+        # The frame lies a little in front of the lens, wherever Blender draws it.
+        at = [location_3d_to_region_2d(region, r, o.matrix_world.normalized() @ p) for p in o.data.view_frame(scene=c.scene)]
+        if None in at:
+            return
+    else:
+        w, h = frame_in(region)
+        x, y = (region.width - w) / 2, (region.height - h) / 2
+        at = [(x + w, y + h), (x + w, y), (x, y), (x, y + h)]
+    shader = gpu.shader.from_builtin("POLYLINE_UNIFORM_COLOR")
+    batch = batch_for_shader(shader, "LINE_LOOP", {"pos": [(p[0], p[1], 0.0) for p in at]})
+    gpu.state.blend_set("ALPHA")
+    shader.uniform_float("viewportSize", (region.width, region.height))
+    shader.uniform_float("lineWidth", 2.0)
+    shader.uniform_float("color", (0.86, 0.15, 0.15, 1.0))
+    batch.draw(shader)
+    size = max(1, round(c.preferences.system.ui_scale * 2))
+    low = min(p[1] for p in at)
+    # A frame that reaches the edge of the view keeps its label in sight.
+    words = pixels_of("BLOODBLENDER VIEW: ACTIVE", round(min(max(p[0] for p in at), region.width - 8)), round(max(low - 4 * size, 7 * size)), size)
+    plain = gpu.shader.from_builtin("UNIFORM_COLOR")
+    plain.uniform_float("color", (0.86, 0.15, 0.15, 1.0))
+    batch_for_shader(plain, "TRIS", {"pos": words}).draw(plain)
+    gpu.state.blend_set("NONE")
+
+
+drawn = None
+
+
+def redraw():
+    for win in bpy.context.window_manager.windows:
+        for area in win.screen.areas:
+            if area.type == "VIEW_3D":
+                area.tag_redraw()
 
 
 def view():
@@ -514,8 +625,13 @@ def view():
     for win in bpy.context.window_manager.windows:
         for area in win.screen.areas:
             if area.type == "VIEW_3D":
-                r = area.spaces.active.region_3d
-                return {"matrix": rows(r.view_matrix.inverted()), "lens": float(area.spaces.active.lens), "distance": float(r.view_distance)}
+                space = area.spaces.active
+                r = space.region_3d
+                region = next(x for x in area.regions if x.type == "WINDOW")
+                # Blender spreads 36 mm, twice as wide as a camera's, over the longer side.
+                half = 36 / space.lens * (r.view_distance if r.view_perspective == "ORTHO" else 1.0)
+                high = half * frame_in(region)[1] / max(region.width, region.height, 1)
+                return {"high": high, "wide": shape(), "matrix": rows(r.view_matrix.inverted()), "lens": float(area.spaces.active.lens), "distance": float(r.view_distance), "through": r.view_perspective == "CAMERA", "flat": r.view_perspective == "ORTHO"}
     return None
 
 
@@ -524,6 +640,322 @@ def mesh_key(o):
     base = o.original
     own = base.type != "MESH" or len(base.modifiers) or base.mode == "EDIT" or base.data.shape_keys
     return f"o:{base.name}" if own else f"m:{base.data.name}"
+
+
+# ── Being moved from the window ──────────────────────────────────────────────
+# There is one history, Blender's. The window keeps none: its undo is Blender's undo.
+
+class Hand:
+    """What the window has done here, and who leads."""
+
+    def __init__(self):
+        self.looked = False  # Whether the scene was looked over for lights.
+        self.steps = 0  # How many times anything has been changed or undone, by anyone.
+        self.mirror = True  # The window shows this view, not one of its own.
+        self.edit = 0  # The number of the window's last change that is in the scene.
+        self.master = 1  # 0 Blender, 1 both alike, 2 the window.
+        self.held, self.note = {}, ""
+        self.turning = 0.0  # When a setting was last turned, until that is a step of undo.
+
+
+hand = Hand()
+
+
+def busy():
+    """Why nothing can be changed from outside just now, or nothing."""
+    c = bpy.context
+    if c.mode != "OBJECT":
+        return "Blender is in " + c.mode.replace("_", " ").title().replace("Edit Mesh", "Edit Mode") + ". Go back to Object Mode to move things from here."
+    if any(len(w.modal_operators) for w in c.window_manager.windows):
+        return "Blender is in the middle of something."
+    return ""
+
+
+def alone(o):
+    """Whether nothing but a hand moves it."""
+    a = o.animation_data
+    return o.parent is None and not o.constraints and not (a and (a.action or a.drivers or a.nla_tracks)) and not o.rigid_body
+
+
+def edit(data):
+    """Puts a thing where the window has it. The last message of a drag makes one step of undo of it all."""
+    e = json.loads(data)
+    o = bpy.data.objects.get(e["name"])
+    why = busy() if hand.master else "Blender leads. Set the switch to Both to move things from here."
+    if o is None or why:
+        hand.note = why or "It is not in Blender any more."
+    elif o.library:
+        hand.note = f"{o.name} is linked from another file, so it can only be moved there."
+    else:
+        m = e["matrix"]
+        o.matrix_world = Matrix((m[0:4], m[4:8], m[8:12], (0, 0, 0, 1)))
+        hand.held[o.name] = rows(o.matrix_world)
+        hand.note = ""
+        if not o.select_get():
+            only(o)
+        if e["done"]:
+            scene = bpy.context.scene
+            if scene.tool_settings.use_keyframe_insert_auto:
+                turn = {"QUATERNION": "rotation_quaternion", "AXIS_ANGLE": "rotation_axis_angle"}.get(o.rotation_mode, "rotation_euler")
+                for path in ((("location",), (turn,), ("scale",), ("location", turn))[e["tool"]]):
+                    o.keyframe_insert(path, frame=scene.frame_current)
+            elif o.animation_data and o.animation_data.action:
+                hand.note = f"{o.name} is animated. Switch on Auto Keying in Blender to keep this, or it goes at the next frame."
+            bpy.context.view_layer.update()
+            bpy.ops.ed.undo_push(message=f"{('Move', 'Rotate', 'Scale', 'Move camera')[e['tool']]} in BloodBlender")
+    hand.edit = e["serial"]
+
+
+def pick(data):
+    """Selects what was clicked in the window."""
+    e = json.loads(data)
+    hand.edit = e["serial"]
+    if bpy.context.mode != "OBJECT":
+        return
+    only(bpy.context.view_layer.objects.get(e["name"]))
+    bpy.ops.ed.undo_push(message="Select in BloodBlender")
+
+
+def only(o):
+    """Selects one thing, or nothing."""
+    view_layer = bpy.context.view_layer
+    for x in view_layer.objects.selected:
+        x.select_set(False)
+    if o and o.name in view_layer.objects:
+        o.select_set(True)
+        view_layer.objects.active = o
+
+
+def eye():
+    """The first 3D view, which the window shares."""
+    for win in bpy.context.window_manager.windows:
+        for area in win.screen.areas:
+            if area.type == "VIEW_3D":
+                return area.spaces.active
+    return None
+
+
+def settings(o):
+    """Every setting of a camera that can be a number, a switch or a choice, as Blender itself lists them."""
+    out, d = [], o.data
+    pano = ("fisheye", "panorama", "latitude", "longitude", "central_cylindrical", "custom")
+    for owner, where in ((d, ""), (d.dof, "dof.")):
+        base = {p.identifier for p in bpy.types.ID.bl_rna.properties}
+        for p in owner.bl_rna.properties:
+            i = p.identifier
+            if p.is_readonly or p.is_hidden or i in base or p.type not in {"FLOAT", "INT", "BOOLEAN", "ENUM"} or getattr(p, "is_array", False) or getattr(p, "is_enum_flag", False):
+                continue
+            # What another kind of lens would use says nothing here.
+            if (i.startswith(pano) and d.type != "PANO") or (i == "ortho_scale" and d.type != "ORTHO") or (i in {"lens", "angle", "lens_unit"} and d.type != "PERSP"):
+                continue
+            if where and i != "use_dof" and not d.dof.use_dof:
+                continue
+            v = getattr(owner, i)
+            row = {"id": where + i, "label": p.name, "kind": p.type, "value": 0.0, "low": 0.0, "high": 1.0, "items": []}
+            if p.type == "ENUM":
+                row["items"] = [e.name for e in p.enum_items]
+                row["value"] = float(next((k for k, e in enumerate(p.enum_items) if e.identifier == v), 0))
+            else:
+                row["value"] = float(v)
+                if p.type != "BOOLEAN":
+                    row["low"], row["high"] = float(max(p.soft_min, -1e6)), float(min(p.soft_max, 1e6))
+            out.append(row)
+    return out
+
+
+def lit():
+    """Whether anything lights the scene: a lamp, a sky with a picture, or a sky that is bright by itself."""
+    if any(o.type == "LIGHT" and o.visible_get() and o.data.energy > 0 for o in bpy.context.view_layer.objects):
+        return True
+    w = world(bpy.context.scene)
+    return bool(w["image"]) or max(w["color"]) * w["strength"] > 0.2
+
+
+def add_studio():
+    """A soft sun and a grey sky, as things of Blender's own."""
+    scene = bpy.context.scene
+    d = bpy.data.lights.new("Studio sun", "SUN")
+    d.energy, d.color, d.angle = 2.4, (1.0, 0.96, 0.9), 0.24
+    o = bpy.data.objects.new("Studio sun", d)
+    scene.collection.objects.link(o)
+    turn, high = math.radians(320), math.radians(45)
+    o.matrix_world = Vector((math.cos(high) * math.sin(turn), -math.cos(high) * math.cos(turn), math.sin(high))).to_track_quat("Z", "Y").to_matrix().to_4x4() @ Matrix.Identity(4)
+    o.location = (0, 0, 5)
+    w = bpy.data.worlds.new("Studio")
+    w.color = (0.3, 0.32, 0.35)
+    if w.node_tree is None:
+        w.use_nodes = True
+    b = next((n for n in w.node_tree.nodes if n.type == "BACKGROUND"), None)
+    if b:
+        b.inputs[0].default_value = (0.3, 0.32, 0.35, 1.0)
+    if scene.world:
+        scene.world.use_fake_user = True  # Still there to go back to.
+    scene.world = w
+    bpy.context.view_layer.update()
+    only(o)
+    bpy.ops.ed.undo_push(message="Studio lights from BloodBlender")
+
+
+def first_light():
+    """Once for each file, when there is something to see: a scene without lights gets the studio, and Blender says so."""
+    if hand.looked or busy() or not any(o.type == "MESH" and o.visible_get() for o in bpy.context.view_layer.objects):
+        return
+    hand.looked = True
+    if lit():
+        return
+    add_studio()
+    words = ("This scene had no lights, so BloodBlender added its studio lights:", "a sun called Studio sun, and a world called Studio.", "Change, replace or undo them like anything else.")
+
+    def tell(self, _):
+        for t in words:
+            self.layout.label(text=t)
+    window = bpy.context.window_manager.windows[0]
+    with bpy.context.temp_override(window=window):
+        bpy.context.window_manager.popup_menu(tell, title="BloodBlender", icon="INFO")
+    hand.note = "This scene had no lights, so the studio lights were added in Blender. Replace them there or here."
+
+
+def hear_camera(data):
+    """Makes, uses or sets a camera."""
+    e = json.loads(data)
+    scene = bpy.context.scene
+    if e["what"] == "frame":
+        r = bpy.context.scene.render
+        w, h, share = (int(v) for v in e["matrix"][:3])
+        if hand.master and 4 <= w <= 65536 and 4 <= h <= 65536:
+            r.resolution_x, r.resolution_y, r.resolution_percentage = w, h, min(max(share, 1), 32767)
+            bpy.ops.ed.undo_push(message="Frame size in BloodBlender")
+            redraw()
+        return
+    if e["what"] == "view":
+        space = eye()
+        if space and hand.master:
+            space.lens = min(max(e["value"], 1.0), 250.0)
+        return
+    why = busy() if hand.master else "Blender leads. Set the switch to Both to change cameras from here."
+    if why:
+        hand.note = why
+        return
+    hand.note = ""
+    if e["what"] == "studio":
+        add_studio()
+        return
+    if e["what"] == "add":
+        d = bpy.data.cameras.new("Camera")
+        d.lens = min(max(e["value"], 1.0), 5000.0)
+        o = bpy.data.objects.new("Camera", d)
+        scene.collection.objects.link(o)
+        m = e["matrix"]
+        o.matrix_world = Matrix((m[0:4], m[4:8], m[8:12], (0, 0, 0, 1)))
+    else:
+        o = bpy.data.objects.get(e["name"])
+        if o is None or o.type != "CAMERA":
+            return
+    if e["what"] == "focus":
+        # On what is named in `id`, or on nothing.
+        o.data.dof.focus_object = bpy.data.objects.get(e["id"])
+        o.data.dof.use_dof = True
+        bpy.ops.ed.undo_push(message="Focus in BloodBlender")
+        return
+    if e["what"] == "set":
+        owner, i = (o.data.dof, e["id"][4:]) if e["id"].startswith("dof.") else (o.data, e["id"])
+        p = owner.bl_rna.properties.get(i)
+        if p is None or p.is_readonly:
+            return
+        v = e["value"]
+        setattr(owner, i, p.enum_items[int(v)].identifier if p.type == "ENUM" else bool(v) if p.type == "BOOLEAN" else int(round(v)) if p.type == "INT" else v)
+        hand.turning = time.monotonic()
+        if scene.tool_settings.use_keyframe_insert_auto and p.is_animatable:
+            owner.id_data.keyframe_insert(e["id"], frame=scene.frame_current)
+        return
+    scene.camera = o
+    # A new camera can be selected only once the view layer knows it.
+    bpy.context.view_layer.update()
+    only(o)
+    space = eye()
+    if space:
+        space.region_3d.view_perspective = "CAMERA"
+    bpy.context.view_layer.update()
+    bpy.ops.ed.undo_push(message="Add camera in BloodBlender" if e["what"] == "add" else "Use camera in BloodBlender")
+
+
+def hear_look(data):
+    """Turns the 3D view the way the window's was turned."""
+    space = eye()
+    if space and hand.master:
+        m = json.loads(data)["matrix"]
+        r = space.region_3d
+        if r.view_perspective == "CAMERA":
+            r.view_perspective = "PERSP"
+        r.view_distance = max(json.loads(data)["value"], 1e-3)
+        r.view_matrix = Matrix((m[0:4], m[4:8], m[8:12], (0, 0, 0, 1))).inverted()
+
+
+def turned():
+    """Settings turned one after the other make one step of undo."""
+    hand.turning = 0.0
+    bpy.ops.ed.undo_push(message="Camera settings in BloodBlender")
+
+
+def step_back(forward):
+    why = busy()
+    if why:
+        hand.note = why
+        return
+    op = bpy.ops.ed.redo if forward else bpy.ops.ed.undo
+    with bpy.context.temp_override(window=bpy.context.window_manager.windows[0]):
+        if op.poll():
+            op()
+
+
+@persistent
+def stepped(*_):
+    """After any undo or redo, wherever it was asked for: everything is looked at again."""
+    global dirty_scene
+    hand.steps += 1
+    dirty_scene = True
+    dirty_meshes.update(sent.meshes)
+    hand.held.clear()
+    if baker:
+        baker.kinds.clear()
+        baker.since = time.monotonic()
+
+
+def lead():
+    """While the window leads, puts back what was moved here."""
+    if hand.master != 2 or busy():
+        return
+    for o in bpy.context.view_layer.objects:
+        if not alone(o):
+            continue
+        now, was = rows(o.matrix_world), hand.held.get(o.name)
+        if was is None:
+            hand.held[o.name] = now
+        elif max(abs(a - b) for a, b in zip(now, was)) > 1e-5:
+            o.matrix_world = Matrix((was[0:4], was[4:8], was[8:12], (0, 0, 0, 1)))
+            hand.note = "BloodBlender leads, so the move in Blender was put back."
+
+
+def one_way(deps):
+    """What the window shows only in a made-up or fixed state, in words for a person."""
+    kinds = {"VOLUME": "volumes", "CURVES": "hair", "GREASEPENCIL": "Grease Pencil", "POINTCLOUD": "point clouds", "LATTICE": None, "ARMATURE": None, "EMPTY": None, "CAMERA": None, "SPEAKER": None}
+    missing = sorted({kinds[o.type] for o in bpy.context.view_layer.objects if kinds.get(o.type) and o.visible_get()})
+    out = []
+    if baker and (baker.done or baker.wanted):
+        n = len(set(baker.done) | set(baker.wanted))
+        out.append(f"{n} object{'s have' if n > 1 else ' has'} node materials. They arrive here baked, and can only be changed in Blender.")
+    if missing:
+        out.append(f"Not shown here, only in Blender: {', '.join(missing)}.")
+    c = bpy.context.scene.camera
+    if c and c.type == "CAMERA":
+        d = c.data
+        odd = [w for w, on in ((f"the {d.bl_rna.properties['type'].enum_items[d.type].name.lower()} lens", d.type not in {"PERSP", "ORTHO"}),
+                               ("the shape of the blur", d.dof.use_dof and (d.dof.aperture_blades or d.dof.aperture_ratio != 1)), ("clipping", d.clip_start > 1)) if on]
+        if odd:
+            out.append(f"{c.name}: {', '.join(odd)} can be set from here, but only Blender's own render shows it.")
+    if any(i.is_instance for i in deps.object_instances):
+        out.append("Copies made by collections or nodes can only be moved in Blender.")
+    return out
 
 
 # ── Sending ──────────────────────────────────────────────────────────────────
@@ -588,20 +1020,23 @@ def push():
                 link.send(MESH, struct.pack("<I", len(name)), name, *parts)
                 sent.meshes[key] = seal
         live.add(key)
-        objects.append({"name": o.original.name, "mesh": key, "matrix": rows(inst.matrix_world), "materials": used})
+        objects.append({"name": o.original.name, "mesh": key, "matrix": rows(inst.matrix_world), "materials": used, "free": not inst.is_instance and o.original.library is None})
     dirty_meshes.clear()
     dirty_scene = again
     for key in [k for k in sent.meshes if k not in live]:
         link.send(DROP, key.encode())
         del sent.meshes[key]
-    text = json.dumps({"name": scene.name, "objects": objects, "materials": mats, "lights": lights, "world": world(scene), "cameras": [camera(o, deps) for o in cameras()], "active": scene.camera.name if scene.camera else "",
+    active = bpy.context.view_layer.objects.active
+    text = json.dumps({"edit": hand.edit, "picked": active.name if active and active.select_get() else "", "word": hand.note, "one_way": one_way(deps),
+                       "name": scene.name, "objects": objects, "materials": mats, "lights": lights, "world": world(scene), "cameras": [camera(o, deps) for o in cameras()], "active": scene.camera.name if scene.camera else "", "ai": desk.linked() if desk else "", "doing": desk.doing if desk else "", "focus": scene.camera.data.dof.focus_object.name if scene.camera and scene.camera.type == "CAMERA" and scene.camera.data.dof.focus_object else "", "settings": settings(scene.camera) if scene.camera and scene.camera.type == "CAMERA" else [],
+                       "size": [scene.render.resolution_x, scene.render.resolution_y, scene.render.resolution_percentage],
                        "output": [int(v * scene.render.resolution_percentage / 100) for v in (scene.render.resolution_x, scene.render.resolution_y)]})
     if text != sent.scene:
         link.send(SCENE, text.encode())
         sent.scene = text
 
 
-BENDERS = {"ARMATURE", "CLOTH", "CORRECTIVE_SMOOTH", "CURVE", "HOOK", "LATTICE", "MESH_DEFORM", "SHRINKWRAP", "SIMPLE_DEFORM", "SOFT_BODY", "SURFACE_DEFORM", "WAVE", "WARP"}
+BENDERS = {"ARMATURE", "BUILD", "CAST", "CLOTH", "DISPLACE", "LAPLACIANSMOOTH", "MESH_CACHE", "MESH_SEQUENCE_CACHE", "NODES", "OCEAN", "SMOOTH", "CORRECTIVE_SMOOTH", "CURVE", "HOOK", "LATTICE", "MESH_DEFORM", "SHRINKWRAP", "SIMPLE_DEFORM", "SOFT_BODY", "SURFACE_DEFORM", "WAVE", "WARP"}
 
 
 def sound():
@@ -680,6 +1115,35 @@ def record():
 
 
 def hear(kind, data):
+    if kind == PICTURE:
+        w, h = struct.unpack_from("<II", data)
+        px = np.frombuffer(data, np.uint8, offset=8).reshape(h, w, 4)
+        # An AI sees no more in a larger one.
+        k = max(1, -(-max(w, h) // 1280))
+        px = px[::k, ::k, 2::-1]
+        if desk:
+            desk.picture = ai.png(px.shape[1], px.shape[0], px.tobytes())
+        return
+    if kind == LOOK:
+        hear_look(data)
+        return
+    if kind in {EDIT, PICK, MASTER, UNDO, REDO, CAMERA}:
+        if hand.turning and kind != CAMERA:
+            turned()
+        if kind == CAMERA:
+            hear_camera(data)
+        elif kind == EDIT:
+            edit(data)
+        elif kind == PICK:
+            pick(data)
+        elif kind == MASTER:
+            hand.master, hand.mirror, hand.note = data[0], data[1] != 0, ""
+            redraw()
+            hand.held.clear()
+        else:
+            step_back(kind == REDO)
+        changed_scene()
+        return
     if kind == RECORD:
         record()
         return
@@ -696,14 +1160,30 @@ def tick():
     if link is None:
         return None
     try:
+        # An AI's work goes on without a preview too.
+        if desk:
+            desk.step()
+        asked = []
         while not link.heard.empty():
-            hear(*link.heard.get_nowait())
+            asked.append(link.heard.get_nowait())
+        for i, (kind, data) in enumerate(asked):
+            # Of a drag only the newest place matters, but its end always counts.
+            if kind == EDIT and i + 1 < len(asked) and asked[i + 1][0] == EDIT and not json.loads(data)["done"]:
+                continue
+            hear(kind, data)
         if link.connected:
             if link.fresh:
                 link.fresh, sent, dirty_scene = False, Sent(), True
+                hand.__init__()
+                redraw()
                 link.send(HELLO, json.dumps({"app": "Blender", "version": bpy.app.version_string, "file": bpy.data.filepath}).encode())
+            if hand.turning and time.monotonic() - hand.turning > 0.5 and not busy():
+                turned()
             if baker.step():
                 dirty_scene = True
+            if dirty_scene:
+                first_light()
+                lead()
             if dirty_scene or dirty_meshes:
                 push()
             v = view()
@@ -725,8 +1205,10 @@ def changed_scene():
 @persistent
 def changed(scene, deps):
     global dirty_scene
-    if deps.updates and baker:
-        baker.since = time.monotonic()
+    if deps.updates:
+        hand.steps += 1
+        if baker:
+            baker.since = time.monotonic()
     for u in deps.updates:
         dirty_scene = True
         if isinstance(u.id, (bpy.types.Material, bpy.types.NodeTree, bpy.types.Image)) and baker:
@@ -745,6 +1227,9 @@ def changed(scene, deps):
             edits[u.id.original.name] = edits.get(u.id.original.name, 0) + 1
 
 
+desk = None
+
+
 def fresh_baker():
     global baker
     if baker:
@@ -760,6 +1245,7 @@ def loaded(*_):
     sent, dirty_scene = Sent(), True
     dirty_meshes.clear()
     fresh_baker()
+    hand.looked = False
 
 
 # ── The window ───────────────────────────────────────────────────────────────
@@ -855,25 +1341,34 @@ class BLOOD_PT_link(bpy.types.Panel):
     def draw(self, _):
         on = link is not None and link.connected
         self.layout.operator("blood.preview", icon="WINDOW", text="Put beside Blender" if on else "Open preview")
+        who = desk.linked() if desk else ""
+        self.layout.label(text=f"{who} is linked" if who else "No AI is linked", icon="LINKED" if who else "UNLINKED")
         self.layout.label(text="Connected" if on else "Preview is not open", icon="LINKED" if on else "UNLINKED")
         if on and baker and (baker.process or baker.wanted):
             self.layout.label(text=f"Baking materials: {max(len(baker.wanted), 1)} left", icon="MATERIAL")
 
 
 def register():
-    global link
+    global link, drawn, desk
     bpy.utils.register_class(BLOOD_OT_preview)
     bpy.utils.register_class(BLOOD_PT_link)
     bpy.app.handlers.depsgraph_update_post.append(changed)
     bpy.app.handlers.load_post.append(loaded)
+    bpy.app.handlers.undo_post.append(stepped)
+    bpy.app.handlers.redo_post.append(stepped)
     fresh_baker()
     link = Link()
     link.start()
+    desk = ai.Desk(sys.modules[__name__])
     bpy.app.timers.register(tick, persistent=True)
+    drawn = bpy.types.SpaceView3D.draw_handler_add(outline, (), "WINDOW", "POST_PIXEL")
 
 
 def unregister():
-    global link, baker
+    global link, baker, desk
+    if desk:
+        desk.close()
+    desk = None
     if link:
         link.stop = True
     link = None
@@ -882,5 +1377,9 @@ def unregister():
     baker = None
     bpy.app.handlers.depsgraph_update_post.remove(changed)
     bpy.app.handlers.load_post.remove(loaded)
+    bpy.types.SpaceView3D.draw_handler_remove(drawn, "WINDOW")
+    redraw()
+    bpy.app.handlers.undo_post.remove(stepped)
+    bpy.app.handlers.redo_post.remove(stepped)
     bpy.utils.unregister_class(BLOOD_PT_link)
     bpy.utils.unregister_class(BLOOD_OT_preview)

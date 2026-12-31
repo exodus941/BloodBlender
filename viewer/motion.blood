@@ -112,7 +112,11 @@ pub fn Stage.pose(mut s: Stage, time: f32) {
         if e < s.motion.heading.cameras.len() {
             for i in 0..s.scene.cameras.len() {
                 if s.scene.cameras[i].name != s.motion.heading.cameras[e] { continue }
-                s.scene.cameras[i] = Eye { name: s.scene.cameras[i].name.clone(), matrix: x[0..12].to_vec(), fov: x[12], focus: x[13], fstop: x[14], lens: x[15] }
+                s.scene.cameras[i].matrix = x[0..12].to_vec()
+                s.scene.cameras[i].fov = x[12]
+                s.scene.cameras[i].focus = x[13]
+                s.scene.cameras[i].fstop = x[14]
+                s.scene.cameras[i].lens = x[15]
             }
             continue
         }
