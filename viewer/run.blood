@@ -1,0 +1,679 @@
+/// The loop that holds it together: hear Blender, draw a preview, export when asked.
+namespace bloodblender
+
+/// This program's own file, which an exported EXE is a copy of.
+pub extern service OwnFile { fn file_name(module: u64, @ptr mut to: [u16], room: u32) -> u32 = "GetModuleFileNameW" }
+
+pub fn own_path() -> str needs { OwnFile } {
+    let wide: Vec<u16> = Vec.filled(1024, 0u16)
+    let n = OwnFile.file_name(0, mut wide, 1024u32).to_u64()
+    std.sys.utf16_slice_to_utf8(wide[0..n]) catch { _ => "" }
+}
+
+/// A run of the window that no one sees, for tests: a scene, and the picture of the window to write.
+pub struct Rehearsal {
+    pub scene: str, pub picture: str, pub wide: f32, pub high: f32, pub frames: u64
+    pub settings: str = "", pub keep: str = ""
+    /// Renders a video to `picture`, and nothing else.
+    pub film: bool = false
+    /// The same for a single picture.
+    pub still: bool = false
+}
+
+/// Samples after which more light changes nothing that can be seen in a preview.
+priv const ENOUGH: u64 = 1024
+/// What one round of drawing may take, in milliseconds, before the window feels slow.
+priv const ROUND: f32 = 12.0
+
+/// The camera the settings ask for. Blender's own stand in for the orbit once they have been heard from.
+priv fn camera_of(s: Stage, k: Knobs, aspect: f32) -> Shot {
+    let theirs: Option<Shot> = if k.eye == 1u32 {
+        if s.seat is .Some(e) { e.shot(aspect) } else { .None }
+    } else if k.eye == 2u32 {
+        if picked_camera(s, k) is .Some(i) { s.scene.cameras[i].shot(aspect) } else { .None }
+    } else { .None }
+    if theirs is .Some(shot) { return shot }
+    k.orbit().shot(k.lens, aspect)
+}
+
+/// The camera the settings mean, as its place in the scene's list.
+priv fn picked_camera(s: Stage, k: Knobs) -> Option<u64> {
+    if k.camera > 0u32 && k.camera.to_u64() <= s.scene.cameras.len() { .Some(k.camera.to_u64() - 1) } else { s.scene.active_camera() }
+}
+
+/// Whether a video looks through a camera. It does if there is one, unless a view was set by hand here.
+priv fn through_camera(s: Stage, k: Knobs) -> bool { k.eye != 0u32 && picked_camera(s, k) is .Some(_) }
+
+priv fn lighting_of(s: Stage, k: Knobs, bounces: u32) -> Lighting {
+    // With nothing in the scene to see by, the studio steps in.
+    let dark = s.scene.lights.len() == 0 && s.scene.world.image == ""
+    Lighting { bounces, studio: k.light == 2u32 || (k.light == 0u32 && dark), sky: k.sky }
+}
+
+/// `n` with a mark at every thousand.
+priv fn thousands(n: u64) -> str {
+    if n < 1000 { return "$n" }
+    let rest = n % 1000
+    let zeros = if rest < 10 { "00" } else if rest < 100 { "0" } else { "" }
+    "${thousands(n / 1000)},$zeros$rest"
+}
+
+/// The last part of a path.
+priv fn leaf(path: str) -> str {
+    let from: u64 = 0
+    let b = std.bytes.of_str(path)
+    for i in 0..b.len() { if b[i] == 47u8 || b[i] == 92u8 { from = i + 1 } }
+    path[from..path.len].clone()
+}
+
+/// `2 min`, `40 s`.
+priv fn span(seconds: f32) -> str {
+    let n = std.f32.round(seconds).to_u64()
+    if n >= 5400 { "${(n + 1800) / 3600} hours" } else if n >= 90 { "${(n + 30) / 60} min" } else { "$n s" }
+}
+
+// ── Saving ──────────────────────────────────────────────────────────────────
+
+/// `folder/name`, or `folder/name_2` and on, whichever has none of the endings taken: nothing saved
+/// before is ever written over.
+priv fn free_name(folder: str, name: str, endings: [str]) -> str needs { std.sys.Fs } {
+    let i: u64 = 1
+    loop {
+        let stem = if i == 1 { name.clone() } else { "${name}_$i" }
+        let taken = false
+        for e in endings { if std.sys.Fs.exists("$folder/$stem$e") catch { _ => true } { taken = true } }
+        if !taken || i > 9999 { return stem }
+        i += 1
+    }
+}
+
+/// Where exports go, made if it is not there yet.
+priv fn export_folder() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let home = std.sys.Env.var("USERPROFILE") ?? "."
+    let folder = "$home/Documents/BloodBlender"
+    std.sys.Fs.make_dir_all(folder)?
+    folder
+}
+
+priv fn scene_name(s: Stage) -> str {
+    let file = leaf(s.hello.file)
+    plain_name(if file.ends_with(".blend") { file[0..file.len - 6].clone() } else { s.scene.name.clone() })
+}
+
+/// The settings a packaged scene opens with: on the view that is on screen now, playing.
+priv fn packed_knobs(stage: Stage, look: Look) -> Knobs {
+    let k = look.knobs
+    k.playing = stage.motion.frames > 1 && !stage.motion.still
+    k.frame = 0.0
+    k.quality = 3
+    if through_camera(stage, k) { k.eye = 2 } else if k.eye != 0u32 {
+        k.eye = 0
+        k.lens = 18.0 / most(look.shot.half * most(look.wide / look.high, 1.0), 0.0001)
+        k.set_orbit(orbit_from(look.shot))
+    }
+    k
+}
+
+priv fn write_program(stage: Stage, k: Knobs, to: str) needs { OwnFile, std.sys.Host } fails { std.sys.IoError } {
+    let scene = stage.record()
+    scene.push_bytes(message(SETTINGS, std.bytes.of_str(std.json.encode(k))).view_of())
+    std.sys.Fs.write(to, packaged(std.sys.Fs.read(own_path())?, scene.view_of()))?
+}
+
+priv fn write_code(stage: Stage, folder: str, stem: str) needs { std.sys.Host } fails { std.sys.IoError, image.Error } {
+    std.sys.Fs.write("$folder/$stem.glb", stage.glb()?)?
+    std.sys.Fs.write("$folder/$stem.blood", std.bytes.of_str(stage.code(stem, "$stem.glb")))?
+}
+
+priv fn save(stage: Stage, look: Look, job: Job) -> str needs { OwnFile, std.sys.Host } fails { std.sys.IoError, image.Error } {
+    let folder = export_folder()?
+    let name = scene_name(stage)
+    if job is .Code {
+        let stem = free_name(folder, name, [".blood", ".glb"])
+        write_code(stage, folder, stem)?
+        return "Saved $stem.blood and $stem.glb in Documents\\BloodBlender"
+    }
+    let stem = free_name(folder, name, [".exe"])
+    write_program(stage, packed_knobs(stage, look), "$folder/$stem.exe")?
+    "Saved $stem.exe in Documents\\BloodBlender"
+}
+
+/// Writes this program without the console that a plain build opens.
+pub fn write_windowed(to: str) needs { OwnFile, std.sys.Host } fails { std.sys.IoError } {
+    let b = std.sys.Fs.read(own_path())?
+    windowed(mut b)
+    std.sys.Fs.write(to, b)?
+}
+
+/// Writes `to.glb`, `to.blood` and `to.exe` from a recorded scene.
+pub fn export_all(from: str, to: str, settings: str) needs { OwnFile, std.sys.Host } fails { std.sys.IoError, image.Error, Bad } {
+    let stage = Stage {}
+    let recorded = std.sys.Fs.read(from)?
+    stage.replay(recorded.view_of())?
+    let look = Look {}
+    if settings != "" { look.knobs = std.json.decode<Knobs>(std.sys.Fs.read_text(settings) catch { _ => "" }) catch { _ => fail Bad.NotJson } } else {
+        let o = Orbit {}
+        o.frame(stage, 50.0, 1.6)
+        look.knobs.set_orbit(o)
+        look.knobs.eye = 0
+    }
+    let stem = leaf(to)
+    let folder = if stem.len == to.len { "." } else { to[0..to.len - stem.len - 1].clone() }
+    write_code(stage, folder, stem)?
+    write_program(stage, packed_knobs(stage, look), "$to.exe")?
+}
+
+// ── Video ───────────────────────────────────────────────────────────────────
+
+/// A video on its way: which frame, how many samples of it, and what ffmpeg has yet to take.
+priv struct Reel {
+    on: bool = false
+    path: str = ""
+    wide: u64 = 0
+    high: u64 = 0
+    frames: u64 = 0
+    /// The frame being drawn, and how many are finished.
+    at: u64 = 0
+    samples: u64 = 0
+    need: u64 = 256
+    chunk: u64 = 2
+    begun: u64 = 0
+    waiting: std.bytes.Bytes
+    from: u64 = 0
+    /// ffmpeg has every frame, and is finishing the file.
+    ending: bool = false
+}
+
+priv fn new_reel() -> Reel { Reel { waiting: std.bytes.Bytes.with_capacity(0) } }
+
+priv fn film_words(s: Stage, look: Look) -> str {
+    let (w, h) = film_size(s.scene.output, look.knobs.size)
+    let from = if !through_camera(s, look.knobs) { "from the view shown here" } else if look.knobs.camera > 0u32 { "through ${look.camera}" } else { "through Blender's active camera, ${s.scene.active}" }
+    "$w × $h, $from. The timeline comes from Blender when it starts."
+}
+
+/// Starts a video. The answer is what to say about it, or `.None` if it is on its way.
+priv fn begin_film(mut r: Reel, mut pipe: Pipe, stage: Stage, k: Knobs, to: str) -> Option<str> needs { OwnFile, Programs, std.sys.Host } {
+    let me = own_path()
+    let beside = "${me[0..me.len - leaf(me).len]}ffmpeg.exe"
+    let .Some(ffmpeg) = find_ffmpeg(beside) else { return .Some("Video needs ffmpeg. Put ffmpeg.exe beside BloodBlender.exe, or install it.") }
+    let (wide, high) = film_size(stage.scene.output, k.size)
+    let fps = if stage.motion.frames > 0 { stage.motion.fps } else { 24.0 }
+    let started = pipe.start(ffmpeg, k.codec, wide, high, fps, to) catch { _ => false }
+    if !started { return .Some("ffmpeg would not start") }
+    r = Reel {
+        on: true, path: to.clone(), wide, high, frames: most_u64(stage.motion.frames, 1)
+        need: if k.care == 0u32 { 64 } else if k.care == 1u32 { 256 } else { 1024 }
+        begun: std.perf.now_ns(), waiting: std.bytes.Bytes.with_capacity(0)
+    }
+    .None
+}
+
+/// Every `n`th pixel of a deep picture, 8 bits a colour, to look at while it renders.
+priv fn glance(b: [u8], wide: u64, high: u64) -> (Vec<u8>, u64, u64) {
+    let n = most_u64((wide + 1279) / 1280, 1)
+    let (w, h) = (wide / n, high / n)
+    let out: Vec<u8> = Vec.with_capacity(w * h * 4)
+    for y in 0..h {
+        for x in 0..w {
+            let p = (y * n * wide + x * n) * 8
+            // The high byte of each 16 is the colour in 8 bits; a window wants blue first.
+            out.push(b[p + 5])
+            out.push(b[p + 3])
+            out.push(b[p + 1])
+            out.push(255u8)
+        }
+    }
+    (out, w, h)
+}
+
+/// One round of a video: hands over what is waiting, and draws some more of the next frame. The answer is a
+/// picture to show once a frame is finished, or words once it is all over.
+priv enum Step { Working, Shown(Vec<u8>, u64, u64), Over(str) }
+
+priv fn film_step(mut r: Reel, mut pipe: Pipe, mut stage: Stage, k: Knobs, d: bgpu.Device, mut t: Tracer) -> Step needs { Card, Programs, std.sys.Host } fails { bgpu.Error } {
+    if r.ending {
+        if pipe.running() { return .Working }
+        let good = pipe.ended_well()
+        pipe.hang_up()
+        r.on = false
+        let took = (std.perf.now_ns() - r.begun).to_f32() / 1000000000.0
+        return .Over(if good { "Saved ${leaf(r.path)} in ${span(took)}" } else { "ffmpeg could not write the video" })
+    }
+    if !pipe.ready() {
+        if pipe.running() && std.perf.now_ns() - r.begun < 20000000000 { return .Working }
+        pipe.hang_up()
+        r.on = false
+        return .Over("ffmpeg did not answer")
+    }
+    if r.from < r.waiting.len() {
+        let .Some(at) = pipe.give(r.waiting, r.from) else {
+            pipe.hang_up()
+            r.on = false
+            return .Over("ffmpeg stopped early. Is the disk full?")
+        }
+        r.from = at
+        // One frame may be drawn ahead while the last one goes out, and no more.
+        if at < r.waiting.len() && r.samples + r.chunk >= r.need { return .Working }
+    } else if r.at >= r.frames {
+        pipe.finish()
+        r.ending = true
+        return .Working
+    }
+    if r.at >= r.frames { return .Working }
+
+    let still = stage.motion.still && r.at > 0
+    if still {
+        // Nothing moves, so the one frame there is goes out again.
+        if r.from < r.waiting.len() { return .Working }
+        r.from = 0
+        r.at += 1
+        return .Working
+    }
+    if r.samples == 0 && stage.motion.frames > 0 { stage.pose(r.at.to_f32()) }
+    let aspect = r.wide.to_f32() / r.high.to_f32()
+    let view_ = k
+    if through_camera(stage, k) { view_.eye = 2 }
+    let each = least_u64(r.chunk, r.need - r.samples)
+    let last = r.samples + each >= r.need
+    let begun = std.perf.now_ns()
+    let look = Finish { exposure: k.exposure, tone: k.tone }
+    let take = Take { each, wide: r.wide, high: r.high, out_wide: r.wide, out_high: r.high, alone: true, deep: true, read: last }
+    let pixels = t.draw(d, stage, camera_of(stage, view_, aspect), lighting_of(stage, k, 10u32), look, take)?
+    r.samples += each
+    let ms = (std.perf.now_ns() - begun).to_f32() / 1000000.0
+    if ms < 25.0 && r.chunk < 64 { r.chunk += 1 } else if ms > 60.0 && r.chunk > 1 { r.chunk = most_u64(r.chunk / 2, 1) }
+    if !last { return .Working }
+    let next = std.bytes.Bytes.with_capacity(pixels.len())
+    next.push_bytes(pixels)
+    r.waiting = move next
+    r.from = 0
+    r.at += 1
+    r.samples = 0
+    let (small, w, h) = glance(pixels, r.wide, r.high)
+    .Shown(small, w, h)
+}
+
+// ── A picture ───────────────────────────────────────────────────────────────
+
+/// The longest side drawn at once. Anything larger is made of tiles, so that it fits on a small card.
+priv const TILE: u64 = 2048
+/// How far tiles overlap, so that the noise clean-up, which looks 32 pixels round, meets without a seam.
+priv const OVERLAP: u64 = 48
+priv const STILL_SAMPLES: u64 = 1024
+
+/// A picture on its way.
+priv struct Still {
+    on: bool = false
+    path: str = ""
+    wide: u64 = 0
+    high: u64 = 0
+    /// What was shown when it began: Blender may move on meanwhile.
+    shot: Shot = Shot {}
+    light: Lighting = Lighting {}
+    finish: Finish = Finish {}
+    tile: u64 = 0
+    samples: u64 = 0
+    chunk: u64 = 2
+    begun: u64 = 0
+    /// 16 bits a colour, red first.
+    deep: Vec<u8> = []
+}
+
+/// The size of a picture of what is shown: the shape on screen with the drawer shut, and as many lines as asked for.
+priv fn still_size(s: Stage, look: Look) -> (u64, u64) {
+    // The drawer this is asked from covers part of the window, but not of the picture.
+    let side = if look.drawer is .Shut { 0.0 } else { PANEL }
+    let shape = if look.shape > 0.0 { look.shape } else { (look.wide + side) / look.high }
+    let lines: u64 = if look.knobs.still == 1u32 { 1080 } else if look.knobs.still == 2u32 { 1440 } else if look.knobs.still == 3u32 { 2160 } else if look.knobs.still == 4u32 { 4320 } else {
+        let (w, h) = film_size(s.scene.output, 0u32)
+        // Through a camera this is Blender's own size exactly.
+        if (shape - w.to_f32() / h.to_f32()).abs() < 0.002 { return (w, h) }
+        least_u64(w, h)
+    }
+    // A tall picture is measured across.
+    if shape < 1.0 { (lines, (lines.to_f32() / shape + 0.5).to_u64()) } else { ((lines.to_f32() * shape + 0.5).to_u64(), lines) }
+}
+
+priv fn still_words(s: Stage, look: Look) -> str {
+    let (w, h) = still_size(s, look)
+    let from = if look.knobs.eye != 2u32 { "what the preview shows now" } else if look.knobs.camera > 0u32 { "through ${look.camera}" } else { "through ${s.scene.active}" }
+    "$w × $h, 16 bits a colour, $from."
+}
+
+priv fn tiles(n: u64) -> u64 { (n + TILE - 1) / TILE }
+
+/// One round of a picture. Words once it is all over.
+priv fn still_step(mut r: Still, stage: Stage, d: bgpu.Device, mut t: Tracer) -> Option<str> needs { Card, std.sys.Host } fails { bgpu.Error } {
+    let (across, down) = (tiles(r.wide), tiles(r.high))
+    let (tw, th) = ((r.wide + across - 1) / across, (r.high + down - 1) / down)
+    let (x0, y0) = (r.tile % across * tw, r.tile / across * th)
+    // Each tile is drawn with a margin, which is thrown away.
+    let margin: u64 = if across * down > 1 { OVERLAP } else { 0 }
+    let (w, h) = (tw + margin * 2, th + margin * 2)
+    let mid_x = (x0.to_f32() + tw.to_f32() * 0.5) / r.wide.to_f32()
+    let mid_y = (y0.to_f32() + th.to_f32() * 0.5) / r.high.to_f32()
+    let shot = if across * down > 1 { r.shot.tile(mid_x, mid_y, h.to_f32() / r.high.to_f32(), r.wide.to_f32() / r.high.to_f32()) } else { r.shot }
+    let each = least_u64(r.chunk, STILL_SAMPLES - r.samples)
+    let last = r.samples + each >= STILL_SAMPLES
+    let begun = std.perf.now_ns()
+    let pixels = t.draw(d, stage, shot, r.light, r.finish, Take { each, wide: w, high: h, out_wide: w, out_high: h, alone: true, deep: true, read: last })?
+    r.samples += each
+    let ms = (std.perf.now_ns() - begun).to_f32() / 1000000.0
+    if ms < 25.0 && r.chunk < 64 { r.chunk += 1 } else if ms > 60.0 && r.chunk > 1 { r.chunk = most_u64(r.chunk / 2, 1) }
+    if !last { return .None }
+    if r.deep.len() == 0 { r.deep = Vec.filled(r.wide * r.high * 8, 0u8) }
+    for y in 0..th {
+        if y0 + y >= r.high { break }
+        let n = least_u64(tw, r.wide - x0) * 8
+        let from = ((y + margin) * w + margin) * 8
+        let to = ((y0 + y) * r.wide + x0) * 8
+        for i in 0..n { r.deep[to + i] = pixels[from + i] }
+    }
+    r.samples = 0
+    r.tile += 1
+    if r.tile < across * down { return .None }
+    r.on = false
+    let deep = std.mem.take(mut r.deep)
+    let made = try { std.sys.Fs.write(r.path, deep_png(deep, r.wide, r.high)?)? } catch { _ => return .Some("Could not save the picture. Is the disk full?") }
+    let _ = made
+    .Some("Saved ${leaf(r.path)} in ${span((std.perf.now_ns() - r.begun).to_f32() / 1000000000.0)}")
+}
+
+// ── The loop ────────────────────────────────────────────────────────────────
+
+priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut pipe: Pipe, mut look: Look, d: bgpu.Device, mut t: Tracer, mut sh: ui.Window) -> u8
+    needs { Card, OwnFile, Programs, ui.WindowHost, std.sys.Host } fails { bgpu.Error } {
+    let w = ui.Scene.open<Msg>(1024, look.wide, look.high)
+    let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+    let text = ui.OutlineText { advance: 7.0 }
+    let slot = ui.ExternalSlot { raw: SLOT }
+    let arriving = std.bytes.Bytes.with_capacity(0)
+    let (keep, clean, filming, posing) = if rehearsal is .Some(r) { (r.keep.clone(), r.keep.ends_with("clean"), r.film, r.still) } else { ("", false, false, false) }
+    let reel = new_reel()
+    let still = Still {}
+    let wish: Job = .None
+    let motions: u64 = 0
+    let finish = Finish {}
+    let (out_wide, out_high, wide): (u64, u64, u64) = (0, 0, 0)
+    let each: u64 = 1
+    let quick: u64 = 2
+    let cost: f32 = 4.0
+    // What `Auto` has settled on, and how many pictures it has watched.
+    let (auto, watched): (u32, u64) = (1, 0)
+    let frames: u64 = 0
+    // For rehearsals: full pictures, and ones in between.
+    let (whole, filled_in): (u64, u64) = (0, 0)
+    let started = std.perf.now_ns()
+    let (posing_ns, upload_ns, window_ns): (u64, u64, u64) = (0, 0, 0)
+    let shown: f32 = -1.0
+    let last = std.perf.now_ns()
+    let (drawn, full) = (last, last)
+    look.fit = !look.alone && !look.fixed
+    look.refit = look.fit
+    if filming {
+        let name = if rehearsal is .Some(r) { r.picture.clone() } else { "" }
+        if begin_film(mut reel, mut pipe, stage, look.knobs, name) is .Some(why) { std.sys.Stdio.eprintln(why); return 11u8 }
+    }
+    loop {
+        let resting = !reel.on && !still.on && !look.knobs.playing && t.gathered >= ENOUGH || (stage.scene.objects.len() == 0 && !reel.on)
+        let open = {
+            let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 32u64)
+            sh.poll_inputs_with(if resting { 15u64 } else { 0u64 }, mut into, mut w, mut look, text, draw, on)
+        }
+        if !open { return 0u8 }
+
+        // Blender has to wait while a video is made of what it sent.
+        let heard = !reel.on && !still.on && line.listen(mut arriving, mut stage)
+        look.connected = line.connected
+        if heard { look.source = leaf(stage.hello.file) }
+        if heard || frames == 0 {
+            let names: Vec<str> = []
+            for c in stage.scene.cameras { names.push(c.name.clone()) }
+            if names != look.cameras { look.list_cameras(move names) }
+            look.active = stage.scene.active.clone()
+        }
+        if stage.motions != motions || (look.alone && frames == 0) {
+            motions = stage.motions
+            look.frames = if stage.motion.still { 0 } else { stage.motion.frames }
+            look.first = stage.motion.first
+            look.marks = []
+            for m in stage.motion.marks { look.marks.push((m.name.clone(), if m.frame > look.first { (m.frame - look.first).to_u64() } else { 0 })) }
+            let wanted = wish
+            wish = .None
+            if wanted is .Program {
+                look.note = save(stage, look, wanted) catch { _ => "Could not save it. Is the disk full, or the folder locked?" }
+                look.done = -1.0
+            } else if wanted is .Film { look.job = .Film; look.connected = false }
+        }
+
+        // ── Exports ──
+        if posing && frames == 3 {
+            if stage.motion.frames > 0 { stage.pose(look.knobs.frame) }
+            look.job = .Still
+        }
+        let job = look.job
+        look.job = .None
+        if job is .Stop {
+            if reel.on {
+                pipe.hang_up()
+                let _ = try { std.sys.Fs.remove(reel.path)? }
+                reel = new_reel()
+                let _ = line.ask(AGAIN)
+            }
+            still = Still {}
+            wish = .None
+            look.done = -1.0
+            look.shape = 0.0
+            look.note = "Stopped"
+        } else if !(job is .None) {
+            if stage.scene.objects.len() == 0 { look.note = "There is nothing to export yet" } else if job is .Code {
+                look.note = save(stage, look, job) catch { _ => "Could not save it. Is the disk full, or the folder locked?" }
+            } else if job is .Still {
+                let folder = export_folder() catch { _ => "." }
+                let (w, h) = still_size(stage, look)
+                still = Still { on: true, path: "$folder/${free_name(folder, scene_name(stage), [".png"])}.png", wide: w, high: h, light: lighting_of(stage, look.knobs, 10u32), begun: std.perf.now_ns() }
+                still.shot = camera_of(stage, look.knobs, w.to_f32() / h.to_f32())
+                still.finish = Finish { exposure: look.knobs.exposure, tone: look.knobs.tone }
+                look.done = 0.0
+                look.note = "Rendering $w × $h"
+                if rehearsal is .Some(r) { if r.still { still.path = r.picture.clone() } }
+            } else if look.connected && line.ask(RECORD) {
+                wish = job
+                look.done = 0.0
+                look.note = "Blender is playing its timeline through, one moment"
+            } else if job is .Program {
+                look.note = save(stage, look, job) catch { _ => "Could not save it. Is the disk full, or the folder locked?" }
+            } else {
+                let folder = export_folder() catch { _ => "." }
+                let ending = film_ending(look.knobs.codec)
+                let to = "$folder/${free_name(folder, scene_name(stage), [ending.clone()])}$ending"
+                look.done = 0.0
+                if begin_film(mut reel, mut pipe, stage, look.knobs, to) is .Some(why) { look.note = why; look.done = -1.0 }
+            }
+        }
+
+        let now = std.perf.now_ns()
+        let stage_px = sh.pixel_size()
+        if still.on {
+            if still_step(mut still, stage, d, mut t)? is .Some(words) {
+                look.note = words
+                look.done = -1.0
+                if posing { std.sys.Stdio.eprintln("${look.note}, ${still.wide} x ${still.high}"); return 0u8 }
+            } else {
+                let all = tiles(still.wide) * tiles(still.high)
+                look.done = (still.tile.to_f32() + still.samples.to_f32() / STILL_SAMPLES.to_f32()) / all.to_f32()
+            }
+        } else if reel.on {
+            match film_step(mut reel, mut pipe, mut stage, look.knobs, d, mut t)? {
+                .Working => ()
+                .Shown(small, sw, shigh) => {
+                    look.shape = reel.wide.to_f32() / reel.high.to_f32()
+                    if !sh.upload_external(slot, small.view_of(), sw, shigh, ui.PixelOrder.Bgra8) { return 6u8 }
+                    let took = (now - reel.begun).to_f32() / 1000000000.0
+                    look.done = reel.at.to_f32() / reel.frames.to_f32()
+                    look.note = "Frame ${reel.at} of ${reel.frames}, about ${span(took / reel.at.to_f32() * (reel.frames - reel.at).to_f32())} left"
+                }
+                .Over(words) => {
+                    look.note = words
+                    look.done = -1.0
+                    look.shape = 0.0
+                    let _ = line.ask(AGAIN)
+                    if filming { std.sys.Stdio.eprintln(look.note); return if look.note.starts_with("Saved") { 0u8 } else { 12u8 } }
+                }
+            }
+        } else {
+            // ── The picture ──
+            let playing = look.knobs.playing && look.frames > 1
+            if keep != "" && look.alone { look.knobs.frame = (look.knobs.frame.to_u64() + 1).to_f32() } else if playing {
+                look.knobs.frame += (now - last).to_f32() / 1000000000.0 * stage.motion.fps
+                while look.knobs.frame >= look.frames.to_f32() { look.knobs.frame -= look.frames.to_f32() }
+            }
+            let due = !playing || keep != "" || now - drawn > 7000000
+            let moved = look.alone && look.frames > 1 && due && shown != look.knobs.frame
+            if moved {
+                let from = std.perf.now_ns()
+                stage.pose(look.knobs.frame)
+                posing_ns += std.perf.now_ns() - from
+                shown = look.knobs.frame
+            }
+            if look.fit && (heard || look.refit) && stage.scene.objects.len() > 0 {
+                let o = look.knobs.orbit()
+                o.frame(stage, look.knobs.lens, look.wide / look.high)
+                look.knobs.set_orbit(o)
+                look.refit = false
+            }
+
+            // As many pixels as the window really has. Fewer are drawn, and enlarged to fit.
+            let side = if look.alone || look.drawer is .Shut { 0.0 } else { PANEL }
+            let scale = if stage_px.w > 0u32 { stage_px.w.to_f32() / most(look.wide + side, 1.0) } else { 1.0 }
+            // A camera shows its whole frame, in the shape Blender renders it.
+            look.shape = 0.0
+            if look.knobs.eye == 2u32 && picked_camera(stage, look.knobs) is .Some(_) {
+                let (fw, fh) = film_size(stage.scene.output, 0u32)
+                look.shape = fw.to_f32() / fh.to_f32()
+            }
+            let (pic_wide, pic_high) = look.picture_size()
+            if frames % 15 == 0 { look.film = film_words(stage, look); look.picture = still_words(stage, look) }
+            let level = if look.knobs.quality > 2u32 { auto } else { look.knobs.quality }
+            let ratio: f32 = if level == 0u32 { 0.5 } else if level == 1u32 { 0.667 } else { 1.0 }
+            let new_out_wide = most_u64((pic_wide * scale).to_u64(), 16)
+            let new_out_high = most_u64((pic_high * scale).to_u64(), 16)
+            let new_wide = if level > 1u32 { new_out_wide } else { most_u64((new_out_wide.to_f32() * ratio).to_u64(), 16) }
+            let high = if level > 1u32 { new_out_high } else { most_u64((new_out_high.to_f32() * ratio).to_u64(), 16) }
+            let shot = camera_of(stage, look.knobs, pic_wide / pic_high)
+            let light = lighting_of(stage, look.knobs, 6u32)
+            let new_finish = Finish { exposure: look.knobs.exposure, tone: look.knobs.tone }
+            let resized = new_out_wide != out_wide || new_out_high != out_high || new_wide != wide
+            let stale = heard || moved || resized || shot != look.shot || new_finish != finish || !t.lit_by(light)
+            if stage.scene.objects.len() > 0 && (stale || (t.gathered < ENOUGH && !playing)) {
+                out_wide = new_out_wide
+                out_high = new_out_high
+                wide = new_wide
+                finish = new_finish
+                // A card that needs longer than a sixtieth of a second for a full picture gets pictures in between.
+                let between = moved && playing && keep == "" && cost > 13.0 && now - full < 40000000 && !resized || (keep.ends_with("between") && moved && frames > 6 && frames % 2 == 1)
+                let n = if clean { 160 } else if keep != "" { 4 } else if between { 1 } else if stale { quick } else { each }
+                let begun = std.perf.now_ns()
+                let pixels = t.draw(d, stage, shot, light, finish, Take { each: n, wide, high, out_wide, out_high, between, late: playing && keep == "" })?
+                look.shot = shot
+                let end = std.perf.now_ns()
+                let ms = (end - begun).to_f32() / 1000000.0
+                drawn = now
+                if between { filled_in += 1 } else {
+                    whole += 1
+                    full = now
+                    cost += (ms - cost) * 0.15
+                    if stale { if ms > 11.0 && quick > 1 { quick -= 1 } else if ms < 6.0 && quick < 16 { quick += 1 } }
+                    else if ms < ROUND * 0.5 && each < 8 { each += 1 } else if ms > ROUND && each > 1 { each -= 1 }
+                    // `Auto` watches for a while, then settles once.
+                    watched += 1
+                    if look.knobs.quality > 2u32 && watched == 40 {
+                        let one = cost / n.to_f32()
+                        if one > 14.0 { auto = 0 } else if one < 2.5 { auto = 2 }
+                    }
+                }
+                if frames % 10 == 0 { look.pace = "$out_wide × $out_high, ${std.f32.round(ms).to_u64()} ms" }
+                if keep != "" && frames > 10 { let _ = try { std.sys.Fs.write("$keep/${1000 + frames}_${look.knobs.frame.to_u64()}_${out_wide}x$out_high.raw", pixels.clone())? } catch { _ => return 8u8 } }
+                let from = std.perf.now_ns()
+                if !sh.upload_external(slot, pixels.view_of(), out_wide, out_high, ui.PixelOrder.Bgra8) { return 6u8 }
+                upload_ns += std.perf.now_ns() - from
+            }
+        }
+        last = now
+
+        let from = std.perf.now_ns()
+        w.invalidate()
+        let kind = w.step_host_with(look, mut sh, draw)
+        if !(kind is ui.engine.FrameKind.Idle) {
+            let _ = if rehearsal is .Some(_) { sh.present_offscreen(mut w, kind, true) } else { sh.present(mut w, kind, true) }
+        }
+        if w.rect_of(ui.key("root").child("middle").child("stage")) is .Some(r) { if r.w > 0.0 && r.h > 0.0 { look.wide = r.w; look.high = r.h } }
+        window_ns += std.perf.now_ns() - from
+        frames += 1
+        if rehearsal is .Some(r) {
+            if frames >= r.frames {
+                std.sys.Stdio.eprintln("stage ${look.wide} x ${look.high} pt, ${look.pace}, drawn at $wide wide, $quick at a time, auto $auto, $whole whole and $filled_in between in ${(std.perf.now_ns() - started) / 1000000} ms")
+                let n = most_u64(whole + filled_in, 1) * 1000
+                std.sys.Stdio.eprintln("microseconds a picture: pose ${posing_ns / n}, shapes ${t.spent[0] / n}, place ${t.spent[1] / n}, hand over ${t.spent[2] / n}, card and back ${t.spent[3] / n}, upload ${upload_ns / n}, window ${window_ns / n}")
+                if r.scene == "live" {
+                    // What came over the line, to look at or to export later.
+                    let kept = stage.record()
+                    let _ = try { std.sys.Fs.write("${r.picture}.bb01", kept.view_of().to_vec())? } catch { _ => return 8u8 }
+                }
+                return if sh.screenshot(r.picture) { 0u8 } else { 7u8 }
+            }
+        }
+    }
+}
+
+/// Opens the window, or draws it unseen for a rehearsal.
+pub fn window(rehearsal: Option<Rehearsal>, start_hidden: bool) -> u8 needs { Card, OwnFile, Programs, ui.WindowHost, std.Unsafe, std.sys.Host } {
+    let stage = Stage {}
+    let look = Look {}
+    let (w, h) = if rehearsal is .Some(r) { (r.wide, r.high) } else { (1100.0f32, 760.0f32) }
+    let scene = if rehearsal is .Some(r) { r.scene.clone() } else { "" }
+    if scene == "" || scene == "self" {
+        let me = std.sys.Fs.read(own_path()) catch { _ => [] }
+        if cargo(me) is .Some((from, to)) {
+            let _ = try { stage.replay(me[from..to])? } catch { _ => return 3u8 }
+            look.alone = true
+            look.knobs = std.json.decode<Knobs>(stage.settings) catch { _ => Knobs {} }
+        }
+    } else if scene != "live" {
+        let _ = try { stage.replay(std.sys.Fs.read(scene)?.view_of())? } catch { _ => return 3u8 }
+    }
+    if rehearsal is .Some(r) {
+        if r.settings != "" {
+            look.knobs = std.json.decode<Knobs>(std.sys.Fs.read_text(r.settings) catch { _ => "" }) catch { _ => return 10u8 }
+            look.fixed = true
+        }
+        // Pictures are kept from a scene that plays, as in an EXE.
+        if r.keep != "" { look.alone = true }
+    }
+    look.wide = w
+    look.high = h
+    let title = if look.alone { stage.scene.name.clone() } else { "BloodBlender" }
+    let mode = if rehearsal is .Some(_) { ui.SurfaceMode.Headless { scale: .Scale1x } } else { ui.SurfaceMode.Standard { start_hidden, min_w_pt: 560.0, min_h_pt: 420.0 } }
+
+    let instance = open_graphics()
+    defer instance.close()
+    let card = instance.request_adapter(power_preference: .HighPerformance) catch { _ => { std.sys.Stdio.eprintln("No graphics card with Vulkan was found"); return 4u8 } }
+    defer card.close()
+    let device = open_device(card) catch { _ => { std.sys.Stdio.eprintln("This graphics card cannot trace rays"); return 5u8 } }
+    defer device.close()
+    let t = Tracer.new(device)
+    let live = if rehearsal is .Some(_) { scene == "live" } else { !look.alone }
+    let line = if !live { Line.silent() } else {
+        Line.open() catch { _ => { look.note = "Another BloodBlender window is already listening to Blender"; Line.silent() } }
+    }
+    let pipe = Pipe.idle()
+    let sh = ui.Window.open(w, h, title, .Dark, mode)
+    let code = if !sh.is_open() { 2u8 } else {
+        run(rehearsal, mut stage, mut line, mut pipe, mut look, device, mut t, mut sh) catch { bgpu.Error { message, .. } => { std.sys.Stdio.eprintln("The card gave up: $message"); 1u8 } }
+    }
+    sh.close()
+    line.close()
+    pipe.close()
+    code
+}

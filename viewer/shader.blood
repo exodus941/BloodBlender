@@ -13,6 +13,9 @@ struct Frame {
     // Where the camera was when the picture last changed: the eye with w 1 if there was one, right, up, and
     // ahead with w half the height.
     was_eye: vec4f, was_right: vec4f, was_up: vec4f, was_ahead: vec4f,
+    // How far this picture is shifted, in parts of a pixel; how much of a pixel its samples cover; and 1 for a
+    // picture in between, which only looks for where surfaces went and keeps their light.
+    shift: vec4f,
 }
 // One object in the scene: where its triangles start, and its normals turned to the world.
 struct Thing { first: vec4u, nx: vec4f, ny: vec4f, nz: vec4f }
@@ -52,6 +55,18 @@ struct Light {
 // about as much as the eye would see of it. Light that falls on things is left alone, as holding it would darken
 // every edge.
 @group(0) @binding(15) var<storage, read_write> soft: array<vec4f>;
+@group(0) @binding(16) var<storage, read> kept_paint: array<vec4f>;
+@group(0) @binding(17) var<storage, read> kept_guide: array<vec4f>;
+
+// Whether the last picture has light for the surface a pixel shows now.
+fn known(i: u32) -> bool {
+    let way = track[i];
+    if (way.w < 0.5) { return false; }
+    let q = vec2i(floor(way.xy)); let size = vec2i(F.size.xy);
+    if (any(q < vec2i(0)) || any(q >= size)) { return false; }
+    let j = u32(q.y * size.x + q.x);
+    return kept_paint[j].w == paint[i].w && (paint[i].w < 0.5 || abs(kept_guide[j].w - way.z) < 0.02 * way.z);
+}
 
 const PI = 3.14159265;
 var<private> seed: vec4u;
@@ -290,7 +305,7 @@ fn trace(@builtin(global_invocation_id) id: vec3u) {
         // The first ray goes through the middle of the pixel, so that what a pixel shows does not jump about.
         let first = s == 0 && F.size.w == 0.0;
         if (first) { r = vec4f(0.5, 0.5, 0.0, 0.0); }
-        let spot = (vec2f(id.xy) + r.xy - F.size.xy * 0.5) / F.size.y * 2.0 * F.ahead.w;
+        let spot = (vec2f(id.xy) + 0.5 + F.shift.xy + (r.xy - 0.5) * F.shift.z - F.size.xy * 0.5) / F.size.y * 2.0 * F.ahead.w;
         let aim = F.ahead.xyz + F.right.xyz * spot.x - F.up.xyz * spot.y;
         let lens = disc(r.zw) * F.eye.w;
         let o = F.eye.xyz + F.right.xyz * lens.x + F.up.xyz * lens.y;
@@ -314,6 +329,7 @@ fn trace(@builtin(global_invocation_id) id: vec3u) {
         if (s == 0) { one = h; } else if (track[i].w < 1.5 && h.t >= 0.0 && one.t >= 0.0 && (h.paint != one.paint || dot(h.n, one.n) < 0.8)) {
             track[i].w += 2.0;
         }
+        if (F.shift.w > 0.5 && known(i)) { total[i] = vec4f(0.0); soft[i] = vec4f(0.0); return; }
         let c = follow(o, d, h);
         // One wild sample would leave a white dot for a hundred frames.
         let top = max(c.x, max(c.y, c.z));
@@ -332,7 +348,12 @@ fn trace(@builtin(global_invocation_id) id: vec3u) {
 /// Mixes this picture's light with what the same surfaces had before. Light and the surfaces' own colour are
 /// kept apart, and both are averaged over time.
 pub const CARRY_WGSL: str = r#"
-struct Carry { size: vec2f, fresh: f32, most_: f32 }
+struct Carry {
+    size: vec2f, fresh: f32, most_: f32,
+    shift: vec2f,   // of the last picture
+    still: f32,     // 1 if nothing moved, so that each pixel is its own past
+    larger: f32,    // 1 if the picture is shown larger than it is drawn
+}
 @group(0) @binding(0) var<uniform> P: Carry;
 @group(0) @binding(1) var<storage, read> total: array<vec4f>;
 @group(0) @binding(2) var<storage, read> paint: array<vec4f>;
@@ -364,7 +385,9 @@ fn carry(@builtin(global_invocation_id) id: vec3u) {
         var sum = vec4f(0.0); var tint = vec3f(0.0); var weight = 0.0;
         let from_ = track[i];
         if ((from_.w == 1.0 || from_.w == 3.0) && P.most_ > 0.0) {
-            let p = from_.xy - 0.5; let base = vec2i(floor(p)); let f = p - floor(p);
+            var p = from_.xy - 0.5 - P.shift;
+            if (P.still > 0.5) { p = vec2f(at); }
+            let base = vec2i(floor(p)); let f = p - floor(p);
             for (var k = 0; k < 4; k++) {
                 let step_ = vec2i(k & 1, k >> 1u); let q = base + step_;
                 if (any(q < vec2i(0)) || any(q >= size)) { continue; }
@@ -390,17 +413,26 @@ fn carry(@builtin(global_invocation_id) id: vec3u) {
                     let p = clamp(at + vec2i(x, y), vec2i(0), size - 1); let j = u32(p.y * size.x + p.x);
                     if (!edge && (split(j) || paint[j].w != paint[i].w)) { continue; }
                     var c = soft[j].rgb / max(total[j].w, 1.0);
+                    if (total[j].w < 0.5) { continue; }
                     if (!edge) { c = now(j); }
                     mean += c; square += c * c; n += 1.0;
                 }
             }
-            mean /= n;
-            let wide = sqrt(max(square / n - mean * mean, vec3f(0.0))) * 1.5 + 0.02 * mean;
+            mean /= max(n, 1.0);
+            var wide = sqrt(max(square / max(n, 1.0) - mean * mean, vec3f(0.0))) * 1.5 + 0.02 * mean;
+            // With nothing new to compare with, or nothing changing, the past stands as it is.
+            if (total[i].w < 0.5 || P.still > 0.5) { wide = vec3f(1e9); }
             old[i] = vec4f(clamp(sum.rgb, mean - wide, mean + wide), min(sum.w, P.most_));
             old_paint[i] = vec4f(select(max(tint, vec3f(0.0001)), vec3f(0.0), edge), 0.0);
         }
     }
     let n = total[i].w;
+    if (n + old[i].w < 0.5) {
+        // Nothing is known of this pixel at all: it borrows the nearest colour until the next full picture.
+        let q = clamp(vec2i(floor(track[i].xy)), vec2i(0), size - 1); let j = u32(q.y * size.x + q.x);
+        mixed[i] = vec4f(kept[j].rgb * kept_paint[j].rgb, -0.5); mixed_paint[i] = vec4f(1.0, 1.0, 1.0, paint[i].w);
+        return;
+    }
     if (edge) {
         // It may have looked whole when this picture began.
         // `old` is a finished colour if the pixel was already known to be split, which its paint of 0 tells.
@@ -411,7 +443,8 @@ fn carry(@builtin(global_invocation_id) id: vec3u) {
     } else {
         let h = old[i]; let k = n / (n + h.w);
         mixed[i] = vec4f(mix(h.rgb, now(i), k), n + h.w);
-        mixed_paint[i] = vec4f(mix(old_paint[i].rgb, paint[i].rgb, k), paint[i].w);
+        // Shown larger, a pixel's own colour must be the one at this picture's shift, or detail would smear.
+        mixed_paint[i] = vec4f(mix(old_paint[i].rgb, paint[i].rgb, max(k, P.larger)), paint[i].w);
     }
 }
 "#
@@ -437,7 +470,7 @@ fn smooth_pass(@builtin(global_invocation_id) id: vec3u) {
     let mid = light(i); let g = guide[i];
     // The blur fades as real samples take over.
     let gathered = from_[i].w;
-    let strength = P.strength / sqrt(max(gathered, 1.0)) * clamp((400.0 - gathered) / 100.0, 0.0, 1.0);
+    let strength = P.strength / sqrt(max(gathered, 1.0)) * clamp((8192.0 - gathered) / 4096.0, 0.0, 1.0);
     if (strength <= 0.0 || g.w >= 1e8 || gathered < 0.0) { into[i] = vec4f(mid, gathered); return; }
     var shine = dot(mid, vec3f(0.2126, 0.7152, 0.0722));
     if (P.first > 0.5) {
@@ -478,7 +511,15 @@ fn smooth_pass(@builtin(global_invocation_id) id: vec3u) {
 "#
 
 pub const FINISH_WGSL: str = r#"
-struct Finish { size: vec2f, exposure: f32, tone: f32, picked: f32, fresh: f32, part: f32, b: f32 }
+struct Finish {
+    size: vec2f, exposure: f32, tone: f32,
+    out: vec2f,     // the size it is shown at
+    shift: vec2f,
+    part: f32,
+    free: f32,      // 1 once a still picture may settle without being held to its neighbours
+    deep: f32,      // 1 to write 16 bits a colour, for video
+    b: f32,
+}
 // `part` is how much of a pixel is new; the rest is what its surface looked like in the last picture.
 @group(0) @binding(0) var<uniform> P: Finish;
 @group(0) @binding(1) var<storage, read> from_: array<vec4f>;
@@ -528,23 +569,56 @@ fn steady(at: vec2i, i: u32) -> vec3f {
     let wide = sqrt(max(square / 9.0 - mean * mean, vec3f(0.0))) * 1.25 + 0.004;
     return mix(clamp(old, mean - wide, mean + wide), c, P.part);
 }
-fn number(p: vec2i) -> f32 { let q = clamp(p, vec2i(0), vec2i(P.size) - 1); return paint[u32(q.y * i32(P.size.x) + q.x)].w; }
+fn before(q: vec2i) -> vec3f { let s = vec2i(P.out); let p = clamp(q, vec2i(0), s - 1); return last[u32(p.y * s.x + p.x)].rgb; }
+// The last picture between its pixels, by a curve that keeps it sharp (Catmull-Rom).
+fn sharp(p: vec2f) -> vec3f {
+    let base = floor(p); let f = p - base;
+    let a = f * (-0.5 + f * (1.0 - 0.5 * f)); let b = 1.0 + f * f * (-2.5 + 1.5 * f);
+    let c = f * (0.5 + f * (2.0 - 1.5 * f)); let d = f * f * (-0.5 + 0.5 * f);
+    let x = vec4f(a.x, b.x, c.x, d.x); let y = vec4f(a.y, b.y, c.y, d.y);
+    var sum = vec3f(0.0);
+    for (var j = 0; j < 4; j++) { for (var i = 0; i < 4; i++) { sum += before(vec2i(base) + vec2i(i - 1, j - 1)) * x[i] * y[j]; } }
+    return clamp(sum, vec3f(0.0), vec3f(1.0));
+}
+// A pixel of the larger picture: the drawn samples near it, and what its surface looked like in the last one.
+fn enlarge(at: vec2i) -> vec3f {
+    let low = vec2i(P.size); let ratio = P.out / P.size;
+    let q = (vec2f(at) + 0.5) / ratio; let mid = vec2i(floor(q - P.shift));
+    var sum = vec3f(0.0); var weight = 0.0; var best = 0.0;
+    var mean = vec3f(0.0); var square = vec3f(0.0);
+    var near = clamp(mid, vec2i(0), low - 1);
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            let p = clamp(mid + vec2i(x, y), vec2i(0), low - 1); let j = u32(p.y * low.x + p.x);
+            let c = screen(j); let d = (vec2f(p) + 0.5 + P.shift - q) * ratio;
+            let w = exp(-dot(d, d) * 1.1);
+            sum += c * w; weight += w; best = max(best, w); mean += c; square += c * c;
+            if (guide[j].w < guide[u32(near.y * low.x + near.x)].w) { near = p; }
+        }
+    }
+    let c = sum / max(weight, 1e-6);
+    let way = track[u32(near.y * low.x + near.x)];
+    if (P.part >= 1.0 || (way.w != 1.0 && way.w != 3.0)) { return c; }
+    let p = vec2f(at) + (way.xy - (vec2f(near) + 0.5 + P.shift)) * ratio;
+    if (any(p < vec2f(0.0)) || any(p > P.out - 1.0)) { return c; }
+    mean /= 9.0;
+    var wide = sqrt(max(square / 9.0 - mean * mean, vec3f(0.0))) * 1.4 + 0.004;
+    if (P.free > 0.5) { wide = vec3f(1.0); }
+    // Where no sample fell close by, the past says more.
+    return mix(clamp(sharp(p), mean - wide, mean + wide), c, P.part * clamp(best * 1.2, 0.05, 1.0));
+}
 
 @compute @workgroup_size(8, 8)
 fn finish(@builtin(global_invocation_id) id: vec3u) {
-    if (f32(id.x) >= P.size.x || f32(id.y) >= P.size.y) { return; }
-    let i = id.y * u32(P.size.x) + id.x;
-    var c = steady(vec2i(id.xy), i);
+    if (f32(id.x) >= P.out.x || f32(id.y) >= P.out.y) { return; }
+    let i = id.y * u32(P.out.x) + id.x;
+    var c: vec3f;
+    if (P.out.x > P.size.x) { c = enlarge(vec2i(id.xy)); } else { c = steady(vec2i(id.xy), i); }
     shown[i] = vec4f(c, 1.0);
-    // A red line round the picked part.
-    if (P.picked > 0.5) {
-        let p = vec2i(id.xy); let me = number(p) == P.picked;
-        var edge = false;
-        for (var k = 0; k < 8; k++) {
-            let a = f32(k) * 0.785398;
-            if ((number(p + vec2i(round(vec2f(cos(a), sin(a)) * 2.0))) == P.picked) != me) { edge = true; }
-        }
-        if (edge) { c = vec3f(0.94, 0.16, 0.18); }
+    if (P.deep > 0.5) {
+        let v = vec3u(clamp(c, vec3f(0.0), vec3f(1.0)) * 65535.0 + 0.5);
+        into[i * 2u] = v.r | (v.g << 16u); into[i * 2u + 1u] = v.b | 0xFFFF0000u;
+        return;
     }
     let grain = (fract(52.9829189 * fract(dot(vec2f(id.xy), vec2f(0.06711056, 0.00583715)))) - 0.5) / 255.0;
     let q = vec3u(clamp((c + grain) * 255.0 + 0.5, vec3f(0.0), vec3f(255.0)));

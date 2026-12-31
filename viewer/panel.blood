@@ -1,4 +1,5 @@
-/// What the window shows: the picture, and a panel of settings beside it.
+/// What the window shows: a slim bar, the picture, and a drawer of settings or exports. A packaged EXE shows the
+/// picture and a bar to play it with.
 namespace bloodblender
 
 pub const PANEL: f32 = 304.0
@@ -9,23 +10,18 @@ pub const SLOT: u32 = 1
 /// Every setting, in one flat block so that a packaged EXE can carry it.
 @derive(Copy, Eq, std.Json)
 pub struct Knobs {
-    /// 0 orbit, 1 Blender's 3D view, 2 Blender's camera.
-    pub eye: u32 = 0
+    /// 0 orbit, 1 Blender's 3D view, 2 a camera.
+    pub eye: u32 = 1
+    /// 0 whichever camera Blender uses, or a camera's place in the list, plus one.
+    pub camera: u32 = 0
     pub lens: f32 = 50.0
-    /// How far out of focus the background goes; 0 is sharp.
-    pub blur: f32 = 0.0
     /// 0 picks for itself, 1 Blender's lights, 2 the studio.
     pub light: u32 = 0
     pub sky: f32 = 1.0
-    pub sun: f32 = 0.0
-    pub sun_turn: f32 = 320.0
-    pub sun_high: f32 = 45.0
     pub exposure: f32 = 0.0
     pub tone: u32 = 0
-    pub bounces: f32 = 6.0
-    pub smooth: bool = true
-    /// 0 half, 1 three quarters, 2 every pixel.
-    pub sharp: u32 = 2
+    /// How large it is drawn before it is enlarged: 0 fast, 1 balanced, 2 every pixel, 3 as fits the card.
+    pub quality: u32 = 1
     pub at_x: f32 = 0.0
     pub at_y: f32 = 0.0
     pub at_z: f32 = 0.6
@@ -35,6 +31,12 @@ pub struct Knobs {
     /// Where the timeline stands, in frames from its start.
     pub frame: f32 = 0.0
     pub playing: bool = false
+    /// The video: 0 H.264, 1 H.265, 2 ProRes; 0 Blender's size, 1 1080p, 2 4K; 0 good, 1 high, 2 best.
+    pub codec: u32 = 0
+    pub size: u32 = 0
+    pub care: u32 = 1
+    /// The picture: 0 Blender's size, 1 1080p, 2 1440p, 3 4K, 4 8K.
+    pub still: u32 = 0
 }
 
 pub fn Knobs.orbit(k: Knobs) -> Orbit { Orbit { at: [k.at_x, k.at_y, k.at_z], turn: k.turn, high: k.high, far: k.far } }
@@ -49,15 +51,19 @@ pub fn Knobs.set_orbit(mut k: Knobs, o: Orbit) {
 }
 
 @derive(Copy, Eq)
-pub enum Knob { Lens, Blur, Sky, Sun, SunTurn, SunHigh, Exposure, Bounces }
+pub enum Knob { Sky, Exposure }
 
 @derive(Copy, Eq)
-pub enum Job { None, Picture, Models, Code, Program, Flag, Select, Record, Live }
+pub enum Job { None, Code, Program, Film, Still, Stop }
+
+@derive(Copy, Eq)
+pub enum Drawer { Shut, Settings, Export }
 
 @derive(Copy, Eq)
 pub enum Msg {
-    Grab(f32, f32, bool), Drag(f32, f32), Let(f32, f32), Lose, Zoom(f32)
-    Turn(Knob, f32), Eye(u32), Light(u32), Tone(u32), Sharp(u32), Smooth, Frame, Do(Job), Panel, Play, Seek(f32)
+    Grab(f32, f32, bool), Drag(f32, f32), Let, Zoom(f32)
+    Turn(Knob, f32), Eye(u32), Camera(u32), Light(u32), Tone(u32), Quality(u32), Codec(u32), Size(u32), Care(u32), Still(u32)
+    Frame, Do(Job), Open(Drawer), Bar, Play, Seek(f32)
 }
 
 /// Everything the window draws from.
@@ -65,22 +71,29 @@ pub struct Look {
     pub knobs: Knobs = Knobs {}
     pub wide: f32 = 1000.0
     pub high: f32 = 800.0
-    /// A packaged scene has no panel and no Blender.
+    /// The shape of what is shown, if it is not the window's: a video being rendered.
+    pub shape: f32 = 0.0
+    /// A packaged scene has no Blender and no drawer.
     pub alone: bool = false
-    pub panel: bool = true
+    pub drawer: Drawer = .Shut
+    pub bar: bool = true
     /// The view was set beforehand, by a rehearsal.
     pub fixed: bool = false
     pub connected: bool = false
     pub source: str = ""
-    pub counts: str = ""
     pub pace: str = ""
     pub note: str = ""
-    /// The picked object's place in the scene plus one, and its name.
-    pub picked: u32 = 0
-    pub picked_name: str = ""
     pub job: Job = .None
-    /// Where a click landed, until the loop looks up what is there.
-    pub click: Option<(f32, f32)> = .None
+    /// How far an export has come, from 0 to 1, or below 0 if there is none.
+    pub done: f32 = -1.0
+    /// What a video would come out as.
+    pub film: str = ""
+    /// And a picture.
+    pub picture: str = ""
+    /// Blender's cameras by name, the picked one's name, and the one Blender uses.
+    pub cameras: Vec<str> = []
+    pub camera: str = ""
+    pub active: str = ""
     /// Keep the whole scene in view as it grows, until the camera is moved by hand.
     pub fit: bool = true
     pub refit: bool = false
@@ -88,40 +101,33 @@ pub struct Look {
     pub frames: u64 = 0
     pub first: u32 = 1
     pub marks: Vec<(str, u64)> = []
-    /// The scene follows the timeline here, not Blender.
-    pub posed: bool = false
     /// The camera last drawn from, so that dragging carries on from it.
     pub shot: Shot = Shot {}
     priv held: u32 = 0
-    priv moved: f32 = 0.0
     priv x: f32 = 0.0
     priv y: f32 = 0.0
 }
 
 pub fn Look.value(s: Look, k: Knob) -> f32 {
     match k {
-        .Lens => s.knobs.lens
-        .Blur => s.knobs.blur
         .Sky => s.knobs.sky
-        .Sun => s.knobs.sun
-        .SunTurn => s.knobs.sun_turn
-        .SunHigh => s.knobs.sun_high
         .Exposure => s.knobs.exposure
-        .Bounces => s.knobs.bounces
     }
 }
 
-priv fn Look.put(mut s: Look, k: Knob, x: f32) {
-    match k {
-        .Lens => s.knobs.lens = x
-        .Blur => s.knobs.blur = x
-        .Sky => s.knobs.sky = x
-        .Sun => s.knobs.sun = x
-        .SunTurn => s.knobs.sun_turn = x
-        .SunHigh => s.knobs.sun_high = x
-        .Exposure => s.knobs.exposure = x
-        .Bounces => s.knobs.bounces = x
-    }
+/// How large the picture is on the stage, in points: all of it, or as much as its shape allows.
+pub fn Look.picture_size(s: Look) -> (f32, f32) {
+    if s.shape <= 0.0 { (s.wide, s.high) } else if s.wide / s.high > s.shape { (s.high * s.shape, s.high) } else { (s.wide, s.wide / s.shape) }
+}
+
+/// Takes in Blender's list of cameras, and finds the picked one in it again.
+pub fn Look.list_cameras(mut s: Look, move names: Vec<str>) {
+    if s.camera != "" {
+        s.knobs.camera = 0
+        for i in 0..names.len() { if names[i] == s.camera { s.knobs.camera = (i + 1).to_u32() } }
+        if s.knobs.camera == 0u32 { s.camera = "" }
+    } else if s.knobs.camera > 0u32 && s.knobs.camera.to_u64() <= names.len() { s.camera = names[s.knobs.camera.to_u64() - 1].clone() }
+    s.cameras = move names
 }
 
 // ── Pieces ──────────────────────────────────────────────────────────────────
@@ -130,32 +136,32 @@ priv fn ink(mut v: ui.View<Msg>, size: f32, face: u8, color: ui.Color) -> ui.Sty
     v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(color) })
 }
 
-/// One decimal, or none where a tenth means nothing.
-priv fn figure(x: f32, whole: bool) -> str {
+/// One decimal.
+priv fn figure(x: f32) -> str {
     let tenths = std.f32.round(x.abs() * 10.0).to_u64()
     let sign = if x < 0.0 && tenths > 0 { "-" } else { "" }
-    if whole { "$sign${std.f32.round(x.abs()).to_u64()}" } else { "$sign${tenths / 10}.${tenths % 10}" }
+    "$sign${tenths / 10}.${tenths % 10}"
 }
 
-priv fn dial(mut v: ui.View<Msg>, s: Look, key: str, label: str, k: Knob, least_: f32, most_: f32, step: f32, unit: str) {
+priv fn dial(mut v: ui.View<Msg>, s: Look, key: str, label: str, k: Knob, least_: f32, most_: f32, unit: str) {
     let t = ui.Theme.dark()
     let muted = ink(mut v, 12.0, 0u8, t.muted)
     let bright = ink(mut v, 12.0, 0u8, t.text)
     v.col(key, ui.Box { gap: 4.0 }) { mut v =>
         v.row("words", ui.Box { justify: .SpaceBetween }) { mut v =>
             v.text("name", label, muted)
-            v.text("value", "${figure(s.value(k), step >= 1.0)}$unit", bright)
+            v.text("value", "${figure(s.value(k))}$unit", bright)
         }
-        ui.kit.slider(mut v, "slide", label, s.value(k), ui.kit.SliderSpec { min: least_, max: most_, step, width: INNER }, .Dark, |x| Msg.Turn(k, x))
+        ui.kit.slider(mut v, "slide", label, s.value(k), ui.kit.SliderSpec { min: least_, max: most_, step: 0.1, width: INNER }, .Dark, |x| Msg.Turn(k, x))
     }
 }
 
 /// A choice of a few words, with a label over it.
-priv fn choice(mut v: ui.View<Msg>, key: str, label: str, words: [str], picked: u32, pick: |u64| -> Msg) {
+priv fn choice(mut v: ui.View<Msg>, key: str, label: str, words: [str], picked: u32, width: f32, pick: |u64| -> Msg) {
     let muted = ink(mut v, 12.0, 0u8, ui.Theme.dark().muted)
-    v.col(key, ui.Box { gap: 4.0 }) { mut v =>
-        v.text("name", label, muted)
-        ui.kit.segments(mut v, "words", words, picked.to_u64(), INNER, .Dark, |i| pick(i))
+    v.col(key, ui.Box { gap: 4.0, w: .Fixed { pt: width } }) { mut v =>
+        if label.len > 0 { v.text("name", label, muted) }
+        ui.kit.segments(mut v, "words", words, picked.to_u64(), width, .Dark, |i| pick(i))
     }
 }
 
@@ -170,16 +176,16 @@ priv fn draw_icon(mut v: ui.View<Msg>, strokes: [f32], color: ui.Color) {
     }
 }
 
-priv fn press(mut v: ui.View<Msg>, key: str, label: str, strokes: [f32], strong: bool, msg: Msg) {
+priv fn press(mut v: ui.View<Msg>, key: str, label: str, strokes: [f32], strong: bool, w: ui.Sizing, msg: Msg) {
     let t = ui.Theme.dark()
     let color = if strong { ui.Color.from_rgb(0xffffffu32, 1.0) } else { t.text }
     let st = v.style(ui.Style {
         bg: .Some(if strong { t.accent } else { t.border })
         hover_bg: .Some(if strong { ui.Color.from_rgb(0xb91c1cu32, 1.0) } else { ui.Color.from_rgb(0x3f3f46u32, 1.0) })
-        radius: 6.0
+        radius: 6.0, pad: ui.Insets.xy(12.0, 0.0)
     })
     let words = v.style(ui.Style { font: ui.Font.sized(12.0, 0u8), color: .Some(color), text_trim: .Cap })
-    v.row(key, ui.Box { style: st, w: .Fill, h: .Fixed { pt: 32.0 }, gap: 8.0, align: .Center, justify: .Center }) { mut v =>
+    v.row(key, ui.Box { style: st, w, h: .Fixed { pt: 32.0 }, gap: 8.0, align: .Center, justify: .Center }) { mut v =>
         v.on_click(msg)
         v.describe_label(label)
         draw_icon(mut v, strokes, color)
@@ -197,29 +203,147 @@ priv fn heading(mut v: ui.View<Msg>, text: str) {
 pub fn draw(s: Look, mut v: ui.View<Msg>) {
     let t = ui.Theme.dark()
     let root = v.style(ui.Style { bg: .Some(t.bg), clip_children: true })
-    v.row("root", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
-        v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.Panel)
-        if s.frames > 0 { v.key(ui.KeyIn.Space, ui.Mods {}, Msg.Play) }
-        v.col("left", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+    v.col("root", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
+        if s.frames > 1 && s.alone { v.key(ui.KeyIn.Space, ui.Mods {}, Msg.Play) }
+        if s.alone { v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.Bar) } else { top_bar(s, mut v) }
+        v.row("middle", ui.Box { w: .Fill, h: .Fill }) { mut v =>
             stage(s, mut v)
-            if s.frames > 0 && s.panel { play_bar(s, mut v) }
+            if !s.alone && !(s.drawer is .Shut) { drawer(s, mut v) }
         }
-        if s.panel && !s.alone { panel(s, mut v) }
+        if s.alone && s.bar { play_bar(s, mut v) }
     }
 }
 
 priv fn stage(s: Look, mut v: ui.View<Msg>) {
-        v.stack("stage", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-            v.image("picture", ui.Size { w: s.wide, h: s.high }, ui.ImageId.external(ui.ExternalSlot { raw: SLOT }))
+    v.col("stage", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        let (w, h) = s.picture_size()
+        v.image("picture", ui.Size { w, h }, ui.ImageId.external(ui.ExternalSlot { raw: SLOT }))
+    }
+    v.on_input(|move e| match e.kind {
+        .Down { button, .. } => .Send(Msg.Grab(e.x, e.y, !(button is .Left) || e.mods.shift))
+        .Move => .Send(Msg.Drag(e.x, e.y))
+        .Up { .. } => .Send(Msg.Let)
+        .Cancel => .Send(Msg.Let)
+        .Wheel { dy, .. } => .Send(Msg.Zoom(dy))
+        _ => .Pass
+    })
+}
+
+/// Who is on the line, and the two drawers.
+priv fn top_bar(s: Look, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let bar = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.xy(PAD, 8.0) })
+    let muted = ink(mut v, 12.0, 0u8, t.muted)
+    let bright = ink(mut v, 12.0, 0u8, t.text)
+    v.row("top", ui.Box { style: bar, w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+        let dot = v.style(ui.Style { corners: .Circle, bg: .Some(if s.connected { ui.Color.from_rgb(0x7ccd8eu32, 1.0) } else { t.subtle }) })
+        v.rect("dot", ui.Box { style: dot, w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 } })
+        v.text("who", if !s.connected { "Waiting for Blender" } else if s.source.len > 0 { s.source } else { "Connected to Blender" }, bright)
+        v.text_box("pace", s.pace, .Fill, .Hug, muted)
+        press(mut v, "settings", "Settings", ICON_ADJUSTMENTS_HORIZONTAL, false, .Hug, Msg.Open(if s.drawer is .Settings { .Shut } else { .Settings }))
+        press(mut v, "export", "Export", ICON_FILE_EXPORT, true, .Hug, Msg.Open(if s.drawer is .Export { .Shut } else { .Export }))
+    }
+}
+
+priv fn drawer(s: Look, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let side = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.xy(PAD, PAD) })
+    v.scroll("drawer", ui.Box { style: side, w: .Fixed { pt: PANEL }, h: .Fill, gap: 24.0 }) { mut v =>
+        if s.drawer is .Settings { settings(s, mut v) } else { exports(s, mut v) }
+    }
+}
+
+priv fn settings(s: Look, mut v: ui.View<Msg>) {
+    v.col("view", ui.Box { gap: 12.0 }) { mut v =>
+        heading(mut v, "Preview")
+        choice(mut v, "eye", "Look through", ["Orbit", "3D view", "Camera"], s.knobs.eye, INNER, |i| Msg.Eye(i.to_u32()))
+        if s.knobs.eye == 2u32 { camera_list(s, mut v) }
+        choice(mut v, "quality", "Quality", ["Fast", "Balanced", "Full"], s.knobs.quality, INNER, |i| Msg.Quality(i.to_u32()))
+        press(mut v, "frame", "Show everything", ICON_FOCUS, false, .Fill, Msg.Frame)
+    }
+    v.col("look", ui.Box { gap: 12.0 }) { mut v =>
+        heading(mut v, "Look")
+        choice(mut v, "from", "Lights", ["Auto", "Blender", "Studio"], s.knobs.light, INNER, |i| Msg.Light(i.to_u32()))
+        dial(mut v, s, "sky", "Sky", .Sky, 0.0, 4.0, "")
+        dial(mut v, s, "exposure", "Exposure", .Exposure, -5.0, 5.0, " EV")
+        choice(mut v, "tone", "Tone", ["Filmic", "Neutral", "Plain"], s.knobs.tone, INNER, |i| Msg.Tone(i.to_u32()))
+    }
+}
+
+/// A row in a list that one of can be picked from.
+priv fn list_row(mut v: ui.View<Msg>, key: str, label: str, aside: str, picked: bool, msg: Msg) {
+    let t = ui.Theme.dark()
+    let st = v.style(ui.Style {
+        bg: .Some(if picked { t.border } else { ui.Color.clear() }), hover_bg: .Some(ui.Color.from_rgb(0x3f3f46u32, 1.0))
+        radius: 6.0, pad: ui.Insets.xy(8.0, 0.0)
+    })
+    let words = v.style(ui.Style { font: ui.Font.sized(12.0, 0u8), color: .Some(if picked { t.text } else { t.muted }) })
+    let quiet = ink(mut v, 12.0, 0u8, t.subtle)
+    v.row(key, ui.Box { style: st, w: .Fill, h: .Fixed { pt: 28.0 }, gap: 8.0, align: .Center }) { mut v =>
+        v.on_click(msg)
+        v.describe(if picked { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        v.describe_label(label)
+        v.text_box("label", label, .Fill, .Hug, words)
+        if aside.len > 0 { v.text("aside", aside, quiet) }
+    }
+}
+
+priv fn camera_list(s: Look, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    if s.cameras.len() == 0 {
+        let muted = ink(mut v, 12.0, 0u8, t.muted)
+        v.text_box("none", "There is no camera in the Blender file yet", .Fill, .Hug, muted)
+        return
+    }
+    let well = v.style(ui.Style { bg: .Some(t.bg), radius: 8.0, pad: ui.Insets.xy(4.0, 4.0) })
+    // A long list scrolls by itself.
+    let rows_ = s.cameras.len() + 1
+    let high = least_u64(rows_, 8).to_f32() * 28.0 + 8.0
+    v.scroll("cameras", ui.Box { style: well, w: .Fill, h: .Fixed { pt: high } }) { mut v =>
+        list_row(mut v, "active", "Blender's active camera", s.active, s.knobs.camera == 0u32, Msg.Camera(0))
+        for i in 0..s.cameras.len() { list_row(mut v, "camera$i", s.cameras[i], "", s.knobs.camera.to_u64() == i + 1, Msg.Camera((i + 1).to_u32())) }
+    }
+}
+
+priv fn exports(s: Look, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let muted = ink(mut v, 12.0, 0u8, t.muted)
+    if s.done >= 0.0 {
+        v.col("busy", ui.Box { gap: 12.0 }) { mut v =>
+            heading(mut v, "Exporting")
+            let back = v.style(ui.Style { bg: .Some(t.border), radius: 2.0 })
+            let fill = v.style(ui.Style { bg: .Some(t.accent), radius: 2.0 })
+            v.row("track", ui.Box { style: back, w: .Fill, h: .Fixed { pt: 4.0 } }) { mut v =>
+                v.rect("fill", ui.Box { style: fill, w: .Fixed { pt: most(INNER * least(s.done, 1.0), 4.0) }, h: .Fill })
+            }
+            v.text_box("note", s.note, .Fill, .Hug, muted)
+            press(mut v, "stop", "Stop", ICON_X, false, .Fill, Msg.Do(.Stop))
         }
-        v.on_input(|move e| match e.kind {
-            .Down { button, .. } => .Send(Msg.Grab(e.x, e.y, !(button is .Left) || e.mods.shift))
-            .Move => .Send(Msg.Drag(e.x, e.y))
-            .Up { .. } => .Send(Msg.Let(e.x, e.y))
-            .Cancel => .Send(Msg.Lose)
-            .Wheel { dy, .. } => .Send(Msg.Zoom(dy))
-            _ => .Pass
-        })
+        return
+    }
+    v.col("still", ui.Box { gap: 12.0 }) { mut v =>
+        heading(mut v, "Picture")
+        choice(mut v, "size", "Size", ["Native", "1080p", "1440p", "4K", "8K"], s.knobs.still, INNER, |i| Msg.Still(i.to_u32()))
+        v.text_box("about", s.picture, .Fill, .Hug, muted)
+        press(mut v, "render", "Export PNG", ICON_PHOTO, true, .Fill, Msg.Do(.Still))
+    }
+    v.col("film", ui.Box { gap: 12.0 }) { mut v =>
+        heading(mut v, "Video")
+        choice(mut v, "codec", "Format", ["H.264", "H.265", "ProRes"], s.knobs.codec, INNER, |i| Msg.Codec(i.to_u32()))
+        choice(mut v, "size", "Size", ["Native", "1080p", "4K"], s.knobs.size, INNER, |i| Msg.Size(i.to_u32()))
+        choice(mut v, "care", "Quality", ["Good", "High", "Best"], s.knobs.care, INNER, |i| Msg.Care(i.to_u32()))
+        v.text_box("film", s.film, .Fill, .Hug, muted)
+        press(mut v, "render", "Render video", ICON_MOVIE, true, .Fill, Msg.Do(.Film))
+    }
+    v.col("program", ui.Box { gap: 12.0 }) { mut v =>
+        heading(mut v, "Playable EXE")
+        press(mut v, "make", "Export EXE", ICON_APP_WINDOW, false, .Fill, Msg.Do(.Program))
+    }
+    v.col("code", ui.Box { gap: 12.0 }) { mut v =>
+        heading(mut v, "Blood scene")
+        press(mut v, "make", "Export .blood", ICON_FILE_CODE, false, .Fill, Msg.Do(.Code))
+    }
+    if s.note.len > 0 { v.text_box("note", s.note, .Fill, .Hug, muted) }
 }
 
 /// `BODY: SPEED UP` as `Body: speed up`.
@@ -231,20 +355,30 @@ priv fn calm(name: str) -> str {
     first
 }
 
-/// Play, the place in the timeline, and a button for each mark in it.
+/// Play, the place in the timeline, how it is drawn, and a button for each mark.
 priv fn play_bar(s: Look, mut v: ui.View<Msg>) {
     let t = ui.Theme.dark()
     let bar = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.xy(PAD, 12.0) })
     let muted = ink(mut v, 12.0, 0u8, t.muted)
     v.col("bar", ui.Box { style: bar, w: .Fill, gap: 8.0 }) { mut v =>
         v.row("time", ui.Box { gap: 16.0, align: .Center }) { mut v =>
-            v.row("button", ui.Box { w: .Fixed { pt: 96.0 } }) { mut v =>
-                if s.knobs.playing { press(mut v, "play", "Pause", ICON_PLAYER_PAUSE, true, Msg.Play) }
-                else { press(mut v, "play", "Play", ICON_PLAYER_PLAY, true, Msg.Play) }
+            let timeline = s.frames > 1
+            if timeline {
+                v.row("button", ui.Box { w: .Fixed { pt: 96.0 } }) { mut v =>
+                    if s.knobs.playing { press(mut v, "play", "Pause", ICON_PLAYER_PAUSE, true, .Fill, Msg.Play) }
+                    else { press(mut v, "play", "Play", ICON_PLAYER_PLAY, true, .Fill, Msg.Play) }
+                }
+                let width = most(s.wide - PAD * 2.0 - 96.0 - 264.0 - 72.0 - 16.0 * 3.0 - if s.cameras.len() > 0 { 160.0 } else { 0.0 }, 40.0)
+                ui.kit.slider(mut v, "slide", "Frame", s.knobs.frame, ui.kit.SliderSpec { min: 0.0, max: (s.frames - 1).to_f32(), step: 1.0, width }, .Dark, |x| Msg.Seek(x))
+                v.text_box("frame", "${s.knobs.frame.to_u64() + s.first.to_u64()} / ${s.frames - 1 + s.first.to_u64()}", .Fixed { pt: 72.0 }, .Hug, muted)
             }
-            let width = most(s.wide - PAD * 2.0 - 96.0 - 16.0 * 2.0 - 72.0, 40.0)
-            ui.kit.slider(mut v, "slide", "Frame", s.knobs.frame, ui.kit.SliderSpec { min: 0.0, max: (s.frames - 1).to_f32(), step: 1.0, width }, .Dark, |x| Msg.Seek(x))
-            v.text_box("frame", "${s.knobs.frame.to_u64() + s.first.to_u64()} / ${s.frames - 1 + s.first.to_u64()}", .Fixed { pt: 72.0 }, .Hug, muted)
+            if s.cameras.len() > 0 {
+                // One button goes round the cameras, and past the last to a view of one's own.
+                let next: Msg = if s.knobs.eye != 2u32 { .Camera(if s.cameras.len() == 1 { 1 } else { 0 }) } else if s.cameras.len() == 1 || s.knobs.camera.to_u64() == s.cameras.len() { .Eye(0) } else { .Camera(s.knobs.camera + 1) }
+                let name = if s.knobs.eye != 2u32 { "Free view" } else if s.knobs.camera == 0u32 { "All cuts" } else { s.camera.clone() }
+                press(mut v, "camera", name, ICON_VIDEO, false, .Fixed { pt: 144.0 }, next)
+            }
+            choice(mut v, "quality", "", ["Fast", "Balanced", "Full", "Auto"], s.knobs.quality, 264.0, |i| Msg.Quality(i.to_u32()))
         }
         if s.marks.len() > 0 {
             let now: Option<u64> = .None
@@ -265,127 +399,49 @@ priv fn play_bar(s: Look, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn panel(s: Look, mut v: ui.View<Msg>) {
-    let t = ui.Theme.dark()
-    let side = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.xy(PAD, PAD) })
-    let muted = ink(mut v, 12.0, 0u8, t.muted)
-    let bright = ink(mut v, 12.0, 0u8, t.text)
-    v.scroll("panel", ui.Box { style: side, w: .Fixed { pt: PANEL }, h: .Fill, gap: 24.0 }) { mut v =>
-        v.col("top", ui.Box { gap: 4.0 }) { mut v =>
-            let title = ink(mut v, 16.0, ui.FACE_MEDIUM, t.text)
-            v.text("title", "BloodBlender", title)
-            v.row("state", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                let dot = v.style(ui.Style { corners: .Circle, bg: .Some(if s.connected { ui.Color.from_rgb(0x7ccd8eu32, 1.0) } else { t.subtle }) })
-                v.rect("dot", ui.Box { style: dot, w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 } })
-                v.text("words", if s.connected { "Connected to Blender" } else { "Waiting for Blender" }, muted)
-            }
-            if s.source.len > 0 { v.text("source", s.source, muted) }
-            if s.counts.len > 0 { v.text("counts", s.counts, muted) }
-            if s.pace.len > 0 { v.text("pace", s.pace, muted) }
-        }
-        v.col("picked", ui.Box { gap: 12.0 }) { mut v =>
-            heading(mut v, "Picked part")
-            if s.picked == 0u32 { v.text("none", "Click a part to pick it", muted) } else {
-                v.text("name", s.picked_name, bright)
-                if s.connected {
-                    v.row("does", ui.Box { gap: 8.0 }) { mut v =>
-                        press(mut v, "flag", "Flag it", ICON_FLAG, true, Msg.Do(.Flag))
-                        press(mut v, "select", "Select it", ICON_POINTER, false, Msg.Do(.Select))
-                    }
-                }
-            }
-        }
-        v.col("save", ui.Box { gap: 12.0 }) { mut v =>
-            heading(mut v, "Save")
-            v.row("one", ui.Box { gap: 8.0 }) { mut v =>
-                press(mut v, "code", ".blood + GLB", ICON_FILE_CODE, false, Msg.Do(.Code))
-                press(mut v, "models", "GLB only", ICON_PACKAGE, false, Msg.Do(.Models))
-            }
-            v.row("two", ui.Box { gap: 8.0 }) { mut v =>
-                press(mut v, "program", "EXE", ICON_APP_WINDOW, false, Msg.Do(.Program))
-                press(mut v, "still", "PNG", ICON_PHOTO, false, Msg.Do(.Picture))
-            }
-            if s.note.len > 0 { v.text_box("note", s.note, .Fill, .Hug, muted) }
-        }
-        if s.connected {
-            v.col("motion", ui.Box { gap: 12.0 }) { mut v =>
-                heading(mut v, "Timeline")
-                v.row("does", ui.Box { gap: 8.0 }) { mut v =>
-                    press(mut v, "record", "Fetch it", ICON_MOVIE, false, Msg.Do(.Record))
-                    if s.posed { press(mut v, "live", "Back to live", ICON_BROADCAST, false, Msg.Do(.Live)) }
-                }
-            }
-        }
-        v.col("camera", ui.Box { gap: 12.0 }) { mut v =>
-            heading(mut v, "Camera")
-            choice(mut v, "eye", "Look through", ["Orbit", "3D view", "Camera"], s.knobs.eye, |i| Msg.Eye(i.to_u32()))
-            if s.knobs.eye == 0u32 {
-                dial(mut v, s, "lens", "Lens", .Lens, 12.0, 200.0, 1.0, " mm")
-                dial(mut v, s, "blur", "Background blur", .Blur, 0.0, 10.0, 0.1, "")
-            }
-            press(mut v, "frame", "Show everything", ICON_FOCUS, false, Msg.Frame)
-        }
-        v.col("light", ui.Box { gap: 12.0 }) { mut v =>
-            heading(mut v, "Light")
-            choice(mut v, "from", "Lights", ["Auto", "Blender", "Studio"], s.knobs.light, |i| Msg.Light(i.to_u32()))
-            dial(mut v, s, "sky", "Sky", .Sky, 0.0, 4.0, 0.1, "")
-            dial(mut v, s, "sun", "Extra sun", .Sun, 0.0, 10.0, 0.1, "")
-            dial(mut v, s, "sun_turn", "Sun direction", .SunTurn, 0.0, 360.0, 1.0, "°")
-            dial(mut v, s, "sun_high", "Sun height", .SunHigh, 1.0, 90.0, 1.0, "°")
-        }
-        v.col("picture", ui.Box { gap: 12.0 }) { mut v =>
-            heading(mut v, "Picture")
-            dial(mut v, s, "exposure", "Exposure", .Exposure, -5.0, 5.0, 0.1, " EV")
-            choice(mut v, "tone", "Tone", ["Filmic", "Neutral", "Plain"], s.knobs.tone, |i| Msg.Tone(i.to_u32()))
-            dial(mut v, s, "bounces", "Light bounces", .Bounces, 1.0, 16.0, 1.0, "")
-            choice(mut v, "sharp", "Resolution", ["50%", "75%", "100%"], s.knobs.sharp, |i| Msg.Sharp(i.to_u32()))
-            ui.kit.checkbox(mut v, "smooth", "Clean up noise", if s.knobs.smooth { .Checked } else { .Unchecked }, Msg.Smooth, .Dark)
-        }
-    }
-}
-
 // ── What a press does ───────────────────────────────────────────────────────
 
 pub fn on(mut s: Look, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
     match msg {
-        .Grab(x, y, slide) => { s.held = if slide { 2 } else { 1 }; s.x = x; s.y = y; s.moved = 0.0 }
+        .Grab(x, y, slide) => { s.held = if slide { 2 } else { 1 }; s.x = x; s.y = y }
         .Drag(x, y) => if s.held > 0u32 {
             let (dx, dy) = (x - s.x, y - s.y)
-            s.moved += dx.abs() + dy.abs()
             s.x = x
             s.y = y
-            // A hand that shakes during a click must not turn the scene.
-            if s.moved > 4.0 {
-                s.take_over()
-                let o = s.knobs.orbit()
-                if s.held == 2u32 { o.slide(dx / s.high, dy / s.high, s.knobs.lens, s.wide / s.high) } else {
-                    o.turn -= dx * 0.008
-                    o.high = most(-1.55, least(1.55, o.high + dy * 0.008))
-                }
-                s.knobs.set_orbit(o)
+            s.take_over()
+            let o = s.knobs.orbit()
+            if s.held == 2u32 { o.slide(dx / s.high, dy / s.high, s.knobs.lens, s.wide / s.high) } else {
+                o.turn -= dx * 0.008
+                o.high = most(-1.55, least(1.55, o.high + dy * 0.008))
             }
+            s.knobs.set_orbit(o)
         }
-        .Let(x, y) => {
-            if s.held == 1u32 && s.moved <= 4.0 { s.click = .Some((x, y)) }
-            s.held = 0
-        }
-        .Lose => s.held = 0
+        .Let => s.held = 0
         .Zoom(dy) => {
             s.take_over()
             s.knobs.far = most(0.001, least(100000.0, s.knobs.far * std.f32.exp(dy * 0.0015)))
         }
-        .Turn(k, x) => s.put(k, x)
+        .Turn(k, x) => match k { .Sky => s.knobs.sky = x, .Exposure => s.knobs.exposure = x }
         .Eye(i) => s.knobs.eye = i
+        .Camera(i) => {
+            s.knobs.eye = 2
+            s.knobs.camera = i
+            s.camera = if i > 0u32 && i.to_u64() <= s.cameras.len() { s.cameras[i.to_u64() - 1].clone() } else { "" }
+        }
         .Light(i) => s.knobs.light = i
         .Tone(i) => s.knobs.tone = i
-        .Sharp(i) => s.knobs.sharp = i
-        .Smooth => s.knobs.smooth = !s.knobs.smooth
+        .Quality(i) => s.knobs.quality = i
+        .Codec(i) => s.knobs.codec = i
+        .Size(i) => s.knobs.size = i
+        .Care(i) => s.knobs.care = i
+        .Still(i) => s.knobs.still = i
         .Frame => { s.fit = true; s.refit = true; s.knobs.eye = 0 }
         .Do(j) => s.job = j
-        .Panel => s.panel = !s.panel
-        .Play => { s.knobs.playing = !s.knobs.playing; s.posed = true }
+        .Open(d) => s.drawer = d
+        .Bar => s.bar = !s.bar
+        .Play => s.knobs.playing = !s.knobs.playing
         // A mark is a place to watch from, so playing goes on if it was.
-        .Seek(x) => { s.knobs.frame = x; s.posed = true }
+        .Seek(x) => s.knobs.frame = x
     }
     move cmds
 }
@@ -399,15 +455,26 @@ priv fn Look.take_over(mut s: Look) {
     s.knobs.set_orbit(orbit_from(s.shot))
 }
 
-test "a click picks, a drag turns and does not" {
+test "a drag turns the camera, and takes it from Blender where it stood" {
     let s = Look {}
-    let before = s.knobs.turn
-    let _ = on(mut s, Msg.Grab(10.0, 10.0, false), ui.Cmds.new())
-    let _ = on(mut s, Msg.Let(10.0, 11.0), ui.Cmds.new())
-    assert s.click is .Some(_) && s.knobs.turn == before
-    s.click = .None
+    s.shot = Orbit { turn: 1.2, high: 0.3, far: 4.0 }.shot(50.0, 1.25)
+    let _ = on(mut s, Msg.Drag(60.0, 10.0), ui.Cmds.new())
+    assert s.knobs.eye == 1u32
     let _ = on(mut s, Msg.Grab(10.0, 10.0, false), ui.Cmds.new())
     let _ = on(mut s, Msg.Drag(60.0, 10.0), ui.Cmds.new())
-    let _ = on(mut s, Msg.Let(60.0, 10.0), ui.Cmds.new())
-    assert s.click is .None && s.knobs.turn < before && !s.fit
+    let _ = on(mut s, Msg.Let, ui.Cmds.new())
+    assert s.knobs.eye == 0u32 && (s.knobs.turn - 0.8).abs() < 0.001 && (s.knobs.far - 4.0).abs() < 0.001 && !s.fit
+}
+
+test "a camera is picked by name and stays picked" {
+    let s = Look {}
+    s.cameras = ["Close", "Wide"]
+    let _ = on(mut s, Msg.Camera(2), ui.Cmds.new())
+    assert s.knobs.eye == 2u32 && s.camera == "Wide"
+    // Another camera turns up before it in the list.
+    s.list_cameras(["Aerial", "Close", "Wide"])
+    assert s.knobs.camera == 3u32
+    // It is gone: back to the one Blender uses.
+    s.list_cameras(["Aerial"])
+    assert s.knobs.camera == 0u32 && s.knobs.eye == 2u32
 }

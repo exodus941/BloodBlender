@@ -1,14 +1,17 @@
-"""BloodBlender: sends the scene to the BloodBlender render window as it changes.
+"""BloodBlender: opens a ray traced preview beside Blender, and sends it the scene as it changes.
 
 Blender is the client. It looks for the window on this computer, connects by itself, and sends the
 scene whole once, then only what changed. Coordinates stay Blender's own: Z up, metres.
 """
+import ctypes
 import hashlib
 import json
+import os
 import queue
 import select
 import socket
 import struct
+import subprocess
 import threading
 import time
 
@@ -18,7 +21,7 @@ from bpy.app.handlers import persistent
 
 bl_info = {
     "name": "BloodBlender",
-    "description": "Live link to the BloodBlender ray traced window",
+    "description": "Ray traced preview beside Blender, with .blood, video and EXE export",
     "author": "BloodBlender",
     "version": (0, 1, 0),
     "blender": (4, 2, 0),
@@ -29,10 +32,9 @@ bl_info = {
 HOST, PORT = "127.0.0.1", 9797
 MAGIC = b"BB01"
 HELLO, MESH, SCENE, IMAGE, DROP, VIEW, MOTION = 1, 2, 3, 4, 5, 6, 8
-FLAG, SELECT, RECORD, AGAIN = 20, 21, 22, 23
+RECORD, AGAIN = 22, 23
 TICK = 0.03
 LARGEST_IMAGE = 2048
-NOTES = "BloodBlender flags"
 
 
 class Link(threading.Thread):
@@ -261,13 +263,17 @@ def world(scene):
     return out
 
 
-def camera(scene):
-    o = scene.camera
-    if o is None or o.type != "CAMERA":
-        return None
+def cameras():
+    """Every camera in the file, by name, hidden ones and those of other scenes too."""
+    return sorted((o for o in bpy.data.objects if o.type == "CAMERA" and o.users_scene), key=lambda o: o.name)
+
+
+def camera(o, deps):
+    """One camera as it stands now, with its animation and constraints done."""
+    o = o.evaluated_get(deps)
     d = o.data
     focus = (d.dof.focus_object.matrix_world.translation - o.matrix_world.translation).length if d.dof.focus_object else d.dof.focus_distance
-    return {"matrix": rows(o.matrix_world), "fov": float(d.angle), "focus": float(focus),
+    return {"name": o.name, "matrix": rows(o.matrix_world), "fov": float(d.angle), "focus": float(focus),
             "fstop": float(d.dof.aperture_fstop) if d.dof.use_dof else 0.0, "lens": float(d.lens)}
 
 
@@ -333,7 +339,8 @@ def push():
     for key in [k for k in sent.meshes if k not in live]:
         link.send(DROP, key.encode())
         del sent.meshes[key]
-    text = json.dumps({"name": scene.name, "objects": objects, "materials": mats, "lights": lights, "world": world(scene), "camera": camera(scene)})
+    text = json.dumps({"name": scene.name, "objects": objects, "materials": mats, "lights": lights, "world": world(scene), "cameras": [camera(o, deps) for o in cameras()], "active": scene.camera.name if scene.camera else "",
+                       "output": [int(v * scene.render.resolution_percentage / 100) for v in (scene.render.resolution_x, scene.render.resolution_y)]})
     if text != sent.scene:
         link.send(SCENE, text.encode())
         sent.scene = text
@@ -348,7 +355,9 @@ def record():
     was, first, last = scene.frame_current, scene.frame_start, scene.frame_end
     bends = {mesh_key(o): o for o in scene.objects if o.type == "MESH" and o.visible_get()
              and (o.data.shape_keys or any(m.type in BENDERS and m.show_viewport for m in o.modifiers))}
-    names, mats, places, glows, shapes, corners = None, None, [], [], {k: [] for k in bends}, {}
+    names, mats, places, glows, extras, shapes, corners = None, None, [], [], [], {k: [] for k in bends}, {}
+    lamps = [o["name"] for o in json.loads(sent.scene)["lights"]] if sent.scene else []
+    eyes, active = cameras(), []
     try:
         for f in range(first, last + 1):
             scene.frame_set(f)
@@ -360,6 +369,12 @@ def record():
             # An object that is hidden for a while is shrunk to nothing where it was.
             before = [here[n] if n in here else b * np.float32(0) + b * np.array([0, 0, 0, 1] * 3, np.float32) for n, b in zip(names, before)]
             places.append(np.stack(before))
+            row = [[*e["matrix"], e["fov"], e["focus"], e["fstop"], e["lens"]] for e in (camera(o, deps) for o in eyes)]
+            # Markers can switch cameras on the way.
+            active.append(eyes.index(scene.camera) if scene.camera in eyes else -1)
+            lit = {i.object.original.name: light(i.object, i.matrix_world) for i in deps.object_instances if i.object.type == "LIGHT"}
+            dark = {"matrix": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0], "power": 0.0, "color": [0, 0, 0]}
+            extras.append(row + [[*x["matrix"], x["power"], *x["color"]] for x in (lit.get(n, dark) for n in lamps)])
             glows.append([material(bpy.data.materials[n])["emission"] for n in mats])
             for key, o in bends.items():
                 e = o.evaluated_get(deps)
@@ -376,10 +391,12 @@ def record():
         scene.frame_set(was)
     # A mesh whose vertex count changes on the way cannot be bent; it keeps its shape.
     good = [k for k in bends if len({len(c) for c in shapes[k]}) == 1 and len(shapes[k][0])]
-    head = json.dumps({"fps": scene.render.fps / scene.render.fps_base, "first": first, "frames": len(places), "objects": names, "materials": mats,
+    same = lambda x: all(np.array_equal(x[0], y) for y in x[1:])
+    still = same(places) and same(glows) and same(extras) and len(set(active)) == 1 and all(same(shapes[k]) for k in good)
+    head = json.dumps({"cameras": [o.name for o in eyes], "active": active, "lights": lamps, "still": still, "fps": scene.render.fps / scene.render.fps_base, "first": first, "frames": len(places), "objects": names, "materials": mats,
                        "marks": [{"name": m.name, "frame": m.frame} for m in sorted(scene.timeline_markers, key=lambda m: m.frame) if first <= m.frame <= last],
                        "bends": [{"mesh": k, "verts": len(shapes[k][0]), "corners": len(corners[k])} for k in good]}).encode()
-    parts = [struct.pack("<I", len(head)), head, np.stack(places).astype("<f4").tobytes(), np.array(glows, "<f4").tobytes()]
+    parts = [struct.pack("<I", len(head)), head, np.stack(places).astype("<f4").tobytes(), np.array(glows, "<f4").tobytes(), np.array(extras, "<f4").tobytes()]
     for k in good:
         all_ = np.stack(shapes[k])
         lo = all_.min(axis=(0, 1))
@@ -399,19 +416,6 @@ def hear(kind, data):
         sent.meshes = {k: b"" for k in sent.meshes}
         changed_scene()
         return
-    said = json.loads(data)
-    o = bpy.data.objects.get(said.get("name", ""))
-    if o is None:
-        return
-    if kind == SELECT:
-        for x in bpy.context.selected_objects:
-            x.select_set(False)
-        o.select_set(True)
-        bpy.context.view_layer.objects.active = o
-    if kind == FLAG:
-        o["blood_flag"] = said.get("note", "") or "look at this"
-        notes = bpy.data.texts.get(NOTES) or bpy.data.texts.new(NOTES)
-        notes.write(f"{o.name}\t{o['blood_flag']}\t{said.get('at', '')}\n")
 
 
 def tick():
@@ -464,17 +468,105 @@ def loaded(*_):
     dirty_meshes.clear()
 
 
+# ── The window ───────────────────────────────────────────────────────────────
+
+PROGRAM = os.path.join(os.path.dirname(os.path.abspath(__file__)), "BloodBlender.exe")
+# The share of the screen that Blender keeps.
+SHARE = 0.62
+
+
+def windows_of(pid):
+    """The top windows of a process that are shown, or are the preview waiting to be."""
+    user, found = ctypes.windll.user32, []
+
+    @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+    def look(handle, _):
+        owner = ctypes.c_ulong()
+        user.GetWindowThreadProcessId(ctypes.c_void_p(handle), ctypes.byref(owner))
+        if owner.value == pid:
+            title = ctypes.create_unicode_buffer(64)
+            user.GetWindowTextW(ctypes.c_void_p(handle), title, 64)
+            if user.IsWindowVisible(ctypes.c_void_p(handle)) or title.value == "BloodBlender":
+                found.append(handle)
+        return True
+
+    user.EnumWindows(look, None)
+    return found
+
+
+def frame(handle):
+    """A window's place, and how much wider Windows makes it than it looks, on each side."""
+    r, seen = (ctypes.c_long * 4)(), (ctypes.c_long * 4)()
+    ctypes.windll.user32.GetWindowRect(ctypes.c_void_p(handle), r)
+    ctypes.windll.dwmapi.DwmGetWindowAttribute(ctypes.c_void_p(handle), 9, seen, 16)
+    return list(r), [seen[0] - r[0], seen[1] - r[1], r[2] - seen[2], r[3] - seen[3]]
+
+
+def move(handle, left, top, right, bottom):
+    """Puts a window's visible edges there, without bringing it forward."""
+    extra = frame(handle)[1]
+    ctypes.windll.user32.SetWindowPos(ctypes.c_void_p(handle), None, left - extra[0], top - extra[1],
+                                      right - left + extra[0] + extra[2], bottom - top + extra[1] + extra[3], 0x0014)
+
+
+def side_by_side(pid, tries=[0]):
+    """Blender on the left and the preview on the right of the screen Blender is on. Waits for the preview."""
+    user = ctypes.windll.user32
+    user.MonitorFromWindow.restype = ctypes.c_void_p
+    mine = max(windows_of(os.getpid()), key=lambda h: (lambda r: (r[2] - r[0]) * (r[3] - r[1]))(frame(h)[0]), default=None)
+    other = next(iter(windows_of(pid)), None)
+    if other is None or mine is None:
+        tries[0] += 1
+        return 0.2 if tries[0] < 100 else None
+    tries[0] = 0
+
+    class Info(ctypes.Structure):
+        _fields_ = [("size", ctypes.c_ulong), ("all", ctypes.c_long * 4), ("work", ctypes.c_long * 4), ("flags", ctypes.c_ulong)]
+    info = Info()
+    info.size = ctypes.sizeof(Info)
+    user.GetMonitorInfoW(ctypes.c_void_p(user.MonitorFromWindow(ctypes.c_void_p(mine), 2)), ctypes.byref(info))
+    left, top, right, bottom = info.work
+    middle = left + int((right - left) * SHARE)
+    if user.IsZoomed(ctypes.c_void_p(mine)):
+        user.ShowWindow(ctypes.c_void_p(mine), 4)  # Not maximised any more, and not brought forward.
+    move(mine, left, top, middle, bottom)
+    move(other, middle, top, right, bottom)
+    user.ShowWindow(ctypes.c_void_p(other), 8)  # Shown where it stands, without taking the keyboard.
+    move(other, middle, top, right, bottom)  # Its borders are only known once it shows.
+    return None
+
+
+class BLOOD_OT_preview(bpy.types.Operator):
+    bl_idname = "blood.preview"
+    bl_label = "Open preview"
+    bl_description = "Open the ray traced preview and put it beside Blender"
+    running = None
+
+    @classmethod
+    def poll(cls, _):
+        return os.name == "nt" and os.path.exists(PROGRAM)
+
+    def execute(self, _):
+        cls = BLOOD_OT_preview
+        if cls.running is None or cls.running.poll() is not None:
+            cls.running = subprocess.Popen([PROGRAM, "--beside"], cwd=os.path.expanduser("~"))
+        bpy.app.timers.register(lambda: side_by_side(cls.running.pid), first_interval=0.3)
+        return {"FINISHED"}
+
+
 class BLOOD_PT_link(bpy.types.Panel):
     bl_label = "BloodBlender"
     bl_space_type, bl_region_type, bl_category = "VIEW_3D", "UI", "Blood"
 
     def draw(self, _):
         on = link is not None and link.connected
-        self.layout.label(text="Connected" if on else "Waiting for the window", icon="LINKED" if on else "UNLINKED")
+        self.layout.operator("blood.preview", icon="WINDOW", text="Put beside Blender" if on else "Open preview")
+        self.layout.label(text="Connected" if on else "Preview is not open", icon="LINKED" if on else "UNLINKED")
 
 
 def register():
     global link
+    bpy.utils.register_class(BLOOD_OT_preview)
     bpy.utils.register_class(BLOOD_PT_link)
     bpy.app.handlers.depsgraph_update_post.append(changed)
     bpy.app.handlers.load_post.append(loaded)
@@ -491,3 +583,4 @@ def unregister():
     bpy.app.handlers.depsgraph_update_post.remove(changed)
     bpy.app.handlers.load_post.remove(loaded)
     bpy.utils.unregister_class(BLOOD_PT_link)
+    bpy.utils.unregister_class(BLOOD_OT_preview)

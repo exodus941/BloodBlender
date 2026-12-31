@@ -112,10 +112,10 @@ pub fn Line.listen(mut l: Line, mut heard: std.bytes.Bytes, mut s: Stage) -> boo
     at > 0
 }
 
-/// Tells Blender something about an object.
-pub fn Line.say(l: Line, kind: u32, said: Said) -> bool needs { std.sys.Net } {
+/// Asks Blender for something.
+pub fn Line.ask(l: Line, kind: u32) -> bool needs { std.sys.Net } {
     if l.talk.len() == 0 { return false }
-    let m = message(kind, std.bytes.of_str(std.json.encode(said)))
+    let m = message(kind, [])
     let done = try { std.sys.Net.send(l.talk[0], m.view_of())? }
     done is .Ok(_)
 }

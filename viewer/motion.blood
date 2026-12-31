@@ -2,7 +2,8 @@
 /// shapes that bend. The add-on's `record` writes it.
 ///
 /// The message is a length and a JSON heading, then 12 numbers for each object on each frame, then 3 for each
-/// material on each frame. For each bending mesh it then has the vertex behind each corner, the box its
+/// material on each frame, then 16 for each camera and light on each frame: a matrix, then the field of
+/// view, focus, f-stop and lens, or the power and colour. For each bending mesh it then has the vertex behind each corner, the box its
 /// places are measured in, and 3 shorts for each vertex on each frame.
 namespace bloodblender
 
@@ -16,6 +17,12 @@ namespace bloodblender
     priv materials: Vec<str> = []
     priv marks: Vec<Mark> = []
     priv bends: Vec<Bend> = []
+    /// The cameras by name, which of them is in use on each frame or -1, and the lights by name.
+    priv cameras: Vec<str> = []
+    priv active: Vec<i64> = []
+    priv lights: Vec<str> = []
+    /// Nothing moves from the first frame to the last.
+    priv still: bool = false
 }
 
 pub struct Motion {
@@ -24,6 +31,7 @@ pub struct Motion {
     pub first: u32 = 1
     pub frames: u64 = 0
     pub marks: Vec<Mark> = []
+    pub still: bool = false
     /// The message as it came, which the numbers are read from and a packaged EXE keeps.
     pub raw: Vec<u8> = []
     priv heading: Heading = Heading {}
@@ -39,7 +47,7 @@ pub fn read_motion(b: [u8]) -> Motion fails { Bad } {
     let words = std.text.from_utf8_slice(b[4..from]) catch { _ => fail Bad.NotJson }
     let h = std.json.decode<Heading>(words) catch { _ => fail Bad.NotJson }
     if h.frames == 0 || h.frames > 100000 || h.fps <= 0.0 { fail Bad.NotJson }
-    let size = from + h.frames * (h.objects.len() * 48 + h.materials.len() * 12)
+    let size = from + h.frames * (h.objects.len() * 48 + h.materials.len() * 12 + h.extras() * 64)
     for x in h.bends {
         if x.verts > 10000000 || x.corners > 60000000 { fail Bad.TooLong }
         size += x.corners * 4 + 24 + padded(h.frames * x.verts * 6)
@@ -47,12 +55,20 @@ pub fn read_motion(b: [u8]) -> Motion fails { Bad } {
     if size != b.len { fail Bad.CutShort }
     let marks: Vec<Mark> = []
     for m in h.marks { marks.push(Mark { name: m.name.clone(), frame: m.frame }) }
-    Motion { fps: h.fps, first: h.first, frames: h.frames, marks, raw: b.to_vec(), heading: h, from }
+    Motion { fps: h.fps, first: h.first, frames: h.frames, marks, still: h.still, raw: b.to_vec(), heading: h, from }
 }
+
+priv fn Heading.extras(h: Heading) -> u64 { h.lights.len() + h.cameras.len() }
 
 priv fn padded(n: u64) -> u64 { (n + 3) / 4 * 4 }
 
 priv fn Motion.number(m: Motion, at: u64) -> f32 { f32.from_bits(u32_at(m.raw, at)) }
+
+/// A number part of the way from one frame to the next, which is `step` bytes on.
+priv fn Motion.mid(m: Motion, at: u64, step: u64, part: f32) -> f32 {
+    let a = m.number(at)
+    if part <= 0.0 { a } else { a + (m.number(at + step) - a) * part }
+}
 
 /// The last mark at or before a frame, as its place in `marks`.
 pub fn Motion.mark_at(m: Motion, frame: u64) -> Option<u64> {
@@ -61,10 +77,11 @@ pub fn Motion.mark_at(m: Motion, frame: u64) -> Option<u64> {
     best
 }
 
-/// Puts the scene in the pose of one frame.
-pub fn Stage.pose(mut s: Stage, frame: u64) {
+/// Puts the scene in the pose of a frame, or of a time between two.
+pub fn Stage.pose(mut s: Stage, time: f32) {
     if s.motion.frames == 0 { return }
-    let f = least_u64(frame, s.motion.frames - 1)
+    let f = least_u64(most(time, 0.0).to_u64(), s.motion.frames - 1)
+    let part = if f + 1 < s.motion.frames { least(most(time - f.to_f32(), 0.0), 1.0) } else { 0.0 }
     let objects = s.motion.heading.objects.len()
     let start = s.motion.from + f * objects * 48
     // Objects usually come in the order they were recorded in; a changed scene is searched.
@@ -75,36 +92,66 @@ pub fn Stage.pose(mut s: Stage, frame: u64) {
         }
         let .Some(k) = which else { continue }
         let m: Vec<f32> = Vec.with_capacity(12)
-        for n in 0..12u64 { m.push(s.motion.number(start + k * 48 + n * 4)) }
+        for n in 0..12u64 { m.push(s.motion.mid(start + k * 48 + n * 4, objects * 48, part)) }
         s.scene.objects[i].matrix = move m
     }
     let glows = s.motion.from + s.motion.frames * objects * 48 + f * s.motion.heading.materials.len() * 12
+    let glow = s.motion.heading.materials.len() * 12
     for k in 0..s.motion.heading.materials.len() {
         for i in 0..s.scene.materials.len() {
             if s.scene.materials[i].name != s.motion.heading.materials[k] { continue }
             let g = glows + k * 12
-            s.scene.materials[i].emission = [s.motion.number(g), s.motion.number(g + 4), s.motion.number(g + 8)]
+            s.scene.materials[i].emission = [s.motion.mid(g, glow, part), s.motion.mid(g + 4, glow, part), s.motion.mid(g + 8, glow, part)]
         }
     }
-    let at = s.motion.from + s.motion.frames * (objects * 48 + s.motion.heading.materials.len() * 12)
+    let extras = s.motion.heading.extras()
+    let more = s.motion.from + s.motion.frames * (objects * 48 + glow) + f * extras * 64
+    for e in 0..extras {
+        let x: Vec<f32> = Vec.with_capacity(16)
+        for n in 0..16u64 { x.push(s.motion.mid(more + e * 64 + n * 4, extras * 64, part)) }
+        if e < s.motion.heading.cameras.len() {
+            for i in 0..s.scene.cameras.len() {
+                if s.scene.cameras[i].name != s.motion.heading.cameras[e] { continue }
+                s.scene.cameras[i] = Eye { name: s.scene.cameras[i].name.clone(), matrix: x[0..12].to_vec(), fov: x[12], focus: x[13], fstop: x[14], lens: x[15] }
+            }
+            continue
+        }
+        let name = e - s.motion.heading.cameras.len()
+        for i in 0..s.scene.lights.len() {
+            if s.scene.lights[i].name != s.motion.heading.lights[name] { continue }
+            s.scene.lights[i].matrix = x[0..12].to_vec()
+            s.scene.lights[i].power = x[12]
+            s.scene.lights[i].color = x[13..16].to_vec()
+        }
+    }
+    if f < s.motion.heading.active.len() {
+        let which = s.motion.heading.active[f]
+        if which >= 0 && which.to_u64() < s.motion.heading.cameras.len() { s.scene.active = s.motion.heading.cameras[which.to_u64()].clone() }
+    }
+    let at = s.motion.from + s.motion.frames * (objects * 48 + glow + extras * 64)
     for b in 0..s.motion.heading.bends.len() {
         let (verts, corners) = (s.motion.heading.bends[b].verts, s.motion.heading.bends[b].corners)
-        if s.mesh(s.motion.heading.bends[b].mesh) is .Some(i) { if s.meshes[i].slots.len() * 3 == corners { s.bend(i, at, verts, corners, f) } }
+        if s.mesh(s.motion.heading.bends[b].mesh) is .Some(i) { if s.meshes[i].slots.len() * 3 == corners { s.bend(i, at, verts, corners, f, part) } }
         at += corners * 4 + 24 + padded(s.motion.frames * verts * 6)
     }
-    s.looks += 1
+    // Only places and glows are different, which is much less work than a new scene.
+    s.places += 1
 }
 
 /// Moves a mesh's vertices to one frame, and turns its normals with them.
-priv fn Stage.bend(mut s: Stage, mesh: u64, at: u64, verts: u64, corners: u64, f: u64) {
+priv fn Stage.bend(mut s: Stage, mesh: u64, at: u64, verts: u64, corners: u64, f: u64, part: f32) {
     let box = at + corners * 4
     let from = box + 24 + f * verts * 6
     let places: Vec<f32> = Vec.with_capacity(verts * 3)
     for v in 0..verts {
         for k in 0..3u64 {
             let p = from + (v * 3 + k) * 2
-            let short = s.motion.raw[p].to_u32() | (s.motion.raw[p + 1].to_u32() << 8)
-            places.push(s.motion.number(box + k * 4) + s.motion.number(box + 12 + k * 4) * short.to_f32() / 65535.0)
+            let short = (s.motion.raw[p].to_u32() | (s.motion.raw[p + 1].to_u32() << 8)).to_f32()
+            if part > 0.0 {
+                let q = p + verts * 6
+                short += ((s.motion.raw[q].to_u32() | (s.motion.raw[q + 1].to_u32() << 8)).to_f32() - short) * part
+            }
+            places.push(s.motion.number(box + k * 4) + s.motion.number(box + 12 + k * 4) * short / 65535.0)
         }
     }
     let sums: Vec<f32> = Vec.filled(verts * 3, 0.0)
@@ -162,9 +209,11 @@ test "a pose moves an object, lights a material and bends a mesh" {
     let flat: Vec<f32> = Vec.filled(24, 0.0)
     for c in 0..3u64 { flat[c * 8 + 5] = 1.0 }
     s.meshes.push(Mesh { name: "m", slots: [0u32], corners: flat })
-    s.pose(0)
+    s.pose(0.0)
     assert s.meshes[0].corners[5] == 1.0 && s.scene.objects[0].matrix[3] == 0.0 && s.motion.mark_at(0) is .None
-    s.pose(1)
+    s.pose(0.5)
+    assert s.scene.objects[0].matrix[3] == 2.5 && s.scene.materials[0].emission[0] == 0.5
+    s.pose(1.0)
     assert s.scene.objects[0].matrix[3] == 5.0 && s.scene.materials[0].emission[2] == 3.0
     assert s.meshes[0].corners[18] == 1.0 && s.meshes[0].corners[4] == -1.0 && s.motion.mark_at(1) == .Some(0)
     let _ = b.pop()?

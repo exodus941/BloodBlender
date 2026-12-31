@@ -45,6 +45,16 @@ pub fn matrix_shot(m: [f32], half: f32, focus: f32) -> Option<Shot> {
     .Some(Shot { eye: [m[3], m[7], m[11]], right: axis[0], up: axis[1], ahead: axis[2], half, focus: most(focus, 0.01) })
 }
 
+/// The part of a view that a tile covers: `x` and `y` are its middle in shares of the whole picture, from the top
+/// left, and `share` is its height in shares of the whole's.
+pub fn Shot.tile(s: Shot, x: f32, y: f32, share: f32, aspect: f32) -> Shot {
+    let (dx, dy) = ((x - 0.5) * 2.0 * s.half * aspect, (y - 0.5) * 2.0 * s.half)
+    let out = s
+    for i in 0..3u64 { out.ahead[i] = s.ahead[i] + s.right[i] * dx - s.up[i] * dy }
+    out.half = s.half * share
+    out
+}
+
 /// Blender's scene camera.
 pub fn Eye.shot(e: Eye, aspect: f32) -> Option<Shot> {
     let half = std.f32.sin(e.fov * 0.5) / std.f32.cos(e.fov * 0.5)

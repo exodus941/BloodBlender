@@ -1,0 +1,168 @@
+/// Video files. Finished frames go to ffmpeg over a line inside this computer, 16 bits a colour, and it writes
+/// H.264, H.265 or ProRes.
+namespace bloodblender
+
+/// The few Windows calls it takes to start another program out of sight and hear how it ended.
+pub extern service Programs {
+    fn create(app: u64, @ptr mut command: [u16], process: u64, thread: u64, inherit: i32, flags: u32, env: u64, folder: u64, @ptr mut startup: [u8], @ptr mut info: [u8]) -> i32 = "CreateProcessW"
+    fn wait(handle: u64, ms: u32) -> u32 = "WaitForSingleObject"
+    fn code(handle: u64, mut code: u32) -> i32 = "GetExitCodeProcess"
+    fn stop(handle: u64, code: u32) -> i32 = "TerminateProcess"
+    fn close(handle: u64) -> i32 = "CloseHandle"
+    fn guard(policy: i32, @ptr flags: [u32], size: u64) -> i32 = "SetProcessMitigationPolicy"
+    fn find(path: u64, @ptr name: [u16], ending: u64, room: u32, @ptr mut to: [u16], part: u64) -> u32 = "SearchPathW"
+}
+
+/// Keeps other programs' hooks out of this one: only libraries signed by Microsoft may load, which graphics
+/// drivers are. RivaTuner's overlay otherwise loses 190 KB of memory for every frame a window shows, measured
+/// 31 December 2026. Has to come before the first window.
+pub fn keep_hooks_out() needs { Programs } {
+    // `ProcessSignaturePolicy`, `MicrosoftSignedOnly`
+    let _ = Programs.guard(8i32, [1u32], 4)
+}
+
+/// Starts this program again without the guard, for a graphics driver that the guard keeps out.
+pub fn start_unguarded(program: str, args: Vec<str>) -> bool needs { Programs } {
+    let line = "\"$program\" --unguarded"
+    for a in args { line.push(" \"$a\"") }
+    let command = std.sys.utf8_to_utf16_nul(line)
+    let startup: Vec<u8> = Vec.filled(104, 0u8)
+    startup[0] = 104u8
+    let info: Vec<u8> = Vec.filled(24, 0u8)
+    if Programs.create(0, mut command, 0, 0, 0i32, 0u32, 0, 0, mut startup, mut info) == 0i32 { return false }
+    for h in bgpu.to_u64s(info[0..16]) { let _ = Programs.close(h) }
+    true
+}
+
+pub linear struct Pipe {
+    priv listener: Vec<std.os.Fd> = []
+    priv talk: Vec<std.os.Fd> = []
+    /// ffmpeg's process, or 0.
+    priv process: u64 = 0
+}
+
+pub fn Pipe.idle() -> Pipe { Pipe {} }
+
+/// Where ffmpeg is: beside this program, or wherever Windows finds it.
+pub fn find_ffmpeg(beside: str) -> Option<str> needs { Programs, std.sys.Fs } {
+    if std.sys.Fs.exists(beside) catch { _ => false } { return .Some(beside.clone()) }
+    let name = std.sys.utf8_to_utf16_nul("ffmpeg.exe")
+    let to: Vec<u16> = Vec.filled(1024, 0u16)
+    let n = Programs.find(0, name, 0, 1024u32, mut to, 0).to_u64()
+    if n == 0 || n >= 1024 { return .None }
+    .Some(std.sys.utf16_slice_to_utf8(to[0..n]) catch { _ => return .None })
+}
+
+/// The file ending of a kind of video.
+pub fn film_ending(codec: u32) -> str { if codec == 2u32 { ".mov" } else { ".mp4" } }
+
+/// What ffmpeg is told. The numbers are close to lossless to the eye: this is the final render.
+pub fn film_command(ffmpeg: str, port: u16, codec: u32, wide: u64, high: u64, fps: f32, to: str) -> str {
+    let how = if codec == 0u32 { "-c:v libx264 -preset slow -crf 14 -pix_fmt yuv420p -movflags +faststart" }
+        else if codec == 1u32 { "-c:v libx265 -preset medium -crf 16 -pix_fmt yuv420p10le -tag:v hvc1 -x265-params log-level=error -movflags +faststart" }
+        else { "-c:v prores_ks -profile:v 3 -vendor apl0 -pix_fmt yuv422p10le" }
+    "\"$ffmpeg\" -y -loglevel error -f rawvideo -pixel_format rgba64le -video_size ${wide}x$high -framerate $fps -i tcp://127.0.0.1:$port -an -vf scale=out_color_matrix=bt709:out_range=tv,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709 -color_primaries bt709 -color_trc bt709 -colorspace bt709 -color_range tv $how \"$to\""
+}
+
+/// Starts ffmpeg, which then rings back. Fails if there is no line to be had.
+pub fn Pipe.start(mut p: Pipe, ffmpeg: str, codec: u32, wide: u64, high: u64, fps: f32, to: str) -> bool needs { Programs, std.sys.Net } fails { std.sys.IoError } {
+    p.hang_up()
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    let port = std.sys.Net.local_port(fd) catch { _ => 0u16 }
+    let _ = try { std.sys.Net.set_nonblocking(fd, true)? }
+    p.listener.push(move fd)
+    if port == 0u16 { return false }
+    let command = std.sys.utf8_to_utf16_nul(film_command(ffmpeg, port, codec, wide, high, fps, to))
+    // `STARTUPINFOW` is 104 bytes that start with their own number; `PROCESS_INFORMATION` is two handles and two ids.
+    let startup: Vec<u8> = Vec.filled(104, 0u8)
+    startup[0] = 104u8
+    let info: Vec<u8> = Vec.filled(24, 0u8)
+    // `CREATE_NO_WINDOW`
+    if Programs.create(0, mut command, 0, 0, 0i32, 0x08000000u32, 0, 0, mut startup, mut info) == 0i32 { return false }
+    let handles = bgpu.to_u64s(info)
+    let _ = Programs.close(handles[1])
+    p.process = handles[0]
+    true
+}
+
+/// Whether ffmpeg has rung back yet.
+pub fn Pipe.ready(mut p: Pipe) -> bool needs { std.sys.Net } {
+    if p.talk.len() > 0 { return true }
+    if p.listener.len() == 0 { return false }
+    let new_ = try { std.sys.Net.accept_nonblocking(p.listener[0])? }
+    match move new_ {
+        .Ok(fd) => { p.talk.push(move fd); true }
+        .Err(_) => false,
+    }
+}
+
+/// Hands over as much as ffmpeg takes now. The answer is how far it got, or `.None` if ffmpeg has gone.
+pub fn Pipe.give(p: Pipe, b: std.bytes.Bytes, from: u64) -> Option<u64> needs { std.sys.Net } {
+    if p.talk.len() == 0 { return .None }
+    let at = from
+    while at < b.len() {
+        let n = part_given(p.talk[0], b, at)
+        if n == NOTHING { return .Some(at) }
+        if n == 0 { return .None }
+        at += n
+    }
+    .Some(at)
+}
+
+priv fn part_given(fd: std.os.Fd, b: std.bytes.Bytes, from: u64) -> u64 needs { std.sys.Net } {
+    std.sys.Net.send_from(fd, b, from) catch { e => if e.kind is .WouldBlock { NOTHING } else { 0 } }
+}
+
+/// Whether ffmpeg is still running.
+pub fn Pipe.running(p: Pipe) -> bool needs { Programs } { p.process != 0 && Programs.wait(p.process, 0u32) == 258u32 }
+
+/// Says that was the last frame; ffmpeg then finishes the file.
+pub fn Pipe.finish(mut p: Pipe) needs { std.sys.Net } {
+    let old = std.mem.take(mut p.talk)
+    for fd in move old { let _ = try { std.sys.Net.close(move fd)? } }
+    let rest = std.mem.take(mut p.listener)
+    for fd in move rest { let _ = try { std.sys.Net.close(move fd)? } }
+}
+
+/// Whether ffmpeg ended well. Ask once it has stopped running.
+pub fn Pipe.ended_well(p: Pipe) -> bool needs { Programs } {
+    let code: u32 = 1
+    p.process != 0 && Programs.code(p.process, mut code) != 0i32 && code == 0u32
+}
+
+/// Lets go of everything, stopping ffmpeg if it still runs.
+pub fn Pipe.hang_up(mut p: Pipe) needs { Programs, std.sys.Net } {
+    p.finish()
+    if p.process != 0 {
+        if Programs.wait(p.process, 0u32) == 258u32 {
+            let _ = Programs.stop(p.process, 1u32)
+            let _ = Programs.wait(p.process, 2000u32)
+        }
+        let _ = Programs.close(p.process)
+        p.process = 0
+    }
+}
+
+pub fn Pipe.close(move p: Pipe) needs { Programs, std.sys.Net } {
+    p.hang_up()
+    let Pipe { listener, talk, .. } = move p
+    for fd in move listener { let _ = try { std.sys.Net.close(move fd)? } }
+    for fd in move talk { let _ = try { std.sys.Net.close(move fd)? } }
+}
+
+/// The size of a video: Blender's own, or one of a set height with the same shape. Both sides are even.
+pub fn film_size(output: Vec<u32>, choice: u32) -> (u64, u64) {
+    let (w, h): (u64, u64) = if output.len() == 2 && output[0] > 0u32 && output[1] > 0u32 { (output[0].to_u64(), output[1].to_u64()) } else { (1920, 1080) }
+    let high: u64 = if choice == 1u32 { 1080 } else if choice == 2u32 { 2160 } else { h }
+    // A tall picture is measured across.
+    let (a, b) = if choice != 0u32 && w < h { (high, high * h / w) } else { (high * w / h, high) }
+    (most_u64(a / 2 * 2, 2), most_u64(b / 2 * 2, 2))
+}
+
+test "a video keeps Blender's shape, in even numbers" {
+    assert film_size([1920u32, 1080], 0u32) == (1920, 1080)
+    assert film_size([2560u32, 1440], 1u32) == (1920, 1080)
+    assert film_size([1080u32, 1920], 2u32) == (2160, 3840)
+    assert film_size([1001u32, 777], 0u32) == (1000, 776)
+    assert film_size([], 1u32) == (1920, 1080)
+}

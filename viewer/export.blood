@@ -258,7 +258,7 @@ pub fn Stage.code(s: Stage, name: str, glb: str) -> str {
     out.push("    pub ior: f32 = 1.45, pub transmission: f32 = 0.0, pub alpha: f32 = 1.0, pub coat: f32 = 0.0\n")
     out.push("    pub emission: [f32; 3] = [0.0, 0.0, 0.0]\n}\n")
     out.push("pub struct Light { pub name: str, pub kind: str, pub matrix: [f32; 12], pub color: [f32; 3], pub watts: f32, pub size: [f32; 2] }\n")
-    out.push("pub struct Camera { pub matrix: [f32; 12], pub lens: f32, pub focus: f32, pub fstop: f32 }\n")
+    out.push("pub struct Camera { pub name: str, pub matrix: [f32; 12], pub lens: f32, pub focus: f32, pub fstop: f32 }\n")
     out.push("pub struct Scene { pub models: str, pub objects: Vec<Object>, pub materials: Vec<Material>, pub lights: Vec<Light>, pub cameras: Vec<Camera>, pub sky: [f32; 3] }\n\n")
     out.push("pub fn scene() -> Scene {\n    Scene {\n        models: ${blood_text(glb)}\n        objects: [\n")
     for o in s.scene.objects {
@@ -279,15 +279,29 @@ pub fn Stage.code(s: Stage, name: str, glb: str) -> str {
         out.push("            Light { name: ${blood_text(l.name)}, kind: ${blood_text(l.kind)}, matrix: [${nums(l.matrix)}], color: [${three(l.color)}], watts: ${num(l.power)}, size: [${num(a)}, ${num(b)}] },\n")
     }
     out.push("        ]\n        cameras: [")
-    if s.scene.camera is .Some(c) {
-        if c.matrix.len() == 12 { out.push("Camera { matrix: [${nums(c.matrix)}], lens: ${num(c.lens)}, focus: ${num(c.focus)}, fstop: ${num(c.fstop)} }") }
+    for c in s.scene.cameras {
+        if c.matrix.len() == 12 { out.push("\n            Camera { name: ${blood_text(c.name)}, matrix: [${nums(c.matrix)}], lens: ${num(c.lens)}, focus: ${num(c.focus)}, fstop: ${num(c.fstop)} },") }
     }
     let w = s.scene.world
-    out.push("]\n        sky: [${num(colour(w.color, 0) * w.strength)}, ${num(colour(w.color, 1) * w.strength)}, ${num(colour(w.color, 2) * w.strength)}]\n    }\n}\n\n")
+    out.push("\n        ]\n        sky: [${num(colour(w.color, 0) * w.strength)}, ${num(colour(w.color, 1) * w.strength)}, ${num(colour(w.color, 2) * w.strength)}]\n    }\n}\n\n")
     out.push("pub fn main() -> u8 {\n    let s = scene()\n    provide { std.sys.Host } {\n")
     out.push("        std.sys.Stdio.eprintln(\"$${s.objects.len()} objects, $${s.materials.len()} materials, $${s.lights.len()} lights, models in $${s.models}\")\n")
     out.push("        for o in s.objects { std.sys.Stdio.eprintln(\"  $${o.name}\") }\n    }\n    0u8\n}\n")
     out
+}
+
+// ── PNG ─────────────────────────────────────────────────────────────────────
+
+/// A PNG of 16 bits a colour, from a deep picture: red, green, blue and one unused, low byte first.
+pub fn deep_png(b: [u8], wide: u64, high: u64) -> Vec<u8> fails { image.Error } {
+    let samples: Vec<u16> = Vec.with_capacity(wide * high * 3)
+    for i in 0..wide * high {
+        let p = i * 8
+        samples.push(b[p].to_u16() | (b[p + 1].to_u16() << 8))
+        samples.push(b[p + 2].to_u16() | (b[p + 3].to_u16() << 8))
+        samples.push(b[p + 4].to_u16() | (b[p + 5].to_u16() << 8))
+    }
+    image.png_encode_16(image.Image16 { width: wide.to_u32(), height: high.to_u32(), color: .Rgb, samples })?
 }
 
 // ── EXE ─────────────────────────────────────────────────────────────────────
@@ -296,6 +310,21 @@ priv const SEAL: str = "BLOODBLENDER-EXE"
 
 /// This program with a scene behind it: a copy that opens straight into that scene.
 pub fn packaged(program: [u8], scene: [u8]) -> Vec<u8> {
+    let out = bundle(program, scene)
+    windowed(mut out)
+    out
+}
+
+/// Marks a Windows program as one with a window, so that no console opens behind it. Anything else is left alone.
+pub fn windowed(mut b: Vec<u8>) {
+    if b.len() < 256 || b[0] != 77u8 || b[1] != 90u8 { return }
+    let head = u32_at(b, 60).to_u64()
+    if head + 94 > b.len() || b[head] != 80u8 || b[head + 1] != 69u8 { return }
+    // `IMAGE_SUBSYSTEM_WINDOWS_GUI`, where a console program has 3.
+    if b[head + 92] == 3u8 { b[head + 92] = 2u8 }
+}
+
+priv fn bundle(program: [u8], scene: [u8]) -> Vec<u8> {
     // Packing a packaged program again replaces its scene.
     let end = if cargo(program) is .Some((from, _)) { from } else { program.len }
     let out: Vec<u8> = Vec.with_capacity(end + scene.len + 24)

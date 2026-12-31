@@ -13,8 +13,6 @@ pub const VIEW: u32 = 6
 pub const SETTINGS: u32 = 7
 /// A timeline: see `motion.blood`.
 pub const MOTION: u32 = 8
-pub const FLAG: u32 = 20
-pub const SELECT: u32 = 21
 /// Asks Blender for its timeline, and for the scene as it stands.
 pub const RECORD: u32 = 22
 pub const AGAIN: u32 = 23
@@ -73,6 +71,7 @@ priv const LONGEST: u64 = 1500000000
 @derive(std.Json) pub struct World { pub color: Vec<f32> = [0.05, 0.05, 0.05], pub strength: f32 = 1.0, pub image: str = "", pub hdr: bool = false, pub seen: Vec<f32> = [] }
 
 @derive(std.Json) pub struct Eye {
+    pub name: str = ""
     pub matrix: Vec<f32> = []
     pub fov: f32 = 0.7
     pub focus: f32 = 5.0
@@ -86,12 +85,14 @@ priv const LONGEST: u64 = 1500000000
     pub materials: Vec<Material> = []
     pub lights: Vec<Light> = []
     pub world: World = World {}
-    pub camera: Option<Eye> = .None
+    /// Every camera in Blender's file, and the name of the one in use there.
+    pub cameras: Vec<Eye> = []
+    pub active: str = ""
+    /// The size Blender renders at.
+    pub output: Vec<u32> = []
 }
 
 @derive(std.Json) pub struct Seat { pub matrix: Vec<f32> = [], pub lens: f32 = 50.0, pub distance: f32 = 5.0 }
-
-@derive(std.Json) pub struct Said { pub name: str = "", pub note: str = "", pub at: str = "" }
 
 // ── What the window keeps ───────────────────────────────────────────────────
 
@@ -132,6 +133,8 @@ pub struct Stage {
     /// JSON, if the scene came with settings.
     pub settings: str = ""
     pub motion: Motion = Motion {}
+    /// Counts timelines.
+    pub motions: u64 = 0
     /// These count changes, so the renderer can tell what to build again.
     pub shapes: u64 = 0
     pub looks: u64 = 0
@@ -238,6 +241,7 @@ pub fn Stage.take(mut s: Stage, kind: u32, b: [u8]) fails { Bad } {
         }
     } else if kind == MOTION {
         s.motion = read_motion(b)?
+        s.motions += 1
     } else if kind == SETTINGS {
         s.settings = text(b)?
     } else if kind == VIEW {
@@ -247,6 +251,12 @@ pub fn Stage.take(mut s: Stage, kind: u32, b: [u8]) fails { Bad } {
 
 pub fn Stage.mesh(s: Stage, name: str) -> Option<u64> {
     for i in 0..s.meshes.len() { if s.meshes[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// The camera in use in Blender.
+pub fn Scene.active_camera(s: Scene) -> Option<u64> {
+    for i in 0..s.cameras.len() { if s.cameras[i].name == s.active { return .Some(i) } }
     .None
 }
 
