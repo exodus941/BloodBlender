@@ -22,6 +22,11 @@ pub struct Rehearsal {
 
 /// Samples after which more light changes nothing that can be seen in a preview.
 priv const ENOUGH: u64 = 1024
+/// How large a picture is drawn before it is enlarged, and how often light may bounce, from the best looking to
+/// the quickest.
+priv const RUNGS: [(f32, u32); 5] = [(1.0, 6), (0.667, 6), (0.5, 6), (0.5, 3), (0.4, 2)]
+/// Milliseconds a full picture may take before `Auto` steps down. With one in between, that is 60 a second.
+priv const SLOW: f32 = 24.0
 /// What one round of drawing may take, in milliseconds, before the window feels slow.
 priv const ROUND: f32 = 12.0
 
@@ -416,8 +421,8 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
     let each: u64 = 1
     let quick: u64 = 2
     let cost: f32 = 4.0
-    // What `Auto` has settled on, and how many pictures it has watched.
-    let (auto, watched): (u32, u64) = (1, 0)
+    // The rung `Auto` is on, how many pictures it has watched there, and whether it had to step down.
+    let (rung, watched, fell): (u64, u64, bool) = (1, 0, false)
     let frames: u64 = 0
     // For rehearsals: full pictures, and ones in between.
     let (whole, filled_in): (u64, u64) = (0, 0)
@@ -573,14 +578,15 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
             }
             let (pic_wide, pic_high) = look.picture_size()
             if frames % 15 == 0 { look.film = film_words(stage, look); look.picture = still_words(stage, look) }
-            let level = if look.knobs.quality > 2u32 { auto } else { look.knobs.quality }
-            let ratio: f32 = if level == 0u32 { 0.5 } else if level == 1u32 { 0.667 } else { 1.0 }
+            // Fast, Balanced and Full are the third, second and first rung.
+            let (ratio, bounces) = RUNGS[if look.knobs.quality > 2u32 { rung } else { 2 - look.knobs.quality.to_u64() }]
             let new_out_wide = most_u64((pic_wide * scale).to_u64(), 16)
             let new_out_high = most_u64((pic_high * scale).to_u64(), 16)
-            let new_wide = if level > 1u32 { new_out_wide } else { most_u64((new_out_wide.to_f32() * ratio).to_u64(), 16) }
-            let high = if level > 1u32 { new_out_high } else { most_u64((new_out_high.to_f32() * ratio).to_u64(), 16) }
+            let new_wide = if ratio == 1.0 { new_out_wide } else { most_u64((new_out_wide.to_f32() * ratio).to_u64(), 16) }
+            let high = if ratio == 1.0 { new_out_high } else { most_u64((new_out_high.to_f32() * ratio).to_u64(), 16) }
             let shot = camera_of(stage, look.knobs, pic_wide / pic_high)
-            let light = lighting_of(stage, look.knobs, 6u32)
+            let light = lighting_of(stage, look.knobs, bounces)
+            if look.knobs.enlarge == 1u32 && ratio < 1.0 && !t.fsr_ready(d) { loop { t.warm_fsr(d); if keep == "" || t.fsr_ready(d) { break } } }
             let new_finish = Finish { exposure: look.knobs.exposure, tone: look.knobs.tone }
             let resized = new_out_wide != out_wide || new_out_high != out_high || new_wide != wide
             let stale = heard || moved || resized || shot != look.shot || new_finish != finish || !t.lit_by(light)
@@ -604,11 +610,19 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
                     cost += (ms - cost) * 0.15
                     if stale { if ms > 11.0 && quick > 1 { quick -= 1 } else if ms < 6.0 && quick < 16 { quick += 1 } }
                     else if ms < ROUND * 0.5 && each < 8 { each += 1 } else if ms > ROUND && each > 1 { each -= 1 }
-                    // `Auto` watches for a while, then settles once.
+                    // `Auto` steps down for as long as the card is too slow. It tries the top once, and only if it
+                    // never had to step down, so that it does not go back and forth.
                     watched += 1
-                    if look.knobs.quality > 2u32 && watched == 40 {
-                        let one = cost / n.to_f32()
-                        if one > 14.0 { auto = 0 } else if one < 2.5 { auto = 2 }
+                    if look.knobs.quality > 2u32 && watched >= 30 {
+                        if n == 1 && cost > SLOW && rung + 1 < RUNGS.len {
+                            rung += 1
+                            fell = true
+                            watched = 0
+                        } else if !fell && rung > 0 && cost / n.to_f32() < 2.5 {
+                            rung = 0
+                            fell = true
+                            watched = 0
+                        }
                     }
                 }
                 if frames % 10 == 0 { look.pace = "$out_wide × $out_high, ${std.f32.round(ms).to_u64()} ms" }
@@ -631,7 +645,7 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
         frames += 1
         if rehearsal is .Some(r) {
             if frames >= r.frames {
-                std.sys.Stdio.eprintln("stage ${look.wide} x ${look.high} pt, ${look.pace}, drawn at $wide wide, $quick at a time, auto $auto, $whole whole and $filled_in between in ${(std.perf.now_ns() - started) / 1000000} ms")
+                std.sys.Stdio.eprintln("stage ${look.wide} x ${look.high} pt, ${look.pace}, drawn at $wide wide, $quick at a time, rung $rung, $whole whole and $filled_in between in ${(std.perf.now_ns() - started) / 1000000} ms")
                 let n = most_u64(whole + filled_in, 1) * 1000
                 std.sys.Stdio.eprintln("microseconds a picture: pose ${posing_ns / n}, shapes ${t.spent[0] / n}, place ${t.spent[1] / n}, hand over ${t.spent[2] / n}, card and back ${t.spent[3] / n}, upload ${upload_ns / n}, window ${window_ns / n}")
                 if r.scene == "live" {
@@ -682,6 +696,7 @@ pub fn window(rehearsal: Option<Rehearsal>, start_hidden: bool) -> u8 needs { Ca
     let device = open_device(card) catch { _ => { std.sys.Stdio.eprintln("This graphics card cannot trace rays"); return 5u8 } }
     defer device.close()
     let t = Tracer.new(device)
+    if rehearsal is .Some(_) { t.slow = std.text.parse_u64(std.sys.Env.var("BLOODBLENDER_SLOW") ?? "1") catch { _ => 1 } }
     let live = if rehearsal is .Some(_) { scene == "live" } else { !look.alone }
     let line = if !live { Line.silent() } else {
         Line.open() catch { _ => { look.note = "Another BloodBlender window is already listening to Blender"; Line.silent() } }

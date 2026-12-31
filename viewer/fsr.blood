@@ -87,15 +87,9 @@ pub fn Fsr.new(d: bgpu.Device) -> Fsr needs { Card } {
     let feed = d.create_shader_module(label: "fsr feed", source: .Wgsl(FEED_WGSL))
     let show_text = "$TONE_WGSL$SHOW_WGSL"
     let show = d.create_shader_module(label: "fsr show", source: .Wgsl(show_text))
-    let passes: Vec<bgpu.ComputePipeline> = []
-    for text in [FSR_PREPARE_INPUTS, FSR_LUMA_PYRAMID, FSR_EXPOSURE, FSR_SHADING_CHANGE_PYRAMID, FSR_SHADING_CHANGE, FSR_PREPARE_REACTIVITY, FSR_LUMA_INSTABILITY, FSR_ACCUMULATE, FSR_RCAS] {
-        let m = d.create_shader_module(label: "fsr", source: .Wgsl(text))
-        passes.push(d.create_compute_pipeline(label: "fsr", module: m, entry_point: "main"))
-    }
     Fsr {
         feed: d.create_compute_pipeline(label: "fsr feed", module: feed, entry_point: "feed")
         show: d.create_compute_pipeline(label: "fsr show", module: show, entry_point: "show")
-        passes
         feeding: d.create_buffer(size: 32, usage: small)
         constants: d.create_buffer(size: 176, usage: small)
         blocks: d.create_buffer(size: 32, usage: small)
@@ -106,6 +100,19 @@ pub fn Fsr.new(d: bgpu.Device) -> Fsr needs { Card } {
 
 /// Whether it is tied to these buffers, which are made anew at every other size.
 pub fn Fsr.fits(f: Fsr, shown: bgpu.Buffer) -> bool { f.into.len() == 1 && f.into[0] == shown }
+
+/// Makes the next pass, and says whether all are there. A driver takes two seconds for them the first time ever,
+/// which is too long to stand still for in one go.
+pub fn Fsr.warm(mut f: Fsr, d: bgpu.Device) -> bool needs { Card } {
+    let texts = [FSR_PREPARE_INPUTS, FSR_LUMA_PYRAMID, FSR_EXPOSURE, FSR_SHADING_CHANGE_PYRAMID, FSR_SHADING_CHANGE, FSR_PREPARE_REACTIVITY, FSR_LUMA_INSTABILITY, FSR_ACCUMULATE, FSR_RCAS]
+    let i = f.passes.len()
+    if i < PASSES {
+        let m = d.create_shader_module(label: "fsr", source: .Wgsl(texts[i]))
+        f.passes.push(d.create_compute_pipeline(label: "fsr", module: m, entry_point: "main"))
+    }
+    f.ready()
+}
+pub fn Fsr.ready(f: Fsr) -> bool { f.passes.len() == PASSES }
 
 /// Starts over at the next picture, as after a cut.
 pub fn Fsr.restart(mut f: Fsr) { f.run = 0 }

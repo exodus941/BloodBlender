@@ -109,6 +109,8 @@ pub struct Tracer {
     pub gathered: u64 = 0
     /// Nanoseconds spent on shapes, on placing, on handing over, and on waiting for the card and its picture.
     pub spent: [u64; 4] = [0; 4]
+    /// For rehearsals: how many times over the card has to do its work, as if it were that much slower.
+    pub slow: u64 = 1
     priv trace: bgpu.ComputePipeline
     priv carry: bgpu.ComputePipeline
     priv blur: bgpu.ComputePipeline
@@ -606,6 +608,13 @@ priv fn Tracer.lap(mut t: Tracer, which: u64, from: u64) -> u64 {
     now
 }
 
+/// Gets FSR ready, a piece at a time. The built-in way stands in until it is.
+pub fn Tracer.warm_fsr(mut t: Tracer, d: bgpu.Device) needs { Card } {
+    if !d.features().contains(fsr_features()) { return }
+    if t.fsr.len() == 0 { t.fsr.push(Fsr.new(d)) } else if !t.fsr[0].ready() { let _ = t.fsr[0].warm(d) }
+}
+pub fn Tracer.fsr_ready(t: Tracer, d: bgpu.Device) -> bool { !d.features().contains(fsr_features()) || (t.fsr.len() > 0 && t.fsr[0].ready()) }
+
 /// Whether the picture so far was lit this way.
 pub fn Tracer.lit_by(t: Tracer, l: Lighting) -> bool { t.light == l }
 
@@ -675,7 +684,7 @@ pub fn Tracer.draw(mut t: Tracer, d: bgpu.Device, s: Stage, shot: Shot, light: L
     let fresh = changed || larger
     let was = t.shot
     let ratio = wide.to_f32() / take.out_wide.to_f32()
-    let amd = take.fsr && larger && wide >= FSR_LEAST && high >= FSR_LEAST && d.features().contains(fsr_features())
+    let amd = take.fsr && larger && wide >= FSR_LEAST && high >= FSR_LEAST && t.fsr.len() > 0 && t.fsr[0].ready()
     let round = if amd { fsr_shifts(wide, take.out_wide) } else { 32 }
     let shift: [f32; 2] = if larger { [spread(t.turn % round, 2), spread(t.turn % round, 3)] } else { [0.0, 0.0] }
     if fresh {
@@ -743,6 +752,11 @@ pub fn Tracer.draw(mut t: Tracer, d: bgpu.Device, s: Stage, shot: Shot, light: L
         encoder.copy_buffer_to_buffer(q.guide, 0, q.kept_guide, 0, .Some(wide * high * PER_PIXEL))
     }
     let pass = encoder.begin_compute_pass()
+    for _ in 1..t.slow {
+        pass.set_pipeline(t.trace)
+        pass.set_bind_group(0, t.groups[0])
+        pass.dispatch_workgroups(x, y)
+    }
     pass.set_pipeline(t.trace)
     pass.set_bind_group(0, t.groups[0])
     pass.dispatch_workgroups(x, y)
@@ -762,7 +776,6 @@ pub fn Tracer.draw(mut t: Tracer, d: bgpu.Device, s: Stage, shot: Shot, light: L
     }
     pass.end(mut encoder)
     if amd {
-        if t.fsr.len() == 0 { t.fsr.push(Fsr.new(d)) }
         let q = t.sheets[0]
         if !t.fsr[0].fits(q.shown) { t.fsr[0].lay(d, wide, high, take.out_wide, take.out_high, q.one, q.mixed_paint, q.guide, q.track, t.ending, q.shown, q.out) }
         if !carried || !t.fsr_was { t.fsr[0].restart() }
