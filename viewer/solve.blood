@@ -56,6 +56,21 @@ namespace bloodblender
     pub to: Vec<f32> = [0.0, 0.0, 0.0]
     pub thick: f32 = 0.0
     pub size: u32 = 512
+    /// A fire: how fast its gas rises, how tall it gets, how wild it is, how much it smokes. A burst goes off at once.
+    pub rise: f32 = 1.2
+    pub height: f32 = 2.0
+    pub wild: f32 = 0.9
+    pub smoke: f32 = 1.0
+    pub burst: f32 = 0.0
+    pub lasts: f32 = 0.0
+    /// A river: `size` cells each way, rows from the low corner, with their height, what water stands there and how much of
+    /// `level` comes in. It comes in at `speed`, along the first two of `velocity`.
+    pub ground: Vec<f32> = []
+    pub depth: Vec<f32> = []
+    pub spring: Vec<f32> = []
+    pub level: f32 = 0.3
+    pub speed: f32 = 1.0
+    pub drag: f32 = 0.034
 }
 
 priv struct Tape { data: Vec<u8> = [] }
@@ -378,8 +393,79 @@ priv fn frost(o: SolveOrder, mut t: Tape) -> Option<str> {
     .None
 }
 
+/// The card, without a window.
+priv fn on_card(o: SolveOrder, mut t: Tape) -> Option<str> needs { Card, std.Unsafe, std.sys.Host } {
+    let instance = open_graphics()
+    defer instance.close()
+    let card = instance.request_adapter(power_preference: .HighPerformance) catch { _ => return .Some("No graphics card with Vulkan was found.") }
+    defer card.close()
+    let d = open_device(card) catch { _ => return .Some("This graphics card cannot do it.") }
+    defer d.close()
+    let done = if o.what == "river" { river(o, d, mut t) } else { fire(o, d, mut t) }
+    done
+}
+
+/// `fire`: frames, cells each way (X, up, back), the low corner and the cell; then smoke, flame and heat, a byte each and one
+/// to spare, for every cell of every frame, X quickest, then up.
+priv fn fire(o: SolveOrder, d: bgpu.Device, mut t: Tape) -> Option<str> needs { Card, std.Unsafe } {
+    let (lo, hi) = (up(o.low[0], o.high[1], o.low[2]), up(o.high[0], o.low[1], o.high[2]))
+    let wide = hi.sub(lo).mul(1.0 / o.cell)
+    let (nx, ny, nz) = ((wide.x + 0.5).to_u64(), (wide.y + 0.5).to_u64(), (wide.z + 0.5).to_u64())
+    let n = nx * ny * nz
+    if nx < 8 || ny < 8 || nz < 8 { return .Some("There is no room for a fire.") }
+    if n > 6_000_000 { return .Some("That is too fine for the room it has. Lower the detail.") }
+    let made: Vec<f32> = Vec.filled(n * 2, 0.0f32)
+    // How much of each cell burns: eight points fill one. A thin thing burns where its corners are.
+    let ps = filling(o, o.cell * 0.5)
+    let share: f32 = 0.125
+    if ps.len() < 8 { ps = mesh_of(o.verts, o.tris).positions; share = 1.0 }
+    let (sum, far): (bloodshot.V3, f32) = (bloodshot.v3(0.0, 0.0, 0.0), 0.0)
+    for p in ps { sum = sum.add(p) }
+    let tip = sum.mul(1.0 / most(ps.len().to_f32(), 1.0))
+    for p in ps {
+        far += p.sub(tip).length()
+        let q = p.sub(lo).mul(1.0 / o.cell)
+        if q.x < 0.0 || q.y < 0.0 || q.z < 0.0 { continue }
+        let (x, y, z) = (q.x.to_u64(), q.y.to_u64(), q.z.to_u64())
+        if x < nx && y < ny && z < nz { let i = (x + nx * (y + ny * z)) * 2 + 1; made[i] = least(made[i] + share, 1.0) }
+    }
+    for s in o.solids {
+        if s.shape == "plane" { continue }
+        let (place, turned) = s.at(0)
+        let h = s.box()
+        for z in 0..nz { for y in 0..ny { for x in 0..nx {
+            let p = turned.inv_rotate(lo.add(bloodshot.v3(x.to_f32() + 0.5, y.to_f32() + 0.5, z.to_f32() + 0.5).mul(o.cell)).sub(place))
+            let inside = if s.shape == "sphere" { p.length() < s.radius() } else { p.x.abs() < h.x && p.y.abs() < h.y && p.z.abs() < h.z }
+            let i = (x + nx * (y + ny * z)) * 2
+            if inside && made[i + 1] == 0.0 { made[i] = 1.0 }
+        } } }
+    }
+    let steps = most(std.f32.ceil(60.0 / o.fps - 0.001), 1.0).to_u64()
+    // The mean way from the middle is three quarters of a ball's radius.
+    let b = Blaze { nx, ny, nz, lo: [lo.x, lo.y, lo.z], cell: o.cell, dt: 1.0 / o.fps / steps.to_f32(), tip: [tip.x, tip.y, tip.z], radius: most(far / most(ps.len().to_f32(), 1.0) * 1.333, o.cell), rise: o.rise, height: o.height, turbulence: o.wild, smoke: o.smoke, hot: if o.what == "smoke" { 0.0 } else { 1.0 }, burst: o.burst, lasts: o.lasts, seed: o.seed.to_f32() }
+    let out: Vec<Vec<u8>> = []
+    burn(d, b, made, o.frames.to_u64(), steps, mut out) catch { bgpu.Error { message, .. } => return .Some("The card gave up: $message") }
+    t.n(o.frames); t.n(nx.to_u32()); t.n(ny.to_u32()); t.n(nz.to_u32())
+    t.f(lo.x); t.f(lo.y); t.f(lo.z); t.f(o.cell)
+    for f in out { t.data.push_bytes(f) }
+    .None
+}
+
+/// `river`: frames and cells each way, then depth, ground, foam and speed for every cell of every frame.
+priv fn river(o: SolveOrder, d: bgpu.Device, mut t: Tape) -> Option<str> needs { Card, std.Unsafe } {
+    let n = o.size.to_u64()
+    if n < 8 || n > 1024 || o.ground.len() != n * n || o.depth.len() != n * n || o.spring.len() != n * n { return .Some("The ground of the river is not complete.") }
+    let r = Stream { nx: n, ny: n, cell: o.cell, gravity: o.gravity, drag: o.drag, level: o.level, speed: o.speed, way: [o.velocity[0], o.velocity[1]] }
+    let out: Vec<Vec<u8>> = []
+    run_water(d, r, o.ground, o.depth, o.spring, o.fps, o.frames.to_u64(), mut out) catch { bgpu.Error { message, .. } => return .Some("The card gave up: $message") }
+    t.n(o.frames)
+    t.n(o.size)
+    for f in out { t.data.push_bytes(f) }
+    .None
+}
+
 /// Does what `order` asks for. The answer is why it could not, if so.
-pub fn solve(order: str, to: str) -> Option<str> needs { std.sys.Host } {
+pub fn solve(order: str, to: str) -> Option<str> needs { Card, std.Unsafe, std.sys.Host } {
     let text = std.sys.Fs.read_text(order) catch { _ => return .Some("There is no such order.") }
     let o = std.json.decode<SolveOrder>(text) catch { _ => return .Some("The order is not one.") }
     if !(o.fps >= 1.0 && o.fps <= 1000.0) || o.frames == 0u32 || o.frames > 10000u32 || !(o.cell > 0.0001) || o.low.len() < 3 || o.high.len() < 3 { return .Some("The order is out of range.") }
@@ -389,6 +475,7 @@ pub fn solve(order: str, to: str) -> Option<str> needs { std.sys.Host } {
         "jelly" => jelly(o, mut t)
         "snow" | "mud" | "sand" => grains(o, mut t)
         "dust" => dust(o, mut t)
+        "fire" | "smoke" | "river" => on_card(o, mut t)
         "break" => broken(o, mut t)
         "arc" => arc(o, mut t)
         "frost" => frost(o, mut t)

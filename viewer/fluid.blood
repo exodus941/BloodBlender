@@ -1,0 +1,467 @@
+/// Fire and rivers, worked out on the graphics card. After Bloodshot's `pathtrace_fluid_fire_fluid.metal.inc` and
+/// `sim/river/hydraulics.blood` by Anomaly (MIT), which are written for Apple's cards: the same steps, the same numbers,
+/// in the language this program's own shaders are in.
+///
+/// What is different: the flames start from a mesh and not from a ball, they burn in open air (Bloodshot does that with
+/// other shaders), and a river follows the ground it is given and not a drawn course.
+namespace bloodblender
+
+/// What a fire is told. Metres and seconds, Y up.
+@derive(Copy)
+pub struct Blaze {
+    pub nx: u64 = 64, pub ny: u64 = 96, pub nz: u64 = 64
+    pub lo: [f32; 3] = [0.0; 3]
+    pub cell: f32 = 0.05
+    pub dt: f32 = 0.016666668
+    /// The middle of what burns, and how far it reaches from there.
+    pub tip: [f32; 3] = [0.0; 3]
+    pub radius: f32 = 0.2
+    pub rise: f32 = 1.2
+    pub height: f32 = 2.0
+    pub turbulence: f32 = 0.9
+    pub smoke: f32 = 1.0
+    /// 1 burns, 0 only smokes.
+    pub hot: f32 = 1.0
+    pub burst: f32 = 0.0
+    pub lasts: f32 = 0.0
+    pub seed: f32 = 1.0
+}
+
+priv const FIRE_WGSL: str = r#"
+struct Box { lo: vec4f, span: vec4f, grid: vec4f, tip: vec4f, jet: vec4f, chem: vec4f, power: vec4f, clock: vec4f, shape: vec4f, more: vec4f }
+@group(0) @binding(0) var<uniform> s: Box;
+@group(0) @binding(1) var<storage, read_write> wind: array<vec4f>;
+@group(0) @binding(2) var<storage, read_write> gas: array<vec4f>;
+@group(0) @binding(3) var<storage, read_write> adv: array<vec4f>;
+@group(0) @binding(4) var<storage, read_write> moved: array<vec4f>;
+@group(0) @binding(5) var<storage, read_write> spin: array<vec4f>;
+@group(0) @binding(6) var<storage, read_write> prov: array<vec4f>;
+@group(0) @binding(7) var<storage, read_write> next_gas: array<vec4f>;
+@group(0) @binding(8) var<storage, read_write> next_wind: array<vec4f>;
+// Solid or not, and how much of a cell burns.
+@group(0) @binding(9) var<storage, read> made: array<vec2f>;
+@group(0) @binding(10) var<storage, read_write> rhs: array<f32>;
+@group(0) @binding(11) var<storage, read_write> p0: array<f32>;
+@group(0) @binding(12) var<storage, read_write> p1: array<f32>;
+@group(0) @binding(13) var<storage, read_write> shown: array<u32>;
+
+fn dims() -> vec3i { return vec3i(s.grid.xyz); }
+fn at(q: vec3i) -> u32 { let d = dims(); let i = clamp(q, vec3i(0), d - 1); return u32(i.x + d.x * (i.y + d.y * i.z)); }
+fn beyond(i: vec3u) -> bool { return any(vec3i(i) >= dims()); }
+struct Eight { i: array<u32, 8>, f: vec3f }
+fn eight(p: vec3f) -> Eight {
+    let q = clamp(p, vec3f(0.0), vec3f(1.0)) * s.grid.xyz - 0.5; let b = floor(q); var r: Eight; r.f = q - b; let i = vec3i(b);
+    for (var k = 0; k < 8; k++) { r.i[k] = at(i + vec3i(k & 1, (k >> 1u) & 1, k >> 2u)); }
+    return r;
+}
+fn blend(v: array<vec4f, 8>, f: vec3f) -> vec4f { return mix(mix(mix(v[0], v[1], f.x), mix(v[2], v[3], f.x), f.y), mix(mix(v[4], v[5], f.x), mix(v[6], v[7], f.x), f.y), f.z); }
+fn f_wind(p: vec3f) -> vec4f { let e = eight(p); var v: array<vec4f, 8>; for (var k = 0; k < 8; k++) { v[k] = wind[e.i[k]]; } return blend(v, e.f); }
+fn f_gas(p: vec3f) -> vec4f { let e = eight(p); var v: array<vec4f, 8>; for (var k = 0; k < 8; k++) { v[k] = gas[e.i[k]]; } return blend(v, e.f); }
+fn f_adv(p: vec3f) -> vec4f { let e = eight(p); var v: array<vec4f, 8>; for (var k = 0; k < 8; k++) { v[k] = adv[e.i[k]]; } return blend(v, e.f); }
+fn f_moved(p: vec3f) -> vec4f { let e = eight(p); var v: array<vec4f, 8>; for (var k = 0; k < 8; k++) { v[k] = moved[e.i[k]]; } return blend(v, e.f); }
+
+fn chance(n: u32) -> f32 { var k = n; k ^= k >> 16u; k *= 0x7feb352du; k ^= k >> 15u; k *= 0x846ca68bu; k ^= k >> 16u; return f32(k >> 8u) / 16777216.0; }
+fn noise(p: vec3f) -> f32 {
+    let i = vec3i(floor(p)); var f = fract(p); f = f * f * (3.0 - 2.0 * f);
+    let k = u32(i.x) + 631u * u32(i.y) + 136117u * u32(i.z); var q = vec2f(0.0);
+    for (var j = 0u; j < 2u; j++) { let m = k + j * 136117u; q[j] = mix(mix(chance(m), chance(m + 1u), f.x), mix(chance(m + 631u), chance(m + 632u), f.x), f.y); }
+    return mix(q.x, q.y, f.z);
+}
+fn noise3(p: vec3f) -> vec3f { return vec3f(noise(p), noise(p + vec3f(17.3, -5.7, 9.1)), noise(p + vec3f(-11.9, 13.7, -4.3))) * 2.0 - 1.0; }
+fn salt(m: u32) -> f32 { return f32(u32(s.chem.w) % m); }
+fn capped(dv: vec3f, cap: f32) -> vec3f { let l = dot(dv, dv); return select(dv, dv * (cap * inverseSqrt(max(l, 1e-20))), l > cap * cap); }
+
+// Everything is carried along by the wind, half a step back and then the whole.
+@compute @workgroup_size(4, 4, 4)
+fn predict(@builtin(global_invocation_id) id: vec3u) {
+    if (beyond(id)) { return; }
+    let q = vec3i(id); let i = at(q); let pos = (vec3f(id) + 0.5) / s.grid.xyz; let k = s.grid.w / s.span.xyz;
+    let donor = pos - k * f_wind(pos - 0.5 * k * wind[i].xyz).xyz;
+    // Fresh, still air comes in from outside.
+    let out = any(donor < vec3f(0.0)) || any(donor > vec3f(1.0));
+    if (out) { adv[i] = vec4f(0.0); moved[i] = vec4f(0.0); } else { adv[i] = f_wind(donor); moved[i] = f_gas(donor); }
+    let x = wind[at(q + vec3i(1, 0, 0))].xyz - wind[at(q - vec3i(1, 0, 0))].xyz;
+    let y = wind[at(q + vec3i(0, 1, 0))].xyz - wind[at(q - vec3i(0, 1, 0))].xyz;
+    let z = wind[at(q + vec3i(0, 0, 1))].xyz - wind[at(q - vec3i(0, 0, 1))].xyz;
+    let w = 0.5 * vec3f(y.z - z.y, z.x - x.z, x.y - y.x); spin[i] = vec4f(w, length(w));
+}
+
+fn vent(ray: vec3f, seed: f32) -> f32 {
+    let d = ray.yzx + vec3f(0.63, 0.47, 0.16) * seed; let g = sin(4.37 * d + 1.32 * sin(6.56 * ray.zxy + seed));
+    let e = dot(g, vec3f(0.39, 0.27, 0.34)); let q = noise(3.43 * ray + seed + g * 0.31); let r = noise(8.45 * ray + g * 0.357 + seed) - 0.5; let t = noise(13.17 * ray + g * 0.483 + seed * 2.849) - 0.5;
+    return clamp(smoothstep(-0.42, 0.53, e + 0.858 * (q - 0.5)) + 0.398 * r + 0.173 * t, 0.0, 1.0);
+}
+fn pulse(d: vec3f) -> f32 { return mix(1.0, 0.389 + 1.064 * vent(d, salt(87u)), s.span.w); }
+fn heaviness(i: u32, k: f32) -> f32 { return log(max(0.15, 1.0 / (1.0 + 1.8 * max(0.0, adv[i].w)) + k * max(0.0, moved[i].y))); }
+
+@compute @workgroup_size(4, 4, 4)
+fn react(@builtin(global_invocation_id) id: vec3u) {
+    if (beyond(id)) { return; }
+    let g = vec3i(id); let i = at(g); let mat = made[i];
+    if (mat.x > 0.99) { prov[i] = vec4f(0.0); next_gas[i] = vec4f(0.0); return; }
+    let dt = s.grid.w; let age = s.clock.x; let pos = (vec3f(id) + 0.5) / s.grid.xyz; let p = s.lo.xyz + s.span.xyz * pos; let k = dt / s.span.xyz;
+    let a = adv[i]; let g1 = moved[i]; let old = wind[i];
+    let donor = pos - k * f_wind(pos - 0.5 * k * old.xyz).xyz; let home = pos + k * f_adv(pos + 0.5 * k * a.xyz).xyz;
+    // What the carrying blurred is put back, within what was there before.
+    var lw = vec4f(1e30); var hw = vec4f(-1e30); var lg = lw; var hg = hw; let start = vec3i(floor(donor * s.grid.xyz - 0.5));
+    for (var c = 0; c < 8; c++) { let j = at(start + vec3i(c & 1, (c >> 1u) & 1, c >> 2u)); lw = min(lw, wind[j]); hw = max(hw, wind[j]); lg = min(lg, gas[j]); hg = max(hg, gas[j]); }
+    let inside = all(donor >= vec3f(0.0)) && all(donor <= vec3f(1.0));
+    let fluid = select(a, clamp(a + 0.5 * (old - f_adv(home)), lw, hw), inside);
+    let mixed = select(g1, clamp(g1 + 0.5 * (gas[i] - f_moved(home)), lg, hg), inside);
+    // What flips from cell to cell is no swirl, only the grid itself.
+    let round_ = (adv[at(g + vec3i(1, 0, 0))] + adv[at(g - vec3i(1, 0, 0))] + adv[at(g + vec3i(0, 1, 0))] + adv[at(g - vec3i(0, 1, 0))] + adv[at(g + vec3i(0, 0, 1))] + adv[at(g - vec3i(0, 0, 1))]) / 6.0;
+    var v = mix(fluid.xyz, round_.xyz, 0.12); var temp = max(0.0, fluid.w); var oxygen = 1.0 - clamp(mixed.w, 0.0, 1.0); var smoke = mixed.y; var vapor = mixed.x;
+    let dry = chance(u32(s.chem.w) + id.x + 631u * id.y + 136117u * id.z);
+    let delta = p - s.tip.xyz; let cold = s.power.x == 0.0; let burst = s.power.w; let radius = max(s.tip.w, 0.0001);
+    var pilot = mat.y; if (s.chem.z > 0.0) { pilot *= 1.0 - smoothstep(0.68, 1.0, age / s.chem.z); }
+
+    var front = 0.0;
+    if (burst > 0.0 && age < 0.121) {
+        let r = length(delta); let outwards = delta * inverseSqrt(max(1e-6, dot(delta, delta))); let kick = s.span.w;
+        let reach = s.tip.w + age * burst * (0.53 + 0.49 * kick); let drive = 1.0 - smoothstep(0.021, 0.12, age); let angle = noise(outwards * 2.43 + salt(43u));
+        front = drive * (1.0 - smoothstep(0.57, 1.32, r / reach)) * (0.31 + 1.32 * angle);
+        var speed = burst * front * smoothstep(0.018, 0.47, r / reach); var up = outwards + vec3f(0.0, 0.224, 0.0);
+        if (kick > 0.0 && r < 1.73 * reach) {
+            let extent = pulse(outwards); let rel = r / (reach * extent); let open = clamp(extent - 0.239, 0.0, 1.0);
+            let stretch = (0.13 + 1.19 * open) * (1.0 - smoothstep(0.71, 1.11, rel));
+            front = mix(front, drive * (0.275 + 0.928 * smoothstep(0.08, 0.63, rel)) * stretch, kick);
+            speed = mix(speed, burst * drive * stretch * smoothstep(0.03, 0.46, rel), kick);
+            up += kick * (0.357 - 0.756 * angle) * cross(outwards, vec3f(-0.39, 0.627, 0.481));
+        }
+        v += up * (max(0.0, speed - dot(v, outwards)) * 0.723);
+    }
+    pilot *= 1.0 - 0.731 * s.span.w;
+    let jet_speed = length(s.jet.xyz); let noisy = s.shape.x; let shred = s.shape.y; let vortex = s.shape.z; let baro = s.shape.w;
+    var jet = s.jet.xyz * mix(1.0, 0.39 + 0.61 * dry, smoothstep(0.0, 0.25, s.jet.w));
+    if (noisy > 0.0 && pilot > 0.0) {
+        let u = max(jet_speed, sqrt(max(2.0 * radius * 9.81, 0.04))); let f = clamp(u / (2.0 * radius), 0.25, 12.0); let t = salt(131u) * 0.73;
+        let q = (delta / radius) * 2.15 + vec3f(t, -age * f * 0.85, t * 0.57); let n = 0.65 * noise(q) + 0.35 * noise(q.zxy * 2.17 + vec3f(age * f * 0.43, -3.7, 1.9));
+        pilot *= mix(1.0, smoothstep(0.18, 0.78, n) * 1.85, noisy);
+        jet = jet * (1.0 + 0.45 * noisy * (2.0 * n - 1.0)) + noise3(q + vec3f(11.3, 0.0, 19.7)) * (0.18 * noisy * max(jet_speed, 0.1 * u));
+    }
+    let base = 6.2; let inject = max(base, 0.65 * jet_speed / max(s.tip.w, 0.001));
+    let feed = pilot * min(inject / base, 6.0) + front * min(1.73, burst * 0.288);
+    v = mix(v, jet, 1.0 - exp(-inject * pilot * dt));
+    var hot = 0.0;
+    if (cold) { smoke += dt * 8.4 * feed; v.y += dt * 9.81 * 0.45 * min(smoke, 4.0); } else {
+        // How long gas burns: as long as it takes to rise through the flame.
+        // Bloodshot has this for flames under 25 cm, where the lift sets the pace. In open air it does at any size, and
+        // faster: 0.85 of a free rise, where a closed box had 0.28.
+        let h = max(s.chem.x, 0.0001); let life = clamp(h / max(max(jet_speed * 0.58, sqrt(29.6 * h) * 0.85), 0.25), 0.035, 6.0);
+        let macro_ = select(1.0, min(0.25 / max(life, 0.035), 8.0), life < 0.25); let decay = select(1.0, 1.0 + 4.0 * (macro_ - 1.0), macro_ > 1.0);
+        vapor = min(1.72, vapor + dt * 12.68 * feed); temp += dt * 7.87 * macro_ * feed;
+        let lit = smoothstep(0.139, 0.49, temp + 0.442 * feed); let rate = lit * smoothstep(0.088, 0.846, oxygen) * min(5.1, 12.35 * vapor); let mass = min(vapor, rate * dt);
+        vapor = (vapor - mass) * exp(-max(0.38 * decay, 2.0 / life) * dt); let rich = clamp(0.91 * vapor + 0.74 * (1.0 - oxygen), 0.0, 1.0);
+        temp = min(2.20, temp + 1.75 * mass) * exp(-dt * (0.62 + 0.28 * temp) * s.more.x / life);
+        temp /= 1.0 + dt * (0.14 * temp * temp * temp) / life;
+        hot = max(mixed.z * exp(-dt * (1.35 + 1.45 * oxygen) / life), clamp(mass / (dt * 3.10), 0.0, 1.0));
+        oxygen = clamp(oxygen - 0.85 * mass + (1.0 - oxygen) * min(dt * 0.68 * decay, 1.0), 0.0, 1.0);
+        smoke += mass * (0.88 + 2.25 * rich) * s.more.y; smoke *= exp(-dt * 0.28 * min(temp, 1.2) * oxygen);
+        v.y += dt * (14.8 * min(1.75, temp) - 0.06 * smoke);
+    }
+    smoke *= exp(-s.more.z * dt); next_gas[i] = vec4f(vapor, min(6.0, smoke), hot, 1.0 - oxygen);
+
+    let r_ = at(g + vec3i(1, 0, 0)); let l_ = at(g - vec3i(1, 0, 0)); let t_ = at(g + vec3i(0, 1, 0)); let b_ = at(g - vec3i(0, 1, 0)); let k_ = at(g + vec3i(0, 0, 1)); let f_ = at(g - vec3i(0, 0, 1));
+    // The small rolls that carrying loses are put back.
+    let slope = vec3f(spin[r_].w - spin[l_].w, spin[t_].w - spin[b_].w, spin[k_].w - spin[f_].w);
+    v += dt * ((17.46 + s.span.w * 6.18) * s.jet.w) * vortex * cross(slope * inverseSqrt(max(1e-7, dot(slope, slope))), spin[i].xyz);
+    if (hot + smoke > 0.009) {
+        let w = p * 9.28 + vec3f(0.63, -1.94, 0.415) * age + 0.437 * salt(97u); let eddy = cos(w.yzx + 0.65 * sin(w.zxy)) - sin(w.zxy - 0.544 * cos(w.yzx)); let fine = sin(2.57 * w.zxy + eddy) - cos(2.87 * w.yzx);
+        v.y += dt * 12.31 * (0.69 - hot) * clamp(4.0 * hot, 0.0, 1.0) * s.jet.w;
+        if (s.span.w > 0.0) {
+            let q = p / max(0.01, s.tip.w) + 0.312 * salt(47u);
+            v += s.span.w * dt * cross(sin(q.zxy * 4.71 + 1.18 * cos(q.yzx * 2.92)), delta * inverseSqrt(0.1 + dot(delta, delta))) * (36.87 * hot + 7.52 * min(smoke, 1.0));
+        }
+        v += dt * s.jet.w * (3.15 * eddy + 2.27 * fine) * clamp(1.41 * hot + 0.21 * smoke, 0.0, 1.0);
+    }
+    let cell = s.span.x / s.grid.x; let most_dv = 0.35 * cell / dt; let ref_r = max(s.tip.w, 2.0 * cell);
+    if (shred > 0.0 && temp > 0.01) {
+        let n = vec3f(adv[r_].w - adv[l_].w, adv[t_].w - adv[b_].w, adv[k_].w - adv[f_].w) / (2.0 * cell) * ref_r; let l = length(n);
+        if (l > 0.0001) {
+            let u = max(length(v), max(jet_speed, sqrt(2.0 * ref_r * 9.81))); let f = clamp(u / (2.0 * ref_r), 0.5, 10.0); let m = min(l, 4.0);
+            v += capped((n / l) * (dt * shred * 1.6 * u * f * mix(1.0, -0.55, smoothstep(0.30, 0.85, temp)) * smoothstep(0.02, 0.25, temp) * min(temp, 1.5) * (m / (1.0 + 0.35 * m))), most_dv);
+        }
+    }
+    if (baro > 0.0 && smoke + temp > 0.005) {
+        // Light gas under heavy rolls over.
+        let c = heaviness(i, 0.35); let dxx = heaviness(r_, 0.35) + heaviness(l_, 0.35) - 2.0 * c; let dzz = heaviness(k_, 0.35) + heaviness(f_, 0.35) - 2.0 * c;
+        let dxy = 0.25 * (heaviness(at(g + vec3i(1, 1, 0)), 0.35) - heaviness(at(g + vec3i(1, -1, 0)), 0.35) - heaviness(at(g + vec3i(-1, 1, 0)), 0.35) + heaviness(at(g + vec3i(-1, -1, 0)), 0.35));
+        let dyz = 0.25 * (heaviness(at(g + vec3i(0, 1, 1)), 0.35) - heaviness(at(g + vec3i(0, -1, 1)), 0.35) - heaviness(at(g + vec3i(0, 1, -1)), 0.35) + heaviness(at(g + vec3i(0, -1, -1)), 0.35));
+        v += capped(vec3f(-dxy, dxx + dzz, -dyz) * (dt * baro * 3.5 * 9.81), most_dv);
+    }
+    let cap = min(max(max(9.5, 1.35 * burst), 1.35 * jet_speed), 512.0); v *= exp(-dt * 0.296); v *= min(1.0, cap * inverseSqrt(max(1e-8, dot(v, v))));
+    if (id.y == 0u) { v.y = max(v.y, 0.0); }
+    prov[i] = vec4f(v, temp);
+}
+
+// The air's pressure keeps it from piling up. Outside the box it is nothing; the ground and solid things hold it back.
+fn wall(q: vec3i, axis: u32, own: f32) -> f32 { if (q.y < 0) { return -own; } let j = at(q); return select(prov[j][axis], -own, made[j].x > 0.99); }
+@compute @workgroup_size(4, 4, 4)
+fn diverge(@builtin(global_invocation_id) id: vec3u) {
+    if (beyond(id)) { return; }
+    let g = vec3i(id); let i = at(g); let v = prov[i].xyz;
+    let div = wall(g + vec3i(1, 0, 0), 0u, v.x) - wall(g - vec3i(1, 0, 0), 0u, v.x) + wall(g + vec3i(0, 1, 0), 1u, v.y) - wall(g - vec3i(0, 1, 0), 1u, v.y) + wall(g + vec3i(0, 0, 1), 2u, v.z) - wall(g - vec3i(0, 0, 1), 2u, v.z);
+    var grow = (0.038 + 0.028 * s.lo.w) * next_gas[i].z;
+    if (s.power.w > 0.0 && s.clock.x < 0.121) {
+        let d = s.lo.xyz + s.span.xyz * ((vec3f(id) + 0.5) / s.grid.xyz) - s.tip.xyz; let l = length(d); let size = s.tip.w + (0.53 + 0.49 * s.span.w) * s.power.w * s.clock.x;
+        var reach = 1.0; if (s.span.w > 0.0 && l < size * 1.47) { reach = pulse(d / max(0.00001, l)); }
+        grow += 1.61 * s.power.w * (1.0 - smoothstep(0.021, 0.12, s.clock.x)) * (1.0 - smoothstep(0.18, 1.0, l / (reach * size))) * reach * (s.span.y / s.grid.y) / size;
+    }
+    rhs[i] = 0.5 * div - grow; p0[i] = 0.0; p1[i] = 0.0;
+}
+fn out_of(q: vec3i) -> bool { let d = dims(); return q.x < 0 || q.z < 0 || any(q >= d); }
+fn press0(q: vec3i, own: f32) -> f32 { if (q.y < 0) { return own; } if (out_of(q)) { return 0.0; } let j = at(q); return select(p0[j], own, made[j].x > 0.99); }
+fn press1(q: vec3i, own: f32) -> f32 { if (q.y < 0) { return own; } if (out_of(q)) { return 0.0; } let j = at(q); return select(p1[j], own, made[j].x > 0.99); }
+fn sum0(g: vec3i, d: f32) -> f32 { return press0(g + vec3i(1, 0, 0), d) + press0(g - vec3i(1, 0, 0), d) + press0(g + vec3i(0, 1, 0), d) + press0(g - vec3i(0, 1, 0), d) + press0(g + vec3i(0, 0, 1), d) + press0(g - vec3i(0, 0, 1), d); }
+fn sum1(g: vec3i, d: f32) -> f32 { return press1(g + vec3i(1, 0, 0), d) + press1(g - vec3i(1, 0, 0), d) + press1(g + vec3i(0, 1, 0), d) + press1(g - vec3i(0, 1, 0), d) + press1(g + vec3i(0, 0, 1), d) + press1(g - vec3i(0, 0, 1), d); }
+@compute @workgroup_size(4, 4, 4)
+fn relax_a(@builtin(global_invocation_id) id: vec3u) { if (beyond(id)) { return; } let g = vec3i(id); let i = at(g); p1[i] = select((sum0(g, p0[i]) - rhs[i]) / 6.0, 0.0, made[i].x > 0.99); }
+@compute @workgroup_size(4, 4, 4)
+fn relax_b(@builtin(global_invocation_id) id: vec3u) { if (beyond(id)) { return; } let g = vec3i(id); let i = at(g); p0[i] = select((sum1(g, p1[i]) - rhs[i]) / 6.0, 0.0, made[i].x > 0.99); }
+@compute @workgroup_size(4, 4, 4)
+fn project(@builtin(global_invocation_id) id: vec3u) {
+    if (beyond(id)) { return; }
+    let g = vec3i(id); let i = at(g); let d = p0[i];
+    let grad = vec3f(press0(g + vec3i(1, 0, 0), d) - press0(g - vec3i(1, 0, 0), d), press0(g + vec3i(0, 1, 0), d) - press0(g - vec3i(0, 1, 0), d), press0(g + vec3i(0, 0, 1), d) - press0(g - vec3i(0, 0, 1), d));
+    var v = prov[i].xyz - 0.5 * grad; if (id.y == 0u) { v.y = max(v.y, 0.0); }
+    next_wind[i] = select(vec4f(v, prov[i].w), vec4f(0.0), made[i].x > 0.99);
+}
+// For the file: smoke, flame and heat, a byte each.
+@compute @workgroup_size(4, 4, 4)
+fn show(@builtin(global_invocation_id) id: vec3u) {
+    if (beyond(id)) { return; }
+    let i = at(vec3i(id)); let q = vec3u(clamp(vec3f(gas[i].y / 3.0, gas[i].z, wind[i].w / 2.2), vec3f(0.0), vec3f(1.0)) * 255.0 + 0.5); shown[i] = q.x | (q.y << 8u) | (q.z << 16u);
+}
+"#
+
+/// One pass over the grid, with what it reads and writes.
+priv struct Pass { pipe: bgpu.ComputePipeline, group: bgpu.BindGroup }
+
+priv fn pass_of(d: bgpu.Device, m: bgpu.ShaderModule, move name: str, uses: [(u32, bgpu.Buffer)]) -> Pass needs { Card } {
+    let pipe = d.create_compute_pipeline(label: name.clone(), module: m, entry_point: name)
+    let entries: Vec<bgpu.BindGroupEntry> = []
+    for (at, b) in uses { entries.push(.{ binding: at, resource: b.as_entire_binding() }) }
+    Pass { pipe, group: d.create_bind_group(layout: d.get_bind_group_layout(pipe, 0u32), entries: entries) }
+}
+
+priv fn Pass.run(p: Pass, mut c: bgpu.ComputePass, x: u64, y: u64, z: u64) needs { Card } {
+    c.set_pipeline(p.pipe)
+    c.set_bind_group(0, p.group)
+    c.dispatch_workgroups(x.to_u32(), y.to_u32(), z.to_u32())
+}
+
+/// Waits for the card and hands a buffer over.
+priv fn hand_over(d: bgpu.Device, back: bgpu.Buffer, bytes: u64) -> Vec<u8> needs { Card } fails { bgpu.Error } {
+    let _ = d.map_async(back, .Read, 0, .Some(bytes))
+    loop {
+        match d.map_status(back) {
+            .Mapped(_) => break
+            .Failed(why) => fail bgpu.Error { kind: .Validation, message: why.clone() }
+            _ => { let _ = try { d.poll(.Poll)? } catch { e => fail bgpu.Error { kind: .DeviceLost, message: e.text() } } }
+        }
+    }
+    let out = d.read_mapped(back, 0, .Some(bytes))?
+    d.unmap(back)
+    out
+}
+
+/// Works a fire out. `made` has two numbers a cell: solid or not, and how much of it burns. `each` gets every frame, four
+/// bytes a cell: smoke, flame, heat and nothing.
+pub fn burn(d: bgpu.Device, b: Blaze, made: [f32], frames: u64, steps: u64, mut each: Vec<Vec<u8>>) needs { Card, std.Unsafe } fails { bgpu.Error } {
+    let n = b.nx * b.ny * b.nz
+    let m = d.create_shader_module_trusted(.{ label: "fire", source: .Wgsl(FIRE_WGSL) }, bgpu_types.ShaderRuntimeChecks { force_loop_bounding: false })
+    let box = d.create_buffer(size: 160, usage: bgpu_types.BufferUsages.UNIFORM | bgpu_types.BufferUsages.COPY_DST)
+    let (wa, wb, ga, gb) = (storage(d, "wind a", n * 16), storage(d, "wind b", n * 16), storage(d, "gas a", n * 16), storage(d, "gas b", n * 16))
+    let (adv, moved, spin, prov) = (storage(d, "adv", n * 16), storage(d, "moved", n * 16), storage(d, "spin", n * 16), storage(d, "prov", n * 16))
+    let (rhs, p0, p1, shown) = (storage(d, "rhs", n * 4), storage(d, "p0", n * 4), storage(d, "p1", n * 4), storage(d, "shown", n * 4))
+    let solid = filled(d, "made", bgpu.bytes_of(made), 0)
+    let back = d.create_buffer(label: "back", size: n * 4, usage: bgpu_types.BufferUsages.COPY_DST | bgpu_types.BufferUsages.MAP_READ)
+    let sets: Vec<Vec<Pass>> = []
+    for (w, g, w2, g2) in [(wa, ga, wb, gb), (wb, gb, wa, ga)] {
+        sets.push([
+            pass_of(d, m, "predict", [(0u32, box), (1u32, w), (2u32, g), (3u32, adv), (4u32, moved), (5u32, spin)])
+            pass_of(d, m, "react", [(0u32, box), (1u32, w), (2u32, g), (3u32, adv), (4u32, moved), (5u32, spin), (6u32, prov), (7u32, g2), (9u32, solid)])
+            pass_of(d, m, "diverge", [(0u32, box), (6u32, prov), (7u32, g2), (9u32, solid), (10u32, rhs), (11u32, p0), (12u32, p1)])
+            pass_of(d, m, "relax_a", [(0u32, box), (9u32, solid), (10u32, rhs), (11u32, p0), (12u32, p1)])
+            pass_of(d, m, "relax_b", [(0u32, box), (9u32, solid), (10u32, rhs), (11u32, p0), (12u32, p1)])
+            pass_of(d, m, "project", [(0u32, box), (6u32, prov), (8u32, w2), (9u32, solid), (11u32, p0)])
+            pass_of(d, m, "show", [(0u32, box), (1u32, w), (2u32, g), (13u32, shown)])
+        ])
+    }
+    let (x, y, z) = ((b.nx + 3) / 4, (b.ny + 3) / 4, (b.nz + 3) / 4)
+    let tick: u64 = 0
+    for f in 0..frames {
+        if f > 0 {
+            for _ in 0..steps {
+                let at = tick.to_f32() * b.dt
+                d.write_buffer(box, 0, bgpu.bytes_of(numbers_of(b, at)))
+                let e = d.create_command_encoder()
+                let c = e.begin_compute_pass()
+                let s = sets[tick % 2]
+                for k in 0..3u64 { s[k].run(mut c, x, y, z) }
+                // Bloodshot relaxes twelve times in a closed box. Open air needs more to feel its edges.
+                for _ in 0..20u64 { s[3].run(mut c, x, y, z); s[4].run(mut c, x, y, z) }
+                s[5].run(mut c, x, y, z)
+                c.end(mut e)
+                let _ = d.submit([e.finish()])
+                tick += 1
+            }
+        } else { d.write_buffer(box, 0, bgpu.bytes_of(numbers_of(b, 0.0))) }
+        let e = d.create_command_encoder()
+        let c = e.begin_compute_pass()
+        sets[tick % 2][6].run(mut c, x, y, z)
+        c.end(mut e)
+        e.copy_buffer_to_buffer(shown, 0, back, 0, .Some(n * 4))
+        let _ = d.submit([e.finish()])
+        each.push(hand_over(d, back, n * 4)?)
+    }
+}
+
+priv fn numbers_of(b: Blaze, at: f32) -> [f32; 40] {
+    let (x, y, z) = (b.nx.to_f32(), b.ny.to_f32(), b.nz.to_f32())
+    [
+        b.lo[0], b.lo[1], b.lo[2], 0.75, x * b.cell, y * b.cell, z * b.cell, if b.burst > 0.0 { 0.6f32 } else { 0.0f32 }
+        x, y, z, b.dt, b.tip[0], b.tip[1], b.tip[2], b.radius
+        0.0, b.rise, 0.0, b.turbulence, b.height, 0.0, b.lasts, b.seed
+        b.hot, 0.0, 0.0, b.burst, at, 0.0, 0.0, 0.0
+        // A bonfire, in Bloodshot's own words: uneven at its source, its flanks torn, its rolls strong.
+        0.45, 0.5, 0.6, 0.3, 1.0, b.smoke, if b.hot > 0.0 { 0.10f32 } else { 0.25f32 }, 0.0,
+    ]
+}
+
+// ── Rivers ──────────────────────────────────────────────────────────────────
+
+/// Water over ground. A height for each cell, and where it comes in.
+@derive(Copy)
+pub struct Stream {
+    pub nx: u64 = 128, pub ny: u64 = 128
+    pub cell: f32 = 0.1
+    pub gravity: f32 = 9.81
+    pub drag: f32 = 0.034
+    /// How deep and how fast it comes in, and which way.
+    pub level: f32 = 0.3
+    pub speed: f32 = 1.0
+    pub way: [f32; 2] = [1.0, 0.0]
+}
+
+priv const RIVER_WGSL: str = r#"
+struct Flow { grid: vec4f, come: vec4f, more: vec4f }
+@group(0) @binding(0) var<uniform> s: Flow;
+// Depth, then what runs through a metre of width each way, then the height of the ground.
+@group(0) @binding(1) var<storage, read_write> now: array<vec4f>;
+@group(0) @binding(2) var<storage, read_write> next: array<vec4f>;
+@group(0) @binding(3) var<storage, read> spring: array<f32>;
+@group(0) @binding(4) var<storage, read_write> air: array<f32>;
+@group(0) @binding(5) var<storage, read_write> next_air: array<f32>;
+@group(0) @binding(6) var<storage, read_write> shown: array<vec4f>;
+fn dims() -> vec2i { return vec2i(s.grid.xy); }
+fn at(q: vec2i) -> u32 { let d = dims(); let i = clamp(q, vec2i(0), d - 1); return u32(i.x + d.x * i.y); }
+fn current(q: vec4f) -> vec2f { return q.yz / max(q.x, s.more.y); }
+
+// What crosses the line between two columns. Water at rest on uneven ground stays at rest, to the last digit.
+fn crossing(a: vec4f, b: vec4f, axis: vec2f) -> vec3f {
+    let g = s.come.w; let sill = max(a.w, b.w); let l = max(0.0, a.x + (a.w - sill)); let r = max(0.0, b.x + (b.w - sill));
+    let left = current(a); let right = current(b); let u = dot(left, axis); let v = dot(right, axis);
+    if (l + r <= 0.0) { return vec3f(0.0, axis * (a.x * u * (u + abs(u) + sqrt(g * a.x)))); }
+    let c = sqrt(g * l); let d = sqrt(g * r); var plus = max(0.0, max(u + c, v + d)); var minus = max(0.0, max(c - u, d - v));
+    if (r == 0.0) { plus = max(plus, u + 2.0 * c); } if (l == 0.0) { minus = max(minus, 2.0 * d - v); }
+    let inv = 1.0 / max(0.00001, plus + minus); let f = plus * (u + minus) * l * inv; let h = minus * (v - plus) * r * inv;
+    return vec3f(f + h, f * left + h * right + 0.5 * g * minus * inv * (r - l) * (r + l) * axis);
+}
+// Over the edge of the ground water runs out, and none comes back.
+fn beside(p: vec2i, o: vec2i, q: vec4f) -> vec4f {
+    let n = p + o; if (all(n >= vec2i(0)) && all(n < dims())) { return now[at(n)]; }
+    let out = dot(q.yz, vec2f(o)); return select(vec4f(q.x, q.yz - 2.0 * out * vec2f(o), q.w), q, out > 0.0);
+}
+@compute @workgroup_size(8, 8)
+fn flow(@builtin(global_invocation_id) id: vec3u) {
+    let p = vec2i(id.xy); if (any(p >= dims())) { return; }
+    let i = at(p); var q = now[i]; let dt = s.grid.w; let g = s.come.w;
+    let l = beside(p, vec2i(-1, 0), q); let r = beside(p, vec2i(1, 0), q); let t = beside(p, vec2i(0, -1), q); let b = beside(p, vec2i(0, 1), q);
+    if (q.x + l.x + r.x + t.x + b.x > 0.0) {
+        let sum = crossing(q, l, vec2f(-1.0, 0.0)) + crossing(q, r, vec2f(1.0, 0.0)) + crossing(q, t, vec2f(0.0, -1.0)) + crossing(q, b, vec2f(0.0, 1.0));
+        q = vec4f(q.xyz - dt / s.grid.z * sum, q.w);
+    }
+    if (q.x <= 0.00001) { q = vec4f(0.0, 0.0, 0.0, q.w); } else {
+        // The bed holds it back, the more the thinner it is.
+        let slow = 1.0 / (1.0 + dt * s.more.x * length(current(q)) / max(2.0 * s.more.y, q.x)); let v = q.yz * slow; let fast = length(v) / q.x; let cap = 0.45 * s.grid.z / dt;
+        q = vec4f(q.x, v * min(1.0, cap / max(fast, 0.00001)), q.w);
+    }
+    if (spring[i] > 0.0) { let h = max(q.x, s.come.x * spring[i]); q = vec4f(h, h * s.come.y * s.more.zw, q.w); }
+    next[i] = q;
+}
+fn column(p: vec2f) -> vec4f {
+    let c = clamp(p, vec2f(0.0), s.grid.xy - 1.0); let i = vec2i(c); let f = fract(c);
+    return mix(mix(now[at(i)], now[at(i + vec2i(1, 0))], f.x), mix(now[at(i + vec2i(0, 1))], now[at(i + 1)], f.x), f.y);
+}
+fn old_air(p: vec2f) -> f32 {
+    let c = clamp(p, vec2f(0.0), s.grid.xy - 1.0); let i = vec2i(c); let f = fract(c);
+    return mix(mix(air[at(i)], air[at(i + vec2i(1, 0))], f.x), mix(air[at(i + vec2i(0, 1))], air[at(i + 1)], f.x), f.y);
+}
+// White water: air is beaten in where fast water piles up, turns or breaks, drifts along and fades. Once a frame.
+@compute @workgroup_size(8, 8)
+fn foam(@builtin(global_invocation_id) id: vec3u) {
+    let p = vec2i(id.xy); if (any(p >= dims())) { return; }
+    let i = at(p); let q = now[i]; let dt = s.grid.w; let dx = s.grid.z; let g = s.come.w; var out = 0.0;
+    if (q.x > s.more.y * 0.95) {
+        var v = current(q); let l = current(now[at(p - vec2i(1, 0))]); let r = current(now[at(p + vec2i(1, 0))]); let t = current(now[at(p - vec2i(0, 1))]); let b = current(now[at(p + vec2i(0, 1))]);
+        let wave = sqrt(max(0.001, g * q.x)); let squeeze = (l.x - r.x + t.y - b.y) / wave; let eddy = abs(l.y - r.y - t.x + b.x) / wave; let speed = length(v) / wave;
+        let jet = smoothstep(0.47, 1.37, speed); let axis = v / max(length(v), 1.0); let down = column(vec2f(p) + 1.26 * axis);
+        let nose = (1.0 - smoothstep(0.022, 0.18, down.x)) * smoothstep(0.02, 0.58, q.w + q.x - down.w); let burst = nose * (1.0 - smoothstep(0.27, 1.33, q.x)) * smoothstep(0.75, 1.99, speed);
+        let born = clamp((smoothstep(0.153, 0.81, squeeze + 0.143 * eddy) + 0.21 * smoothstep(0.47, 1.25, eddy)) * jet + 0.29 * burst, 0.0, 1.0);
+        let count = i32(clamp(ceil(length(v) * dt / dx), 1.0, 10.0)); let step = dt / dx / f32(count); var place = vec2f(p); var lost = false;
+        for (var k = 0; k < count; k++) { let mid = column(place - v * (0.5 * step)); if (mid.x < s.more.y) { lost = true; break; } v = current(mid); place -= step * v; }
+        let old = select(old_air(place), 0.0, lost) * exp(-dt * (1.84 + 1.13 * (1.0 - jet)));
+        out = mix(old, 1.0, 1.0 - exp(-dt * 13.8 * born)) * smoothstep(s.more.y, 0.29 * min(1.0, s.come.x / 0.4), q.x);
+    }
+    next_air[i] = out; shown[i] = vec4f(q.x, q.w, out, length(q.yz) / max(q.x, s.more.y));
+}
+"#
+
+/// Lets water run over `ground`, a height for each cell. `spring` is how much of the level comes in at a cell. `each` gets
+/// every frame, four numbers a cell: depth, ground, foam and speed.
+pub fn run_water(d: bgpu.Device, r: Stream, ground: [f32], depth: [f32], spring: [f32], fps: f32, frames: u64, mut each: Vec<Vec<u8>>) needs { Card, std.Unsafe } fails { bgpu.Error } {
+    let n = r.nx * r.ny
+    let (low, high): (f32, f32) = (ground[0], ground[0])
+    for g in ground { low = least(low, g); high = most(high, g) }
+    // No wave may cross more than a quarter of a cell in a step, not even at the foot of the steepest fall.
+    let fastest = 2.0 * r.speed + std.f32.sqrt(2.0 * r.gravity * (high - low)) + 2.0 * std.f32.sqrt(r.gravity * most(r.level, 0.01) * 2.0)
+    let steps = most(std.f32.ceil(fastest / (0.26 * r.cell * fps)), 1.0).to_u64()
+    let m = d.create_shader_module_trusted(.{ label: "river", source: .Wgsl(RIVER_WGSL) }, bgpu_types.ShaderRuntimeChecks { force_loop_bounding: false })
+    let small = bgpu_types.BufferUsages.UNIFORM | bgpu_types.BufferUsages.COPY_DST
+    let (fine, coarse) = (d.create_buffer(size: 48, usage: small), d.create_buffer(size: 48, usage: small))
+    // What counts as a film: Bloodshot has 18 mm for 40 cm of river.
+    let thin = most(0.045 * r.level, 0.0005)
+    for (b, dt) in [(fine, 1.0 / fps / steps.to_f32()), (coarse, 1.0 / fps)] { d.write_buffer(b, 0, bgpu.bytes_of([r.nx.to_f32(), r.ny.to_f32(), r.cell, dt, r.level, r.speed, 0.0f32, r.gravity, r.drag, thin, r.way[0], r.way[1]])) }
+    let first: Vec<f32> = Vec.with_capacity(n * 4)
+    for i in 0..n { first.push(depth[i]); first.push(0.0); first.push(0.0); first.push(ground[i]) }
+    let (a, b) = (filled(d, "water a", bgpu.bytes_of(first), bgpu_types.BufferUsages.COPY_SRC), storage(d, "water b", n * 16))
+    let (fa, fb, shown) = (storage(d, "foam a", n * 4), storage(d, "foam b", n * 4), storage(d, "shown", n * 16))
+    let come = filled(d, "spring", bgpu.bytes_of(spring), 0)
+    let back = d.create_buffer(label: "back", size: n * 16, usage: bgpu_types.BufferUsages.COPY_DST | bgpu_types.BufferUsages.MAP_READ)
+    let flows = [pass_of(d, m, "flow", [(0u32, fine), (1u32, a), (2u32, b), (3u32, come)]), pass_of(d, m, "flow", [(0u32, fine), (1u32, b), (2u32, a), (3u32, come)])]
+    let foams: Vec<Pass> = []
+    for (w, x, y) in [(a, fa, fb), (a, fb, fa), (b, fa, fb), (b, fb, fa)] { foams.push(pass_of(d, m, "foam", [(0u32, coarse), (1u32, w), (4u32, x), (5u32, y), (6u32, shown)])) }
+    let (x, y) = ((r.nx + 7) / 8, (r.ny + 7) / 8)
+    let tick: u64 = 0
+    for f in 0..frames {
+        let left = if f > 0 { steps } else { 0 }
+        // Not too much at once, or the card's watchdog takes it for hung.
+        while left > 0 {
+            let part = least_u64(left, 256)
+            let e = d.create_command_encoder()
+            let c = e.begin_compute_pass()
+            for _ in 0..part { flows[tick % 2].run(mut c, x, y, 1); tick += 1 }
+            c.end(mut e)
+            let _ = d.submit([e.finish()])
+            left -= part
+        }
+        let e = d.create_command_encoder()
+        let c = e.begin_compute_pass()
+        foams[tick % 2 * 2 + f % 2].run(mut c, x, y, 1)
+        c.end(mut e)
+        e.copy_buffer_to_buffer(shown, 0, back, 0, .Some(n * 16))
+        let _ = d.submit([e.finish()])
+        each.push(hand_over(d, back, n * 16)?)
+    }
+}

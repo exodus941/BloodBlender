@@ -21,7 +21,7 @@ KEPT = "bloodblender_sim"  # On what it was made from: which one, its numbers, a
 MADE = "bloodblender_made"  # On whatever was added, so that no simulation takes it for something solid.
 
 DETAIL = ("Detail", 10.0, 5.0, 40.0)
-SWITCHES, WHOLE = {"wet", "hang"}, {"pour", "pieces", "seed", "crystals", "count"}
+SWITCHES, WHOLE = {"wet", "hang"}, {"pour", "pieces", "seed", "crystals", "count", "cells"}
 SEED = ("Another one", 1.0, 1.0, 99.0)
 # Each has its words and its sliders: name, start, least, most. SWITCHES are on or off, WHOLE ones have no parts.
 KINDS = {
@@ -32,12 +32,13 @@ KINDS = {
     "Dust": ("A cloud that sinks and spreads", {"pour": ("Pours for (frames)", 6.0, 1.0, 120.0), "settle": ("Sinks", 2.5, 0.0, 10.0), "swirl": ("Swirls", 0.6, 0.0, 3.0), "thin": ("Thins out", 0.0, 0.0, 3.0), "detail": ("Detail", 6.0, 3.0, 20.0)}),
     "Shatter": ("Breaks into pieces when it is hit", {"pieces": ("Pieces", 30.0, 3.0, 300.0), "strength": ("Strength", 1200.0, 0.0, 20000.0), "rough": ("Rough breaks", 0.0, 0.0, 1.0), "seed": SEED}),
     "Lightning": ("Strikes from here to the other thing selected, or down", {"spread": ("Branches", 1.0, 0.0, 3.0), "thick": ("Thickness (mm)", 15.0, 1.0, 100.0), "seed": SEED}),
+    "River": ("Water runs down over it, from the other thing selected or its highest side", {"water": ("How deep", 1.0, 0.2, 5.0), "fast": ("How fast", 1.0, 0.1, 4.0), "wide": ("How wide", 1.0, 0.2, 5.0), "cells": ("Detail", 160.0, 48.0, 512.0)}),
     "Frost": ("Ice crystals grow over it", {"crystals": ("Crystals", 12.0, 1.0, 64.0), "seconds": ("Grows for (s)", 3.0, 0.2, 20.0), "seed": SEED}),
 }
 # Blender's own, set up. The weights are Bloodshot's for these cloths, in grams for a square metre.
 CLOTH = {"weight": ("Weight (g/m2)", 81.0, 20.0, 1000.0), "bend": ("Stiffness", 1.0, 0.0, 20.0), "hang": ("Hangs from its top", 0.0, 0.0, 1.0), "wind": ("Wind (m/s)", 0.0, 0.0, 30.0)}
 LIQUID = {"thick": ("Thickness", 0.0, 0.0, 1.0), "detail": ("Detail", 12.0, 6.0, 40.0)}
-GAS = {"strength": ("Strength", 1.0, 0.1, 5.0), "detail": ("Detail", 12.0, 6.0, 40.0)}
+GAS = {"height": ("Height (times its size)", 4.0, 1.0, 12.0), "wild": ("Wildness", 0.9, 0.0, 2.0), "smoke": ("Smoke", 1.0, 0.0, 4.0), "detail": ("Detail", 10.0, 5.0, 30.0), "seed": SEED}
 
 
 def like(base, **starts):
@@ -45,6 +46,9 @@ def like(base, **starts):
 
 
 KINDS |= {
+    "Fire": ("Burns with real flames", GAS),
+    "Smoke": ("Smokes without a flame", like(GAS, height=6.0)),
+    "Explosion": ("Goes off in a fireball", {"burst": ("Force", 6.0, 1.0, 9.0), "smoke": ("Smoke", 2.0, 0.0, 4.0), "detail": ("Detail", 6.0, 3.0, 16.0), "seed": SEED}),
     "Cotton": ("Folds and drapes", CLOTH),
     "Silk": ("Light, and flows", like(CLOTH, weight=70.0, bend=0.1)),
     "Denim": ("Heavy, with stiff folds", like(CLOTH, weight=400.0, bend=1.0)),
@@ -53,8 +57,6 @@ KINDS |= {
     "Water": ("Pours and splashes", LIQUID),
     "Honey": ("Pours slowly and folds", like(LIQUID, thick=0.1)),
     "Sea": ("Becomes open water", {"wind": ("Wind (m/s)", 10.0, 1.0, 30.0), "height": ("Wave height", 1.0, 0.0, 5.0), "across": ("Size (m)", 100.0, 5.0, 1000.0)}),
-    "Fire": ("Burns", GAS),
-    "Smoke": ("Smokes", GAS),
     "Hair": ("Grows hair that hangs and swings", {"length": ("Length (cm)", 20.0, 1.0, 100.0), "count": ("Hairs", 400.0, 10.0, 5000.0), "stiff": ("Stiffness", 0.9, 0.0, 1.0)}),
 }
 
@@ -214,6 +216,17 @@ def order(scene, o, kind, n):
             a |= {"what": "dust", "density": 1.0, "pour": int(n["pour"]), "settle": n["settle"], "swirl": n["swirl"], "thin": n["thin"]}
         else:
             a |= {"what": kind.lower(), "kind": "wet" if n.get("wet", 0) >= 0.5 else ""}
+    elif kind in {"Fire", "Smoke", "Explosion"}:
+        boom = kind == "Explosion"
+        tall = size * (8.0 if boom else n["height"])
+        floor = floor_under(o, lo, hi, size)
+        side = size * 0.6 + tall * (0.5 if boom else 0.3)
+        low, high = np.array((lo[0] - side, lo[1] - side, max(floor, lo[2] - side))), hi + (side, side, tall * (0.8 if boom else 1.3))
+        cell = max(size / n["detail"], float(np.prod(high - low) / 3e6) ** (1 / 3))
+        a |= {"what": "smoke" if kind == "Smoke" else "fire", "low": flat(low), "high": flat(high), "cell": cell, "solids": solids(scene, o, first, first, (low, high), (lo, hi, size)),
+              "height": tall, "rise": 0.8 * math.sqrt(size * 2), "wild": n.get("wild", 1.2), "smoke": n["smoke"]} | ({"burst": n["burst"], "lasts": 0.25} if boom else {})
+    elif kind == "River":
+        a |= river_ground(o, lo, hi, n)
     elif kind == "Shatter":
         a |= {"what": "break", "count": int(n["pieces"]), "rough": n["rough"] * size * 0.03, "density": 2400.0}
     elif kind == "Lightning":
@@ -231,6 +244,51 @@ def order(scene, o, kind, n):
     elif kind == "Frost":
         a |= {"what": "frost", "count": int(n["crystals"]), "size": 1024, "verts": [], "tris": []}
     return a
+
+
+def river_ground(o, lo, hi, n):
+    """The ground as heights on a grid with all that lies on it, and where the water comes in."""
+    from mathutils.bvhtree import BVHTree
+    deps, trees, count = bpy.context.evaluated_depsgraph_get(), [], int(n["cells"])
+    near = [x for x in others(o) if (lambda c: (c.max(0) > lo).all() and (c.min(0)[:2] < hi[:2]).all())(world_mesh(x, deps)[0])]
+    for x in [o, *near]:
+        co, tri = world_mesh(x, deps)
+        trees.append(BVHTree.FromPolygons(co.tolist(), tri.reshape(-1, 3).tolist()))
+    size = float((hi - lo)[:2].max())
+    cell, up = size / count, float(hi[2]) + size
+    ground = np.full((count, count), -1e9)
+    for j in range(count):
+        for i in range(count):
+            for t in trees:
+                hit = t.ray_cast(Vector((lo[0] + (i + 0.5) * cell, lo[1] + (j + 0.5) * cell, up)), Vector((0, 0, -1)))[0]
+                if hit:
+                    ground[j, i] = max(ground[j, i], hit.z)
+    there = ground > -1e8
+    if there.sum() < 64:
+        raise NoSim(f"{o.name} is no ground for a river. It needs a side that faces up.")
+    bottom = float(ground[there].min())
+    ground[~there] = bottom - size * 0.05
+    chosen = [x for x in bpy.context.view_layer.objects if x.select_get() and x != o and MADE not in x]
+    if chosen:
+        w = chosen[0].matrix_world.translation
+        j, i = (min(max(int((w[k] - lo[k]) / cell), 1), count - 2) for k in (1, 0))
+    else:
+        # Each side has a lowest place, such as the bed of a valley. The water comes in at the highest of those.
+        sides = [min(((ground[c], c) for c in side if there[c]), default=(-1e9, (1, 1))) for side in ([(0, k) for k in range(count)], [(count - 1, k) for k in range(count)], [(k, 0) for k in range(count)], [(k, count - 1) for k in range(count)])]
+        j, i = max(sides)[1]
+    y, x = np.mgrid[0:count, 0:count]
+    r = np.hypot(x - i, y - j) * cell
+    wide = 0.04 * size * n["wide"]
+    spring = ((r < wide) & there).astype(float)
+    # It sets off downhill, or for the middle where the ground is level.
+    around = (r < 3 * wide) & there
+    gy, gx = np.gradient(np.where(there, ground, bottom), cell)
+    way = -np.array((gx[around].mean(), gy[around].mean()))
+    if np.linalg.norm(way) < 0.02:
+        way = np.array((count / 2 - i, count / 2 - j))
+    way = way / max(np.linalg.norm(way), 1e-9)
+    level = 0.015 * size * n["water"]
+    return {"what": "river", "size": count, "cell": cell, "ground": flat(ground), "depth": [0.0] * count ** 2, "spring": flat(spring), "level": level, "speed": 1.2 * math.sqrt(9.81 * level) * n["fast"], "velocity": flat((*way, 0.0)), "verts": [], "tris": []}
 
 
 # ── What comes back ──────────────────────────────────────────────────────────
@@ -543,6 +601,98 @@ def take_dust(scene, o, k, data):
     hide(o, k)
 
 
+def take_gas(scene, o, k, data):
+    import openvdb
+    kind = k["kind"]
+    folder = os.path.join(folder_for(o), kind.lower())
+    shutil.rmtree(folder, ignore_errors=True)
+    os.makedirs(folder)
+    count, nx, ny, nz = (int(v) for v in np.frombuffer(data, "<u4", 4))
+    lx, ly, lz, cell = (float(v) for v in np.frombuffer(data, "<f4", 4, 16))
+    cells = np.frombuffer(data, np.uint8, offset=32).reshape(count, nz, ny, nx, 4)
+    place = openvdb.createLinearTransform([[cell, 0, 0, 0], [0, cell, 0, 0], [0, 0, cell, 0], [lx + cell / 2, -(lz + nz * cell) + cell / 2, ly + cell / 2, 1]])
+    for j in range(count):
+        grids = []
+        for name, c, most in (("density", 0, 3.0), ("flame", 1, 1.0)):
+            g = openvdb.FloatGrid()
+            g.copyFromArray(np.ascontiguousarray(cells[j, ::-1, :, :, c].transpose(2, 0, 1).astype(np.float32) * (most / 255.0)), tolerance=0.006)
+            g.name, g.transform = name, place
+            grids.append(g)
+        openvdb.write(os.path.join(folder, f"{kind.lower()}_{scene.frame_start + j:04d}.vdb"), grids=grids)
+    v = bpy.data.volumes.new(f"{o.name} {kind.lower()}")
+    v.filepath = in_file(os.path.join(folder, f"{kind.lower()}_{scene.frame_start:04d}.vdb"))
+    v.is_sequence, v.frame_duration, v.frame_start, v.frame_offset = True, count, scene.frame_start, scene.frame_start - 1
+    x = new_object(scene, o, kind.lower(), v, k)
+    x.data.materials.append(gas_material(kind))
+    k["files"].append(in_file(folder))
+    if kind == "Explosion":
+        hide(o, k)
+
+
+def take_river(scene, o, k, data):
+    from . import ai
+    count, n = (int(v) for v in np.frombuffer(data, "<u4", 2))
+    a = np.frombuffer(data, "<f4", offset=8).reshape(count, n, n, 4)
+    deps = bpy.context.evaluated_depsgraph_get()
+    co, _ = world_mesh(o, deps)
+    lo, cell = co.min(0), k["cell"]
+    middle = o.matrix_world.translation.copy()
+    y, x = np.mgrid[0:n, 0:n]
+    thin, frames = 0.002 * cell * n * 0.5, []
+    for f in a:
+        wet = f[..., 0] > thin
+        stage = np.where(wet, f[..., 1] + f[..., 0], 0.0)
+        # The surface goes on under the bank, so that the ground cuts it off where it should.
+        known = wet.copy()
+        for _ in range(3):
+            total, number = np.zeros_like(stage), np.zeros(stage.shape)
+            for step in ((0, 1), (0, -1), (1, 0), (-1, 0)):
+                near = np.roll(known, step, (0, 1))
+                total += np.where(near, np.roll(stage, step, (0, 1)), 0)
+                number += near
+            new = ~known & (number > 0)
+            stage = np.where(new, np.minimum(total / np.maximum(number, 1), f[..., 1] - 0.02 * cell), stage)
+            known |= new
+        z = np.where(known, stage, f[..., 1] - 0.5 * cell)
+        frames.append(np.stack([lo[0] + (x + 0.5) * cell - middle.x, lo[1] + (y + 0.5) * cell - middle.y, z - middle.z], -1).reshape(-1, 3))
+    folder = folder_for(o)
+    path = os.path.join(folder, "river.pc2")
+    pc2(path, np.stack(frames), scene.frame_start)
+    m = bpy.data.meshes.new(f"{o.name} river")
+    i = np.arange(n * n).reshape(n, n)
+    m.from_pydata(frames[0].tolist(), [], np.stack([i[:-1, :-1], i[:-1, 1:], i[1:, 1:], i[1:, :-1]], -1).reshape(-1, 4).tolist())
+    uv = m.uv_layers.new(name="Foam")
+    corner = np.empty(len(m.loops), np.int32)
+    m.loops.foreach_get("vertex_index", corner)
+    uv.data.foreach_set("uv", np.stack([(corner % n + 0.5) / n, (corner // n + 0.5) / n], -1).astype(np.float32).ravel())
+    m.shade_smooth()
+    r = new_object(scene, o, "river", m, k)
+    r.location = middle
+    cached(r, path, scene.frame_start)
+    foam = os.path.join(folder, "foam")
+    shutil.rmtree(foam, ignore_errors=True)
+    os.makedirs(foam)
+    for j, f in enumerate(a):
+        with open(os.path.join(foam, f"foam_{scene.frame_start + j:04d}.png"), "wb") as w:
+            w.write(ai.png(n, n, np.repeat((np.clip(f[::-1, :, 2], 0, 1) * 255).astype(np.uint8)[..., None], 3, 2).tobytes()))
+    w = plain_material(f"{o.name} river", (0.55, 0.78, 0.82), 0.06)
+    k["materials"] = [w.name]
+    t = w.node_tree
+    b = next(q for q in t.nodes if q.type == "BSDF_PRINCIPLED")
+    b.inputs["Transmission Weight"].default_value, b.inputs["IOR"].default_value = 0.7, 1.33
+    white, end, both, shot = t.nodes.new("ShaderNodeBsdfDiffuse"), next(q for q in t.nodes if q.type == "OUTPUT_MATERIAL"), t.nodes.new("ShaderNodeMixShader"), t.nodes.new("ShaderNodeTexImage")
+    white.inputs["Color"].default_value = (0.9, 0.95, 1.0, 1.0)
+    shot.image = bpy.data.images.load(os.path.join(foam, f"foam_{scene.frame_start:04d}.png"))
+    shot.image.filepath, shot.image.source, shot.image.colorspace_settings.name = in_file(os.path.join(foam, f"foam_{scene.frame_start:04d}.png")), "SEQUENCE", "Non-Color"
+    shot.image_user.frame_duration, shot.image_user.frame_start, shot.image_user.frame_offset, shot.image_user.use_auto_refresh = count, scene.frame_start, scene.frame_start - 1, True
+    for q, at in ((shot, (-350, 250)), (white, (0, -250)), (both, (320, 100)), (end, (550, 100))):
+        q.location = at
+    for a_, b_ in ((shot.outputs["Color"], both.inputs[0]), (b.outputs[0], both.inputs[1]), (white.outputs[0], both.inputs[2]), (both.outputs[0], end.inputs["Surface"])):
+        t.links.new(a_, b_)
+    r.data.materials.append(w)
+    k["files"] += [in_file(path), in_file(foam)]
+
+
 def take_pieces(scene, o, k, data):
     u, f = np.frombuffer(data, "<u4"), np.frombuffer(data, "<f4")
     i, made = 1, []
@@ -778,7 +928,7 @@ def take_frost(scene, o, k, data):
     k["frost"] = m.name
 
 
-TAKE = {"Jelly": take_jelly, "Snow": take_grains, "Mud": take_grains, "Sand": take_grains, "Dust": take_dust, "Shatter": take_pieces, "Lightning": take_arc, "Frost": take_frost}
+TAKE = {"Jelly": take_jelly, "Snow": take_grains, "Mud": take_grains, "Sand": take_grains, "Dust": take_dust, "Shatter": take_pieces, "Lightning": take_arc, "Frost": take_frost, "Fire": take_gas, "Smoke": take_gas, "Explosion": take_gas, "River": take_river}
 
 
 # ── Blender's own, set up ────────────────────────────────────────────────────
@@ -920,19 +1070,11 @@ def hide_later(o, k):
     o.display_type, o.hide_render = "WIRE", True
 
 
-def gas(scene, o, k, n):
-    fire = k["kind"] == "Fire"
-    x, d, f = room(scene, o, k, True)
-    f.flow_type, f.flow_behavior = "FIRE" if fire else "SMOKE", "INFLOW"
-    f.fuel_amount, f.density, f.temperature = n["strength"], n["strength"], 1.0
-    d.vorticity, d.use_noise = 0.1, False
-    if fire:
-        d.burning_rate, d.flame_smoke, d.flame_vorticity = 0.75, 0.6, 0.5
-    else:
-        d.use_dissolve_smoke, d.dissolve_speed = True, 60
-    m = bpy.data.materials.get(k["kind"])
+def gas_material(kind):
+    fire = kind != "Smoke"
+    m = bpy.data.materials.get(kind)
     if m is None:
-        m = bpy.data.materials.new(k["kind"])
+        m = bpy.data.materials.new(kind)
         if m.node_tree is None:
             m.use_nodes = True
         t = m.node_tree
@@ -955,7 +1097,7 @@ def gas(scene, o, k, n):
             t.links.new(ramp.outputs[0], a.inputs["Emission Color"])
             t.links.new(much.outputs[0], a.inputs["Emission Strength"])
         t.links.new(a.outputs[0], b.inputs["Volume"])
-    x.data.materials.append(m)
+    return m
 
 
 def ocean(scene, o, k, n):
@@ -1026,7 +1168,7 @@ def hair(scene, o, k, n):
     feed(m, mode="Physics (Experimental)", bendiness=n["stiff"], root_bendiness=0.1, linear=1.0, angular=1.0, substeps=80 if n["count"] <= 100 else 20, constraint_steps=40 if n["count"] <= 100 else 10, mass=0.0004)
 
 
-NATIVE = {"Cotton": cloth, "Silk": cloth, "Denim": cloth, "Rubber": falls, "Stone": falls, "Water": liquid, "Honey": liquid, "Sea": ocean, "Fire": gas, "Smoke": gas, "Hair": hair}
+NATIVE = {"Cotton": cloth, "Silk": cloth, "Denim": cloth, "Rubber": falls, "Stone": falls, "Water": liquid, "Honey": liquid, "Sea": ocean, "Hair": hair}
 
 
 # ── Making, waiting and taking off ───────────────────────────────────────────

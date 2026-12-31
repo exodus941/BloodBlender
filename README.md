@@ -72,8 +72,9 @@ crane to a racing drone, and the move comes back as Blender keyframes. The marks
 go back. This is [BloodGrip](https://github.com/IchoTolotos/bloodgrip) by Pablo Thiermann.
 
 **Simulate** leaves ordinary Blender things behind, so you can go on by hand. Cotton, silk, denim, rubber, stone, water,
-honey, sea, fire, smoke and hair are Blender's own simulations, with settings measured beside Bloodshot's. Jelly, snow,
-mud, sand, dust, shattering, lightning and frost are worked out by Bloodshot's solvers in the background. Save the file
+honey, sea and hair are Blender's own simulations, with settings measured beside Bloodshot's. Fire, smoke, explosions,
+rivers, jelly, snow, mud, sand, dust, shattering, lightning and frost are worked out by Bloodshot's solvers in the
+background. Save the file
 first if you can: long results are kept in a folder `bloodblender` beside it.
 
 A scene without lights gets a studio: a real sun and world in Blender, which says so. A notice shows when something
