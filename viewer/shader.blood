@@ -1,6 +1,7 @@
 /// The path tracer, in WGSL. `tracer.blood` fills every buffer named here.
 ///
-/// `trace` adds light to a running total, `smooth` calms the noise while there are few samples, and
+/// `trace` adds light to a running total, `carry` brings along what each surface had gathered before it or the
+/// camera moved, `smooth` calms the noise while there are few samples, and
 /// `finish` turns the total into screen colours.
 namespace bloodblender
 
@@ -9,6 +10,9 @@ enable wgpu_ray_query;
 struct Frame {
     eye: vec4f, right: vec4f, up: vec4f, ahead: vec4f, size: vec4f, opts: vec4f, sky: vec4f, ground: vec4f,
     seen: vec4f, // the backdrop the camera sees; w 1 if it is not the sky that lights the scene
+    // Where the camera was when the picture last changed: the eye with w 1 if there was one, right, up, and
+    // ahead with w half the height.
+    was_eye: vec4f, was_right: vec4f, was_up: vec4f, was_ahead: vec4f,
 }
 // One object in the scene: where its triangles start, and its normals turned to the world.
 struct Thing { first: vec4u, nx: vec4f, ny: vec4f, nz: vec4f }
@@ -40,6 +44,14 @@ struct Light {
 @group(0) @binding(10) var<storage, read_write> paint: array<vec4f>; // surface colour, object number + 1
 @group(0) @binding(11) var pictures: texture_2d_array<f32>;
 @group(0) @binding(12) var smooth_: sampler;
+// For each thing, three rows that take a point on it back to where that point was.
+@group(0) @binding(13) var<storage, read> backs: array<vec4f>;
+// Where each pixel's surface was in the last picture: place in pixels, distance, and 1 if that is known.
+@group(0) @binding(14) var<storage, read_write> track: array<vec4f>;
+// The same light with lamps seen directly held to 3, for pixels on an edge: a sliver of a lamp then counts for
+// about as much as the eye would see of it. Light that falls on things is left alone, as holding it would darken
+// every edge.
+@group(0) @binding(15) var<storage, read_write> soft: array<vec4f>;
 
 const PI = 3.14159265;
 var<private> seed: vec4u;
@@ -76,7 +88,7 @@ fn sky(d: vec3f) -> vec3f {
     return mix(F.ground.rgb, F.sky.rgb, smoothstep(-0.25, 0.35, d.z));
 }
 
-struct Hit { t: f32, thing: u32, at: vec3f, n: vec3f, face: vec3f, color: vec3f, metal: f32, rough: f32, glow: vec3f, ior: f32, clear: f32, coat: f32, coat_rough: f32, inside: bool, gap: f32 }
+struct Hit { t: f32, thing: u32, at: vec3f, n: vec3f, face: vec3f, color: vec3f, metal: f32, rough: f32, glow: vec3f, ior: f32, clear: f32, coat: f32, coat_rough: f32, inside: bool, gap: f32, paint: u32 }
 
 fn corner(i: u32) -> vec3f { return vec3f(corners[i], corners[i + 1u], corners[i + 2u]); }
 
@@ -106,6 +118,7 @@ fn look(o: vec3f, d: vec3f) -> Hit {
     let ua = vec2f(corners[i + 6u], corners[i + 7u]); let ub = vec2f(corners[i + 14u], corners[i + 15u]); let uc = vec2f(corners[i + 22u], corners[i + 23u]);
     let uv = ua * w.x + ub * w.y + uc * w.z;
     let m = palette[first.z + slots[first.y + x.primitive_index]];
+    h.paint = m;
     let color = materials[m].color; let glow = materials[m].glow; let body = materials[m].body; let maps = materials[m].maps; let more = materials[m].more;
     h.color = color.rgb; h.metal = color.w; h.glow = glow.rgb; h.rough = glow.w;
     h.ior = body.x; h.clear = max(body.y, 1.0 - body.z); h.coat = body.w; h.coat_rough = maps.x;
@@ -268,12 +281,15 @@ fn follow(o_: vec3f, d_: vec3f, first: Hit) -> vec3f {
 fn trace(@builtin(global_invocation_id) id: vec3u) {
     if (f32(id.x) >= F.size.x || f32(id.y) >= F.size.y) { return; }
     let i = id.y * u32(F.size.x) + id.x;
-    var sum = vec3f(0.0); let spp = i32(F.opts.y);
+    var sum = vec3f(0.0); var gentle = vec3f(0.0); var one: Hit; let spp = i32(F.opts.y);
     for (var s = 0; s < spp; s++) {
         seed = vec4u(id.x, id.y, u32(F.size.z), u32(s));
         // Each path starts one light further on than the last, from a place of the pixel's own.
-        go = (id.x * 7u + id.y * 13u) + u32(F.size.w) + u32(s);
-        let r = dice();
+        go = (id.x * 7u + id.y * 13u) + u32(F.size.z) * u32(F.opts.y) + u32(s);
+        var r = dice();
+        // The first ray goes through the middle of the pixel, so that what a pixel shows does not jump about.
+        let first = s == 0 && F.size.w == 0.0;
+        if (first) { r = vec4f(0.5, 0.5, 0.0, 0.0); }
         let spot = (vec2f(id.xy) + r.xy - F.size.xy * 0.5) / F.size.y * 2.0 * F.ahead.w;
         let aim = F.ahead.xyz + F.right.xyz * spot.x - F.up.xyz * spot.y;
         let lens = disc(r.zw) * F.eye.w;
@@ -281,20 +297,122 @@ fn trace(@builtin(global_invocation_id) id: vec3u) {
         let d = normalize(F.eye.xyz + aim * F.right.w - o);
         let h = look(o, d);
         let own = select(vec4f(1.0, 1.0, 1.0, 0.0), vec4f(mix(max(h.color, vec3f(0.02)), vec3f(1.0), max(h.metal, h.clear)), f32(h.thing) + 1.0), h.t >= 0.0);
-        if (s == 0 && F.size.w == 0.0) {
+        if (first) {
+            var p = o + d * select(100000.0, h.t, h.t >= 0.0);
+            if (h.t >= 0.0) { let k = h.thing * 3u; let q = vec4f(p, 1.0); p = vec3f(dot(backs[k], q), dot(backs[k + 1u], q), dot(backs[k + 2u], q)); }
+            let v = p - F.was_eye.xyz; let z = dot(v, F.was_ahead.xyz);
+            let seen = vec2f(dot(v, F.was_right.xyz), -dot(v, F.was_up.xyz)) / max(z, 1e-9) / (2.0 * F.was_ahead.w) * F.size.y + F.size.xy * 0.5;
+            track[i] = vec4f(seen, length(v), select(0.0, F.was_eye.w, z > 0.0));
             guide[i] = select(vec4f(0.0, 0.0, 0.0, 1e9), vec4f(h.n, h.t), h.t >= 0.0);
             paint[i] = own;
         } else {
             // The colour is averaged like the light is, or edges in it would stay jagged.
             paint[i] = vec4f(mix(paint[i].rgb, own.rgb, 1.0 / (F.size.w + f32(s) + 1.0)), paint[i].w);
+            if (own.w != paint[i].w && track[i].w < 1.5) { track[i].w += 2.0; }
+        }
+        // Two materials, or two faces at an angle, split a pixel as much as two things do.
+        if (s == 0) { one = h; } else if (track[i].w < 1.5 && h.t >= 0.0 && one.t >= 0.0 && (h.paint != one.paint || dot(h.n, one.n) < 0.8)) {
+            track[i].w += 2.0;
         }
         let c = follow(o, d, h);
         // One wild sample would leave a white dot for a hundred frames.
         let top = max(c.x, max(c.y, c.z));
-        if (top == top && top < 1e9) { sum += c * min(1.0, 24.0 / max(top, 0.0001)); }
+        if (top == top && top < 1e9) {
+            let kept = c * min(1.0, 24.0 / max(top, 0.0001)); sum += kept;
+            let lamp_ = select(vec3f(0.0), min(h.glow, kept), h.t >= 0.0); let much = max(lamp_.x, max(lamp_.y, lamp_.z));
+            gentle += kept - lamp_ * (1.0 - min(1.0, 3.0 / max(much, 0.0001)));
+        }
     }
     let before = select(vec4f(0.0), total[i], F.size.w > 0.0);
     total[i] = before + vec4f(sum, f32(spp));
+    soft[i] = select(vec4f(0.0), soft[i], F.size.w > 0.0) + vec4f(gentle, 0.0);
+}
+"#
+
+/// Mixes this picture's light with what the same surfaces had before. Light and the surfaces' own colour are
+/// kept apart, and both are averaged over time.
+pub const CARRY_WGSL: str = r#"
+struct Carry { size: vec2f, fresh: f32, most_: f32 }
+@group(0) @binding(0) var<uniform> P: Carry;
+@group(0) @binding(1) var<storage, read> total: array<vec4f>;
+@group(0) @binding(2) var<storage, read> paint: array<vec4f>;
+@group(0) @binding(3) var<storage, read> track: array<vec4f>;
+@group(0) @binding(4) var<storage, read> kept: array<vec4f>;
+@group(0) @binding(5) var<storage, read> kept_paint: array<vec4f>;
+@group(0) @binding(6) var<storage, read> kept_guide: array<vec4f>;
+@group(0) @binding(7) var<storage, read_write> old: array<vec4f>;
+@group(0) @binding(8) var<storage, read_write> old_paint: array<vec4f>;
+@group(0) @binding(9) var<storage, read_write> mixed: array<vec4f>;
+@group(0) @binding(10) var<storage, read_write> mixed_paint: array<vec4f>;
+@group(0) @binding(11) var<storage, read> soft: array<vec4f>;
+
+
+// Light without the surface's colour, for a pixel that shows one thing only.
+fn now(i: u32) -> vec3f { return total[i].rgb / max(total[i].w, 1.0) / paint[i].rgb; }
+// A pixel on the edge of things shows several at once. No one colour can be taken out of its light, so it is
+// kept as a finished colour, and marked by a count below 0.
+fn split(i: u32) -> bool { return track[i].w > 1.5; }
+
+@compute @workgroup_size(8, 8)
+fn carry(@builtin(global_invocation_id) id: vec3u) {
+    let size = vec2i(P.size); let at = vec2i(id.xy);
+    if (at.x >= size.x || at.y >= size.y) { return; }
+    let i = u32(at.y * size.x + at.x);
+    let edge = split(i);
+    if (P.fresh > 0.5) {
+        old[i] = vec4f(0.0); old_paint[i] = vec4f(1.0);
+        var sum = vec4f(0.0); var tint = vec3f(0.0); var weight = 0.0;
+        let from_ = track[i];
+        if ((from_.w == 1.0 || from_.w == 3.0) && P.most_ > 0.0) {
+            let p = from_.xy - 0.5; let base = vec2i(floor(p)); let f = p - floor(p);
+            for (var k = 0; k < 4; k++) {
+                let step_ = vec2i(k & 1, k >> 1u); let q = base + step_;
+                if (any(q < vec2i(0)) || any(q >= size)) { continue; }
+                let j = u32(q.y * size.x + q.x);
+                let w = select(1.0 - f.x, f.x, step_.x == 1) * select(1.0 - f.y, f.y, step_.y == 1);
+                if (edge) {
+                    sum += vec4f(min(kept[j].rgb * kept_paint[j].rgb, vec3f(3.0)), abs(kept[j].w)) * w; weight += w;
+                    continue;
+                }
+                // Only the same thing at the same distance counts; anything else was in front of it or behind.
+                if (kept[j].w < 0.0 || kept_paint[j].w != paint[i].w) { continue; }
+                if (paint[i].w > 0.5 && abs(kept_guide[j].w - from_.z) > 0.02 * from_.z) { continue; }
+                sum += kept[j] * w; tint += kept_paint[j].rgb * w; weight += w;
+            }
+        }
+        if (weight > 0.05) {
+            sum /= weight; tint /= weight;
+            // Light that has changed, such as a shadow moving on, is pulled toward what is there now.
+            var mean = vec3f(0.0); var square = vec3f(0.0); var n = 0.0;
+            let reach = select(2, 1, edge);
+            for (var y = -reach; y <= reach; y++) {
+                for (var x = -reach; x <= reach; x++) {
+                    let p = clamp(at + vec2i(x, y), vec2i(0), size - 1); let j = u32(p.y * size.x + p.x);
+                    if (!edge && (split(j) || paint[j].w != paint[i].w)) { continue; }
+                    var c = soft[j].rgb / max(total[j].w, 1.0);
+                    if (!edge) { c = now(j); }
+                    mean += c; square += c * c; n += 1.0;
+                }
+            }
+            mean /= n;
+            let wide = sqrt(max(square / n - mean * mean, vec3f(0.0))) * 1.5 + 0.02 * mean;
+            old[i] = vec4f(clamp(sum.rgb, mean - wide, mean + wide), min(sum.w, P.most_));
+            old_paint[i] = vec4f(select(max(tint, vec3f(0.0001)), vec3f(0.0), edge), 0.0);
+        }
+    }
+    let n = total[i].w;
+    if (edge) {
+        // It may have looked whole when this picture began.
+        // `old` is a finished colour if the pixel was already known to be split, which its paint of 0 tells.
+        var h = old[i];
+        if (old_paint[i].r > 0.0) { h = vec4f(min(h.rgb * old_paint[i].rgb, vec3f(3.0)), h.w); }
+        mixed[i] = vec4f(mix(h.rgb, soft[i].rgb / max(n, 1.0), n / (n + h.w)), -(n + h.w));
+        mixed_paint[i] = vec4f(1.0, 1.0, 1.0, paint[i].w);
+    } else {
+        let h = old[i]; let k = n / (n + h.w);
+        mixed[i] = vec4f(mix(h.rgb, now(i), k), n + h.w);
+        mixed_paint[i] = vec4f(mix(old_paint[i].rgb, paint[i].rgb, k), paint[i].w);
+    }
 }
 "#
 
@@ -302,16 +420,14 @@ fn trace(@builtin(global_invocation_id) id: vec3u) {
 /// own colour, so textures stay sharp.
 pub const SMOOTH_WGSL: str = r#"
 struct Step { size: vec2f, reach: f32, strength: f32, first: f32, a: f32, b: f32, c: f32 }
+// `from_` is light without the surface's own colour; w is how many samples it stands for.
 @group(0) @binding(0) var<uniform> P: Step;
 @group(0) @binding(1) var<storage, read> from_: array<vec4f>;
 @group(0) @binding(2) var<storage, read> guide: array<vec4f>;
 @group(0) @binding(3) var<storage, read> paint: array<vec4f>;
 @group(0) @binding(4) var<storage, read_write> into: array<vec4f>;
 
-fn light(i: u32) -> vec3f {
-    let c = from_[i];
-    return select(c.rgb, c.rgb / max(c.w, 1.0) / paint[i].rgb, P.first > 0.5);
-}
+fn light(i: u32) -> vec3f { return from_[i].rgb; }
 
 @compute @workgroup_size(8, 8)
 fn smooth_pass(@builtin(global_invocation_id) id: vec3u) {
@@ -319,7 +435,10 @@ fn smooth_pass(@builtin(global_invocation_id) id: vec3u) {
     if (at.x >= size.x || at.y >= size.y) { return; }
     let i = u32(at.y * size.x + at.x);
     let mid = light(i); let g = guide[i];
-    if (P.strength <= 0.0 || g.w >= 1e8) { into[i] = vec4f(mid, 1.0); return; }
+    // The blur fades as real samples take over.
+    let gathered = from_[i].w;
+    let strength = P.strength / sqrt(max(gathered, 1.0)) * clamp((400.0 - gathered) / 100.0, 0.0, 1.0);
+    if (strength <= 0.0 || g.w >= 1e8 || gathered < 0.0) { into[i] = vec4f(mid, gathered); return; }
     var shine = dot(mid, vec3f(0.2126, 0.7152, 0.0722));
     if (P.first > 0.5) {
         // By itself a pixel may have missed the light by chance; its near neighbours tell.
@@ -327,7 +446,7 @@ fn smooth_pass(@builtin(global_invocation_id) id: vec3u) {
         for (var y = -1; y <= 1; y++) {
             for (var x = -1; x <= 1; x++) {
                 let p = clamp(at + vec2i(x, y), vec2i(0), size - 1); let j = u32(p.y * size.x + p.x);
-                if (j != i && paint[j].w == paint[i].w && dot(guide[j].xyz, g.xyz) > 0.85) { all_ += dot(light(j), vec3f(0.2126, 0.7152, 0.0722)); n += 1.0; }
+                if (j != i && from_[j].w > 0.0 && paint[j].w == paint[i].w && dot(guide[j].xyz, g.xyz) > 0.85) { all_ += dot(light(j), vec3f(0.2126, 0.7152, 0.0722)); n += 1.0; }
             }
         }
         shine = all_ / n;
@@ -338,9 +457,10 @@ fn smooth_pass(@builtin(global_invocation_id) id: vec3u) {
             let p = at + vec2i(x, y) * i32(P.reach);
             if ((x == 0 && y == 0) || any(p < vec2i(0)) || any(p >= size)) { continue; }
             let j = u32(p.y * size.x + p.x); let n = guide[j];
+            if (from_[j].w < 0.0) { continue; }
             let c = light(j);
             let same = pow(max(dot(g.xyz, n.xyz), 0.0), 48.0) * exp(-abs(g.w - n.w) / (0.02 * g.w * P.reach + 0.0001));
-            let near = exp(-abs(dot(c, vec3f(0.2126, 0.7152, 0.0722)) - shine) / (P.strength * (shine + 0.05)));
+            let near = exp(-abs(dot(c, vec3f(0.2126, 0.7152, 0.0722)) - shine) / (strength * (shine + 0.05)));
             let k = same * near * exp(-f32(x * x + y * y) * 0.35);
             sum += c * k; weight += k;
         }
@@ -351,18 +471,23 @@ fn smooth_pass(@builtin(global_invocation_id) id: vec3u) {
     for (var k = 0; k < 4; k++) {
         let p = clamp(at + vec2i(select(0, 1 - (k & 2), (k & 1) == 0), select(0, 1 - (k & 2), (k & 1) == 1)), vec2i(0), size - 1);
         let j = u32(p.y * size.x + p.x);
-        if (paint[j].w != paint[i].w || dot(guide[j].xyz, g.xyz) < 0.85) { edge = 0.7; }
+        if (dot(guide[j].xyz, g.xyz) < 0.85) { edge = 0.7 * clamp(gathered / 24.0, 0.0, 1.0); }
     }
-    into[i] = vec4f(mix(sum / weight, mid, edge), 1.0);
+    into[i] = vec4f(mix(sum / weight, mid, edge), gathered);
 }
 "#
 
 pub const FINISH_WGSL: str = r#"
-struct Finish { size: vec2f, exposure: f32, tone: f32, picked: f32, plain: f32, a: f32, b: f32 }
+struct Finish { size: vec2f, exposure: f32, tone: f32, picked: f32, fresh: f32, part: f32, b: f32 }
+// `part` is how much of a pixel is new; the rest is what its surface looked like in the last picture.
 @group(0) @binding(0) var<uniform> P: Finish;
 @group(0) @binding(1) var<storage, read> from_: array<vec4f>;
 @group(0) @binding(2) var<storage, read> paint: array<vec4f>;
 @group(0) @binding(3) var<storage, read_write> into: array<u32>;
+@group(0) @binding(4) var<storage, read> track: array<vec4f>;
+@group(0) @binding(5) var<storage, read> guide: array<vec4f>;
+@group(0) @binding(6) var<storage, read> last: array<vec4f>;
+@group(0) @binding(7) var<storage, read_write> shown: array<vec4f>;
 
 fn filmic(x: vec3f) -> vec3f { return clamp(x * (2.51 * x + 0.03) / (x * (2.43 * x + 0.59) + 0.14), vec3f(0.0), vec3f(1.0)); }
 // Keeps colours true and only rolls off the brightest part (Khronos PBR Neutral).
@@ -373,16 +498,44 @@ fn neutral(c_: vec3f) -> vec3f {
     let new_ = 1.0 - 0.0576 / (peak - 0.52);
     return mix(vec3f(new_), c * new_ / peak, 1.0 / (0.15 * (peak - new_) + 1.0));
 }
+fn screen(i: u32) -> vec3f {
+    var c = max(from_[i].rgb * paint[i].rgb * P.exposure, vec3f(0.0));
+    if (P.tone < 0.5) { c = filmic(c * 0.8); } else if (P.tone < 1.5) { c = neutral(c); }
+    c = clamp(c, vec3f(0.0), vec3f(1.0));
+    return select(1.055 * pow(c, vec3f(1.0 / 2.4)) - 0.055, c * 12.92, c <= vec3f(0.0031308));
+}
+// The colour of a pixel, steadied along the way its surface moved.
+fn steady(at: vec2i, i: u32) -> vec3f {
+    let size = vec2i(P.size); let c = screen(i);
+    if (P.part >= 1.0) { return c; }
+    // An edge moves with whatever is in front.
+    var mean = vec3f(0.0); var square = vec3f(0.0); var near = i;
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            let p = clamp(at + vec2i(x, y), vec2i(0), size - 1); let j = u32(p.y * size.x + p.x);
+            let s = screen(j); mean += s; square += s * s;
+            if (guide[j].w < guide[near].w) { near = j; }
+        }
+    }
+    let way = track[near];
+    if (way.w != 1.0 && way.w != 3.0) { return c; }
+    let here = vec2f(f32(near % u32(size.x)), f32(near / u32(size.x))) + 0.5;
+    let p = vec2f(at) + way.xy - here; let base = vec2i(floor(p)); let f = p - floor(p);
+    if (any(base < vec2i(0)) || any(base >= size - 1)) { return c; }
+    let k = u32(base.y * size.x + base.x); let w = u32(size.x);
+    let old = mix(mix(last[k].rgb, last[k + 1u].rgb, f.x), mix(last[k + w].rgb, last[k + w + 1u].rgb, f.x), f.y);
+    mean /= 9.0;
+    let wide = sqrt(max(square / 9.0 - mean * mean, vec3f(0.0))) * 1.25 + 0.004;
+    return mix(clamp(old, mean - wide, mean + wide), c, P.part);
+}
 fn number(p: vec2i) -> f32 { let q = clamp(p, vec2i(0), vec2i(P.size) - 1); return paint[u32(q.y * i32(P.size.x) + q.x)].w; }
 
 @compute @workgroup_size(8, 8)
 fn finish(@builtin(global_invocation_id) id: vec3u) {
     if (f32(id.x) >= P.size.x || f32(id.y) >= P.size.y) { return; }
     let i = id.y * u32(P.size.x) + id.x;
-    var c = max(from_[i].rgb * paint[i].rgb * P.exposure, vec3f(0.0));
-    if (P.tone < 0.5) { c = filmic(c * 0.8); } else if (P.tone < 1.5) { c = neutral(c); }
-    c = clamp(c, vec3f(0.0), vec3f(1.0));
-    c = select(1.055 * pow(c, vec3f(1.0 / 2.4)) - 0.055, c * 12.92, c <= vec3f(0.0031308));
+    var c = steady(vec2i(id.xy), i);
+    shown[i] = vec4f(c, 1.0);
     // A red line round the picked part.
     if (P.picked > 0.5) {
         let p = vec2i(id.xy); let me = number(p) == P.picked;

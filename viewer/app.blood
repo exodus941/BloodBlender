@@ -11,7 +11,7 @@ priv fn own_path() -> str needs { OwnFile } {
 }
 
 /// A run of the window that no one sees, for tests: a scene, and the picture of the window to write.
-pub struct Rehearsal { pub scene: str, pub picture: str, pub wide: f32, pub high: f32, pub frames: u64, pub settings: str }
+pub struct Rehearsal { pub scene: str, pub picture: str, pub wide: f32, pub high: f32, pub frames: u64, pub settings: str, pub keep: str }
 
 /// Samples after which more light changes nothing that can be seen.
 priv const ENOUGH: u64 = 4096
@@ -130,7 +130,7 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
     let finish = Finish {}
     let each: u64 = 1
     // While playing, how many samples fit in one frame of the timeline.
-    let quick: u64 = 2
+    let quick: u64 = 8
     let shown: Option<u64> = .None
     let motion_size: u64 = 0
     let last = std.perf.now_ns()
@@ -172,11 +172,20 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
             shown = .None
         }
         let clock = std.perf.now_ns()
-        if look.knobs.playing && look.frames > 0 {
+        let stepped = if rehearsal is .Some(r) { r.keep != "" } else { false }
+        if look.knobs.playing && look.frames > 0 && !stepped {
             look.knobs.frame += (clock - last).to_f32() / 1000000000.0 * stage.motion.fps
             while look.knobs.frame >= look.frames.to_f32() { look.knobs.frame -= look.frames.to_f32() }
         }
         last = clock
+        if rehearsal is .Some(r) {
+            // Kept pictures go through the timeline frame by frame, at the same pace on any computer. A folder
+            // called `clean` gets them nearly free of noise, to compare with.
+            if r.keep != "" {
+                look.knobs.frame = (look.knobs.frame.to_u64() + 1).to_f32()
+                quick = if r.keep.ends_with("clean") { 160 } else { 10 }
+            }
+        }
         let step = look.knobs.frame.to_u64()
         let moved = look.posed && look.frames > 0 && (heard || shown != .Some(step))
         if moved {
@@ -201,7 +210,9 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
         let light = lighting_of(stage, look.knobs)
         let now = Finish { smooth: look.knobs.smooth, exposure: look.knobs.exposure, tone: look.knobs.tone, picked: look.picked }
         let stale = heard || moved || new_wide != wide || new_high != high || shot != look.shot || now != finish || !t.lit_by(light)
-        if stale || t.samples < ENOUGH {
+        let playing = look.knobs.playing && look.posed && look.frames > 0
+        // While playing, each frame of the timeline is drawn once and stands until the next.
+        if stale || (t.samples < ENOUGH && !playing) {
             let begun = std.perf.now_ns()
             wide = new_wide
             high = new_high
@@ -210,11 +221,14 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
             look.shot = shot
             let ms = (std.perf.now_ns() - begun).to_f32() / 1000000.0
             if moved && look.knobs.playing {
-                let room = 700.0 / stage.motion.fps
-                if ms > room && quick > 1 { quick -= 1 } else if ms < room * 0.6 && quick < 24 { quick += 1 }
+                let room = 600.0 / stage.motion.fps
+                if ms > room && (quick > 4 || (quick > 1 && ms > room * 2.0)) { quick -= 1 } else if ms < room * 0.6 && quick < 24 { quick += 1 }
             }
             if !stale { if ms < ROUND * 0.5 && each < 8 { each += 1 } else if ms > ROUND && each > 1 { each -= 1 } }
             if frames % 10 == 0 || t.samples >= ENOUGH { look.pace = "$wide × $high, ${thousands(t.samples)} samples, ${std.f32.round(ms).to_u64()} ms" }
+            if rehearsal is .Some(r) {
+                if r.keep != "" && frames > 10 { let _ = try { std.sys.Fs.write("${r.keep}/${1000 + frames}_${step}_${wide}x$high.raw", pixels.clone())? } catch { _ => return 8u8 } }
+            }
             if !sh.upload_external(slot, pixels.view_of(), wide, high, ui.PixelOrder.Bgra8) { return 6u8 }
         }
 
