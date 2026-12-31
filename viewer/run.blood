@@ -508,6 +508,7 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
             }
             look.settings = stage.scene.settings.clone()
             look.follow_film(stage.scene.film)
+            look.follow_sounds(stage.scene.sounds.clone(), stage.scene.heard)
             if stage.seat is .Some(e) { look.seat_lens = e.lens }
         }
         if heard {

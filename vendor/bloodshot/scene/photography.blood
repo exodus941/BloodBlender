@@ -1,0 +1,156 @@
+/// Photographic inputs to Scene3D. Sensor height and focal length are in the
+/// same length unit as the scene. Use full edge lengths for an area source.
+/// A card's power is the flux on its working side; it emits equally on the
+/// reverse side. Changing area at constant power changes softness and glare.
+namespace bloodshot
+
+/// The target gives the view direction. Focus is an independent axial distance
+/// from the eye. Pass a zero f-number for a pinhole.
+pub fn Camera3D.photograph(eye: V3, target: V3, focus: f32, sensor_height: f32, focal: f32, stop: f32) -> Camera3D {
+    Camera3D {
+        eye, target, focus_distance: focus
+        fov_y_deg: std.f32.atan2(sensor_height*0.5, focal)*360.0/std.f32.PI
+        lens_radius: if stop > 0.0 { focal/(2.0*stop) } else { 0.0 }
+    }
+}
+
+/// Convert total Lambertian working-side `flux` (W) on a `width × height` rectangle to
+/// constant linear radiance (W/sr/m²): `flux / (π × width × height)`. Use this when moving a
+/// power budget from `Scene3D.area_light` to `Spot3D`, `studio_light`, `softbox`, or `diffuser`.
+pub fn flux_to_radiance(flux: V3, width: f32, height: f32) -> V3 {
+    let area = std.f32.abs(width * height)
+    if area <= 1.0e-12 { return v3(0.0, 0.0, 0.0) }
+    flux.mul(1.0 / (std.f32.PI * area))
+}
+
+// Deliberate studio-lighting bounds: a tighter sub-range of the shared Kang-fit bounds
+// (`bloodshot.color.PLANCKIAN_MIN_K..PLANCKIAN_MAX_K`, 1667..25000 K) used by `white_balance`.
+priv const KELVIN_MIN_K: f32 = 1800.0
+priv const KELVIN_MAX_K: f32 = 12000.0
+
+/// Linear Rec.709 blackbody colour for `kelvin` K, clamped to `1800..12000 K` (a deliberate
+/// tighter lighting sub-range of `bloodshot.color.PLANCKIAN_MIN_K..PLANCKIAN_MAX_K`, `1667..25000 K`;
+/// non-finite defaults to `6500 K`). Reuses `bloodshot.color.planckian` anchored at D65
+/// `(0.3127, 0.3290)` for `6500 K` (same fit and D65 anchor as `bloodshot.color.white_balance`,
+/// narrower clamp bounds), converts CIE xyY to linear Rec.709 via
+/// `bloodshot.color.Primaries.Rec709.from_xyz`, clamps negative out-of-gamut channels to zero, and
+/// normalizes by the brightest channel so `max(r, g, b) == 1.0` and `6500 K` is `(1.0, 1.0, 1.0)`.
+pub fn kelvin_to_rgb(kelvin: f32) -> V3 {
+    let k = if std.f32.is_finite(kelvin) { std.num.clamp<f32>(kelvin, KELVIN_MIN_K, KELVIN_MAX_K) } else { 6500.0 }
+    if k == 6500.0 { return v3(1.0, 1.0, 1.0) }
+    let xy = bloodshot.color.planckian(k.to_f64())
+    let ref_xy = bloodshot.color.planckian(6500.0)
+    let x = 0.3127 + (xy.0 - ref_xy.0)
+    let y = 0.3290 + (xy.1 - ref_xy.1)
+    let cx = x / y
+    let cz = (1.0 - x - y) / y
+    let m = bloodshot.color.Primaries.from_xyz(bloodshot.color.Primaries.Rec709)
+    let r = std.num.max<f64>(0.0, m.x[0] * cx + m.x[1] + m.x[2] * cz)
+    let g = std.num.max<f64>(0.0, m.y[0] * cx + m.y[1] + m.y[2] * cz)
+    let b = std.num.max<f64>(0.0, m.z[0] * cx + m.z[1] + m.z[2] * cz)
+    let peak = std.num.max<f64>(r, std.num.max<f64>(g, b))
+    if peak <= 1.0e-12 { return v3(1.0, 1.0, 1.0) }
+    let inv = 1.0 / peak
+    v3((r * inv).to_f32(), (g * inv).to_f32(), (b * inv).to_f32())
+}
+
+/// An aimed rectangular Lambertian source, hidden only on primary rays.
+/// Takes total `flux` (divides by `π × width × height`), unlike `Spot3D`, `studio_light`,
+/// `softbox`, and `diffuser`, which take raw radiance. `up` sets the emitter height axis.
+pub fn Scene3D.area_light(mut s: Scene3D, panel: MeshId, center: V3, target: V3, up: V3,
+                      width: f32, height: f32, flux: V3) {
+    let back = center.sub(target).unit()
+    let across = up.cross(back).unit()
+    let vertical = back.cross(across)
+    let radiance = flux_to_radiance(flux, width, height)
+    s.studio_light(panel,center,across.mul(width),vertical.mul(height),radiance)
+}
+
+/// One-sided aimed rectangular Lambertian source matching `area_light`, but backed by
+/// `studio_light_onesided` so it emits strictly into the hemisphere facing `target` (`+u × v`).
+pub fn Scene3D.area_light_onesided(mut s: Scene3D, panel: MeshId, center: V3, target: V3, up: V3,
+                               width: f32, height: f32, flux: V3) {
+    let fwd = target.sub(center).unit()
+    let across = up.cross(fwd).unit()
+    let vertical = fwd.cross(across)
+    let radiance = flux_to_radiance(flux, width, height)
+    s.studio_light_onesided(panel, center, across.mul(width), vertical.mul(height), radiance)
+}
+
+/// Smooth edge-feathered studio silk/scrim transmission mask (sRGB-encoded so
+/// `screen_flux` decodes a clean linear gradient from 1 at the core to 0 at edges).
+/// `feather` is the fractional border width in (0.01..0.5) on each side.
+pub fn Geometry3D.softbox_map(mut g: Geometry3D, size: u32, feather: f32) -> Map3D fails { Error } {
+    let n = if size < 8u32 { 8u32 } else if size > 256u32 { 256u32 } else { size }
+    let f = std.num.min<f32>(0.5, std.num.max<f32>(0.01, feather))
+    let count = n.to_u64()
+    let px = Vec.with_capacity<u8>(count * count * 4u64)
+    let inv = 1.0 / (n.to_f32() - 1.0)
+    for y in 0..count {
+        let dy = std.num.min<f32>(y.to_f32() * inv, 1.0 - y.to_f32() * inv)
+        let ty = ui.clamp01(dy / f)
+        let wy = ty * ty * (3.0 - 2.0 * ty)
+        for x in 0..count {
+            let dx = std.num.min<f32>(x.to_f32() * inv, 1.0 - x.to_f32() * inv)
+            let tx = ui.clamp01(dx / f)
+            let wx = tx * tx * (3.0 - 2.0 * tx)
+            // Gentle domed hotspot + smooth cosine-like perimeter falloff.
+            let cx = 2.0 * (x.to_f32() * inv) - 1.0
+            let cy = 2.0 * (y.to_f32() * inv) - 1.0
+            let dome = 0.72 + 0.28 * ui.clamp01(1.0 - 0.5 * (cx * cx + cy * cy))
+            let lin = ui.clamp01(wx * wy * dome)
+            let srgb = (std.f32.pow(lin, 1.0 / 2.2) * 255.0 + 0.5).to_u8()
+            px.push(srgb)
+            px.push(srgb)
+            px.push(srgb)
+            px.push(255u8)
+        }
+    }
+    let map = g.image(n, n, px)?
+    Map3D { wrap_u: .Clamp, wrap_v: .Clamp, ..map }
+}
+
+
+/// Relative move about the point of interest. Angles are in degrees,
+/// distance and pupil are multipliers, and lift, pan, and focus are in world units.
+/// The focus plane follows the subject on a dolly. Apply the same move to
+/// both shutter endpoints; changing the view never changes the scene clock.
+@derive(Copy)
+pub struct CameraView3D {
+    pub yaw: f32 = 0.0
+    pub elevation: f32 = 0.0
+    pub distance: f32 = 1.0
+    pub focus: f32 = 0.0
+    pub pupil: f32 = 1.0
+    pub lift: f32 = 0.0
+    pub pan_x: f32 = 0.0
+    pub pan_y: f32 = 0.0
+    pub pan_z: f32 = 0.0
+}
+
+pub fn Camera3D.reframe(c: Camera3D, view: CameraView3D) -> Camera3D {
+    let pan_zero = view.pan_x==0.0 && view.pan_y==0.0 && view.pan_z==0.0
+    let target = if view.lift==0.0 && pan_zero { c.target } else {
+        c.target.add(v3(view.pan_x,view.lift+view.pan_y,view.pan_z))
+    }
+    let boom = c.eye.sub(c.target)
+    let radius = boom.length()
+    let eye = if view.yaw==0.0 && view.elevation==0.0 {
+        if view.distance==1.0 && view.lift==0.0 && pan_zero { c.eye } else { target.add(boom.mul(view.distance)) }
+    } else {
+        let h = std.f32.sqrt(boom.x*boom.x+boom.z*boom.z)
+        let az = std.f32.atan2(boom.x,boom.z)+view.yaw*(std.f32.PI/180.0)
+        let pitch = std.f32.atan2(boom.y,h)+view.elevation*(std.f32.PI/180.0)
+        let a = std.num.min<f32>(1.51843645,std.num.max<f32>(-1.51843645,pitch))
+        let arm = v3(std.f32.sin(az)*std.f32.cos(a),std.f32.sin(a),std.f32.cos(az)*std.f32.cos(a))
+        target.add(arm.mul(radius*view.distance))
+    }
+    Camera3D {
+        eye, target, focus_distance: c.focus_distance+(view.distance-1.0)*radius+view.focus
+        lens_radius: c.lens_radius*view.pupil, ..c
+    }
+}
+
+
+
+

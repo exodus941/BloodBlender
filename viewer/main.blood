@@ -41,6 +41,14 @@ pub fn main() -> u8 {
             try { export_all(args[1], args[2], if args.len() > 3 { args[3].clone() } else { "" })? } catch { _ => { std.sys.Stdio.eprintln("Could not read the scene or write the files"); return 1u8 } }
             return 0u8
         }
+        if args.len() >= 3 && args[0] == "--solve" {
+            if solve(args[1], args[2]) is .Some(why) { std.sys.Stdio.eprintln(why); return 1u8 }
+            return 0u8
+        }
+        if args.len() >= 3 && args[0] == "--sound" {
+            if write_sound(args[1], args[2]) is .Some(why) { std.sys.Stdio.eprintln(why); return 1u8 }
+            return 0u8
+        }
         if args.len() >= 2 && args[0] == "--windowed" {
             try { write_windowed(args[1])? } catch { _ => { std.sys.Stdio.eprintln("Could not write the copy"); return 1u8 } }
             return 0u8

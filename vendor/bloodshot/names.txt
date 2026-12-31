@@ -1,0 +1,20 @@
+# Names that moved between Blood 0.0.23, which Bloodshot is written in, and ours. Old, then new.
+ui.motion.Spring motion.Spring
+ui.srgb_u8_to_linear color.from_srgb_u8
+ui.motion.Pose motion.Pose
+ui.sat_add_u64 std.u64.saturating_add
+ui.motion.settling motion.settling
+ui.motion.segment motion.segment
+ui.motion.Segment motion.Segment
+ui.motion.pose motion.pose
+ui.motion.CAMERA motion.CAMERA
+ui.motion.REFLOW motion.REFLOW
+ui.motion.SETTLE motion.SETTLE
+ui.motion.MAX_SETTLE motion.MAX_SETTLE
+ui.motion.sample motion.sample
+ui.motion.SNAP motion.SNAP
+ui.motion.zeta motion.zeta
+ui.motion.CURVE motion.CURVE
+ui.motion.EASE motion.EASE
+ui.motion.STANDARD motion.STANDARD
+ui.motion.PRESS motion.PRESS

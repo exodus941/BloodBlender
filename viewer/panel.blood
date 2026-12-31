@@ -75,7 +75,7 @@ pub enum Msg {
     Frame, Do(Job), Open(Drawer), Bar, Play, Seek(f32)
     AddCamera, AddLight(u64), SetLamp(u64, f32), Studio, Focus(bool), SeatLens(f32), Side(u64, u32), Shape(u32), Set(u64, f32), Hands(bool)
     Tool(u32), Master(u32), Back, Again, Escape, Hush(u64)
-    Ask(Ask), Tab(u64), Stock(u64), Film(f32), Filmed(bool), Hold(u64), Shake(f32), Retake, LetGo
+    Ask(Ask), Tab(u64), Stock(u64), Film(f32), Filmed(bool), Kind(u64), Tune(u64, f32), Sound(bool), Listen(u64), Silence, Hold(u64), Shake(f32), Retake, LetGo
 }
 
 /// Everything the window draws from.
@@ -172,6 +172,13 @@ pub struct Look {
     pub filmed: bool = false
     /// The look here before Blender's came, to go back to when that is undone.
     priv before: Option<(u32, f32)> = .None
+    /// The sounds on the timeline, the one that is picked by its name, or empty for the next one, and what it is:
+    /// its kind, then pitch, seconds, room and volume.
+    pub sounds: Vec<Sounding> = []
+    pub heard: str = ""
+    priv heard_there: str = ""
+    pub kind: u64 = 0
+    pub tune: [f32; 4] = [1.0, 1.0, 0.0, 1.0]
     /// Who leads: 0 Blender, 1 both alike, 2 this window. And steps to take in Blender's history.
     pub master: u32 = 1
     pub steps: i32 = 0
@@ -214,6 +221,29 @@ pub fn Look.follow_film(mut s: Look, film: [f32]) {
         s.before = .None
     }
     s.filmed = film.len == 2
+}
+
+/// Asks Blender for a sound: `add`, `hits` of what is selected, or `set` for the one that is picked.
+priv fn Look.sound(mut s: Look, what: str) {
+    s.order = .Some(Order { what: "sound_$what", name: s.heard.clone(), id: SOUNDS[s.kind].clone(), matrix: [s.tune[0], s.tune[1], s.tune[2], s.tune[3]] })
+}
+
+/// Shows the sounds Blender has. One just made is picked, and the picked one shows how it was made.
+pub fn Look.follow_sounds(mut s: Look, move sounds: Vec<Sounding>, heard: str) {
+    s.sounds = move sounds
+    if heard != s.heard_there { s.heard = heard.clone(); s.heard_there = heard.clone() }
+    s.listen()
+}
+
+priv fn Look.listen(mut s: Look) {
+    let there = false
+    for x in s.sounds {
+        if x.name != s.heard { continue }
+        there = true
+        s.tune = [x.pitch, x.seconds, x.room, x.volume]
+        for i in 0..SOUNDS.len { if SOUNDS[i] == x.kind { s.kind = i } }
+    }
+    if !there { s.heard = "" }
 }
 
 /// Whether things can be taken hold of now.
@@ -481,7 +511,7 @@ priv fn drawer(s: Look, mut v: ui.View<Msg>) {
     v.scroll("drawer", ui.Box { style: side, w: .Fixed { pt: PANEL }, h: .Fill, gap: 24.0 }) { mut v => exports(s, mut v) }
 }
 
-priv const TABS: [str; 16] = ["View", "Look", "Frame", "Cameras", "Grip", "Lens", "Sensor", "Focus", "Guides", "Display", "Lights", "Power", "Shape", "Influence", "Shadow", "App"]
+priv const TABS: [str; 17] = ["View", "Look", "Frame", "Cameras", "Grip", "Lens", "Sensor", "Focus", "Guides", "Display", "Lights", "Power", "Shape", "Influence", "Shadow", "Sound", "App"]
 priv const TAB_CAMERAS: u64 = 3
 priv const TAB_GRIP: u64 = 4
 priv const TAB_LENS: u64 = 5
@@ -494,7 +524,8 @@ priv const TAB_POWER: u64 = 11
 priv const TAB_SHAPE: u64 = 12
 priv const TAB_INFLUENCE: u64 = 13
 priv const TAB_SHADOW: u64 = 14
-priv const TAB_APP: u64 = 15
+priv const TAB_SOUND: u64 = 15
+priv const TAB_APP: u64 = 16
 /// The least a tab is wide, which the longest name fits.
 priv const TAB_WIDE: f32 = 64.0
 
@@ -518,12 +549,12 @@ pub fn tab_of(id: str, lamp: bool) -> u64 {
 /// selected.
 priv fn Look.has_tab(s: Look, i: u64) -> bool {
     if i >= TAB_GRIP && i < TAB_LIGHTS { return s.connected && s.master != 0u32 && s.knobs.eye == 2u32 && s.settings.len() > 0 }
-    if i > TAB_LIGHTS && i < TAB_APP { return s.connected && s.master != 0u32 && s.lamp.len() > 0 }
+    if i > TAB_LIGHTS && i < TAB_SOUND { return s.connected && s.master != 0u32 && s.lamp.len() > 0 }
     true
 }
 
 /// The tab on show. One that has gone gives way to the list it belongs to.
-pub fn Look.shown_tab(s: Look) -> u64 { if s.has_tab(s.tab) { s.tab } else if s.tab > TAB_LIGHTS { TAB_LIGHTS } else { TAB_CAMERAS } }
+pub fn Look.shown_tab(s: Look) -> u64 { if s.has_tab(s.tab) { s.tab } else if s.tab > TAB_LIGHTS && s.tab < TAB_SOUND { TAB_LIGHTS } else { TAB_CAMERAS } }
 
 /// The tabs, in as many rows as the width needs, with the rows about as long as each other. The one on show has the
 /// colour of what is below, and a red line under it.
@@ -589,7 +620,8 @@ priv fn settings(s: Look, mut v: ui.View<Msg>) {
     if tab == TAB_GRIP { grip_settings(s, mut v); return }
     if tab >= TAB_LENS && tab < TAB_LIGHTS { camera_settings(s, tab, mut v); return }
     if tab == TAB_LIGHTS { if !out_of_hand(s, mut v) { light_settings(s, mut v) }; return }
-    if tab > TAB_LIGHTS && tab < TAB_APP {
+    if tab == TAB_SOUND { if !out_of_hand(s, mut v) { sound_settings(s, mut v) }; return }
+    if tab > TAB_LIGHTS && tab < TAB_SOUND {
         v.col("light", ui.Box { gap: 12.0 }) { mut v => heading(mut v, s.picked); setting_rows(mut v, s.lamp, true, tab) }
         return
     }
@@ -724,6 +756,53 @@ priv fn camera_settings(s: Look, tab: u64, mut v: ui.View<Msg>) {
         }
         setting_rows(mut v, s.settings, false, tab)
     }
+}
+
+/// A slider with its name and its value over it.
+priv fn dialled(mut v: ui.View<Msg>, key: str, label: str, value: str, at: f32, spec: ui.kit.SliderSpec, turn: |f32| -> Msg) {
+    let t = ui.Theme.dark()
+    let (muted, bright) = (ink(mut v, 12.0, 0u8, t.muted), ink(mut v, 12.0, 0u8, t.text))
+    v.col(key, ui.Box { gap: 4.0 }) { mut v =>
+        v.row("words", ui.Box { justify: .SpaceBetween }) { mut v => v.text("name", label, muted); v.text("value", value, bright) }
+        ui.kit.slider(mut v, "slide", label, at, spec, .Dark, |x| turn(x))
+    }
+}
+
+/// Sounds for Blender's timeline: a new one, or the one that is picked in the list.
+priv fn sound_settings(s: Look, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let muted = ink(mut v, 12.0, 0u8, t.muted)
+    let well = v.style(ui.Style { bg: .Some(t.bg), radius: 8.0, pad: ui.Insets.xy(4.0, 4.0) })
+    v.col("sound", ui.Box { gap: 12.0 }) { mut v =>
+        heading(mut v, if s.heard == "" { "New sound" } else { s.heard })
+        v.col("kinds", ui.Box { style: well, w: .Fill }) { mut v =>
+            for r in 0..SOUNDS.len / 3 {
+                v.row("three$r", ui.Box { w: .Fill }) { mut v =>
+                    for i in r * 3..r * 3 + 3 { list_row(mut v, "kind$i", SOUNDS[i], "", s.kind == i, Msg.Kind(i)) }
+                }
+            }
+        }
+        dialled(mut v, "pitch", "Pitch", figure(s.tune[0]), std.f32.log2(s.tune[0]), ui.kit.SliderSpec { min: -2.0, max: 2.0, step: 0.05, width: INNER }, |x| Msg.Tune(0, std.f32.pow(2.0, x)))
+        if s.kind >= FIRST_LONG { dialled(mut v, "seconds", "Length", "${figure(s.tune[1])} s", s.tune[1], ui.kit.SliderSpec { min: 0.2, max: 10.0, step: 0.1, width: INNER }, |x| Msg.Tune(1, x)) }
+        dialled(mut v, "room", "Room", figure(s.tune[2]), s.tune[2], ui.kit.SliderSpec { min: 0.0, max: 1.0, step: 0.05, width: INNER }, |x| Msg.Tune(2, x))
+        dialled(mut v, "volume", "Volume", figure(s.tune[3]), s.tune[3], ui.kit.SliderSpec { min: 0.0, max: 2.0, step: 0.05, width: INNER }, |x| Msg.Tune(3, x))
+        if s.heard == "" {
+            press(mut v, "here", "Add at Blender's playhead", ICON_MUSIC, false, .Fill, Msg.Sound(false))
+            if s.picked != "" && s.lamp.len() == 0 && !s.cameras.contains(s.picked) { press(mut v, "hits", "Add on every hit of the selection", ICON_MUSIC, false, .Fill, Msg.Sound(true)) }
+        } else {
+            press(mut v, "new", "New sound", ICON_PLUS, false, .Fill, Msg.Listen(0))
+            press(mut v, "off", "Remove", ICON_X, false, .Fill, Msg.Silence)
+        }
+    }
+    if s.sounds.len() > 0 {
+        v.col("there", ui.Box { gap: 4.0 }) { mut v =>
+            v.text("name", "On the timeline", muted)
+            v.col("list", ui.Box { style: well, w: .Fill }) { mut v =>
+                for i in 0..s.sounds.len() { let x = s.sounds[i]; list_row(mut v, "one$i", x.name, if x.hits > 1u32 { "${x.hits} hits" } else { "frame ${std.f32.round(x.frame).to_i64()}" }, x.name == s.heard, Msg.Listen(i + 1)) }
+            }
+        }
+    }
+    v.text_box("credit", "The instruments are from Anomaly's Blood and Bloodshot", .Fill, .Hug, muted)
 }
 
 /// A new light where the view is, and all that Blender lets one set on the light that is selected.
@@ -933,6 +1012,17 @@ pub fn on(mut s: Look, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
             if s.filmed { s.develop(true) }
         }
         .Filmed(on) => s.develop(on)
+        .Kind(i) => {
+            s.kind = i
+            if s.heard != "" { s.sound("set") }
+        }
+        .Tune(i, x) => {
+            s.tune[i] = x
+            if s.heard != "" { s.sound("set") }
+        }
+        .Sound(hits) => s.sound(if hits { "hits" } else { "add" })
+        .Listen(i) => { s.heard = if i > 0 && i <= s.sounds.len() { s.sounds[i - 1].name.clone() } else { "" }; s.listen() }
+        .Silence => { s.sound("off"); s.heard = "" }
         .Hold(i) => s.hold(SUPPORTS[i])
         .Shake(x) => { s.shake = std.f32.round(x * 10.0) / 10.0; s.shaken = s.holder.len() == 3 }
         .Retake => { s.seed += 1; if s.holder.len() == 3 { s.hold(s.holder[0].clone()) } }

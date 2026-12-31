@@ -62,6 +62,7 @@ that is linked.
 | Settings, View | Looks through Blender's 3D view, any camera, or a view of your own |
 | Settings, Look | Gives it a film look: glow, grain, print colours. One tick puts the same look on Blender's own render |
 | Settings, Frame | Sets the picture's size and shape, in Blender too. Blender's view marks the frame in red |
+| Settings, Sound | Puts a sound at the playhead, or on every hit of what is selected, as strips on Blender's timeline |
 | Settings, Cameras and Lights | Adds them in Blender. The one in use gets tabs with all its Blender settings |
 
 **Grip** gives a camera move weight. Your camera's keyframes are the marks. Choose who holds it, from a shoulder to a
@@ -106,7 +107,8 @@ LLVM, Python 3.14 and Blood 0.0.28 on PATH, then `python tools\release.py`. The 
 - [BloodGrip](https://github.com/IchoTolotos/bloodgrip) by **Pablo Thiermann** (MIT): all camera moves of the Grip tab. Its
   motion comes from recordings by the TUM-VIE, comma2k19, Turbulence Dataset and Camera Shakify teams, credited in
   `vendor/bloodgrip/docs/recordings.md`.
-- [Bloodshot](https://github.com/anomalyco/bloodshot) by **Anomaly** (MIT): the film looks of the Look tab.
+- [Bloodshot](https://github.com/anomalyco/bloodshot) by **Anomaly** (MIT): the film looks of the Look tab, and the
+  instruments of the Sound tab.
 - [bgpu](https://github.com/Joseluk/bgpu) by **José García** (MIT): the way to the graphics card.
 - [Blood](https://github.com/anomalyco/blood) by **Anomaly** (MIT): the language, its interface kit and its compiler.
 - FSR 3.1 by **AMD** (MIT), Tabler icons by **Paweł Kuna** (MIT), Five-Pixel-Font by **Christopher Stones** (public domain).

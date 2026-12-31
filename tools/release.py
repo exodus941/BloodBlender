@@ -17,6 +17,9 @@ Needs Python 3.14 or later for zstd, LLVM and Blood on PATH, and gh.
 import ast, compression.zstd as zstd, hashlib, json, os, pathlib, re, shutil, subprocess, sys, tempfile, time, zipfile
 
 REPO = 'exodus941/BloodBlender'
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import lift_bloodshot
+
 HOME = pathlib.Path(__file__).resolve().parents[1]
 OUT = HOME / 'preview' / 'release'
 KEPT = pathlib.Path(os.environ['LOCALAPPDATA']) / 'bloodblender-releases'
@@ -52,10 +55,10 @@ def patch(old, new):
 
 
 def newest(u):
-    """A project's newest version and its commit: of its releases, or of its main branch if that is what we follow."""
-    if u['follow'] == 'main':
-        commit = run('git', 'ls-remote', f"https://github.com/{u['repo']}.git", 'refs/heads/main').split()[0]
-        return f'main at {commit[:7]}', commit
+    """A project's newest version and its commit: of its releases, or of the branch that we follow."""
+    if u['follow'] != 'release':
+        commit = run('git', 'ls-remote', f"https://github.com/{u['repo']}.git", 'refs/heads/' + u['follow']).split()[0]
+        return f"{u['follow']} at {commit[:7]}", commit
     tags = {}
     for line in run('git', 'ls-remote', '--tags', f"https://github.com/{u['repo']}.git").splitlines():
         commit, ref = line.split('\t')
@@ -91,12 +94,17 @@ def upstream(take=(), keep=()):
             ours = t / 'ours'
             shutil.copytree(HOME, ours, ignore=shutil.ignore_patterns('.git', 'scenes', 'exports', 'preview', '*.exe', '*.zip', '.blood'))
             there = ours / u['into']
-            for f in there.glob('*.blood'):
-                if f.name != 'package.blood': f.unlink()
-            for a, b in u['files'].items():
-                for f in (t / 'new').glob(a): (there / b).mkdir(parents=True, exist_ok=True); shutil.copy(f, there / b)
-            fails = {}
-            for what in (u['into'], 'viewer'):
+            fails, whats = {}, (u['into'], 'viewer')
+            if u.get('lifted'):
+                # Only what we call is taken out of it, by the compiler's own account, and its tests stay behind.
+                good, out = lift_bloodshot.lift(t / 'new', there, root=ours, what=tag, quiet=True); whats = ('viewer',)
+                if not good: fails['lift'] = ['it cannot be taken out:'] + [l for l in out.splitlines() if 'rejected' in l][:12]
+            else:
+                for f in there.glob('*.blood'):
+                    if f.name != 'package.blood': f.unlink()
+                for a, b in u['files'].items():
+                    for f in (t / 'new').glob(a): (there / b).mkdir(parents=True, exist_ok=True); shutil.copy(f, there / b)
+            for what in () if fails else whats:
                 bad, built, out = tests(ours, what)
                 bad = [b for b in bad if b not in u['known_failures']]
                 if not built: fails[what] = ['it does not build:'] + [l for l in out.splitlines() if 'rejected' in l or 'error' in l][:12]
@@ -128,8 +136,17 @@ def same_looks():
     if odd or list(theirs) != names: sys.exit(f'the film looks differ between film_look.blood and film.py: {odd or names}')
 
 
+def same_sounds():
+    """So do the sounds."""
+    tree = ast.parse((ADDON / 'foley.py').read_text(encoding='utf-8'))
+    theirs = next(ast.literal_eval(n.value) for n in tree.body if isinstance(n, ast.Assign) and n.targets[0].id == 'SOUNDS')
+    text = (HOME / 'viewer' / 'sound.blood').read_text(encoding='utf-8')
+    if json.loads('[' + re.search(r'SOUNDS: \[str; \d+\] = \[(.*?)\]', text)[1] + ']') != theirs: sys.exit('the sounds differ between sound.blood and foley.py')
+
+
 def build(v):
     same_looks()
+    same_sounds()
     shutil.rmtree(OUT, ignore_errors=True)
     OUT.mkdir(parents=True)
     exe, plain = OUT / 'BloodBlender.exe', OUT / 'plain.exe'

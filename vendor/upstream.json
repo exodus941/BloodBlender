@@ -15,5 +15,16 @@
     "known_failures": [
       "bloodgrip.measured speeds, pushes and joins match the Blender kit at 24 and 60 frames a second"
     ]
+  },
+  "bloodshot": {
+    "by": "Anomaly",
+    "licence": "MIT",
+    "repo": "anomalyco/bloodshot",
+    "follow": "dev",
+    "release": "dev at bc67988",
+    "commit": "bc679889deb3487fc10228a65d6ea817e763db4d",
+    "into": "vendor/bloodshot",
+    "lifted": "tools/lift_bloodshot.py",
+    "known_failures": []
   }
 }

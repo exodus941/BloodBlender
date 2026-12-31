@@ -17,7 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import bpy
 from mathutils import Matrix
 
-from . import film, grip
+from . import film, foley, grip
 
 PORT = 9798
 VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26")
@@ -185,6 +185,8 @@ def read_scene(names=None):
     objects = [o for o in s.objects if not names or o.name in names]
     out = {"scene": {"frames": [s.frame_start, s.frame_end], "now": s.frame_current, "fps": r.fps / r.fps_base, "picture": [r.resolution_x, r.resolution_y], "camera": s.camera.name if s.camera else None, "film": film.on(s)},
            "objects": [one(o) for o in objects[:200]], "materials": [m.name for m in bpy.data.materials if m.users]}
+    if foley.strips(s):
+        out["sounds"] = foley.told(s)
     if len(objects) > 200:
         out["more"] = f"{len(objects) - 200} more objects. Ask for them by name."
     return out
@@ -444,6 +446,22 @@ def nodes(c):
         t.links.new(x, y)
 
 
+def sound(s, c):
+    how = {k: c[k] for k in ("pitch", "seconds", "room", "volume") if k in c}
+    try:
+        if "name" in c:
+            if c.get("remove"):
+                if not foley.take_off(s, c["name"]):
+                    raise Wrong(f"There is no sound {c['name']}. read_scene lists them.")
+                return c["name"]
+            return foley.again(s, c["name"], kind=c.get("kind"), **how).name
+        if "hits_of" in c:
+            return foley.add_hits(s, c["kind"], [get(n) for n in c["hits_of"]], **how).name
+        return foley.add(s, c["kind"], float(c["frame"]), **how).name
+    except foley.NoSound as e:
+        raise Wrong(str(e)) from None
+
+
 def change(steps, over):
     """Does each step. The caller takes them all back if one is wrong."""
     s, made = bpy.context.scene, []
@@ -495,6 +513,8 @@ def change(steps, over):
                 if (MINE not in o or by_hand(o)) and not over:
                     raise Wrong(f"{o.name} was made or changed by the person. Delete it only if they asked for that; then set over_hand_edits.")
                 bpy.data.objects.remove(o)
+            elif do == "sound":
+                made.append(sound(s, c))
             elif do == "scene":
                 for k, v in c["values"].items():
                     if k == "frames":
@@ -556,6 +576,7 @@ nodes: material, group or world true; add [{type, name, settings, inputs, at}], 
 keyframes: object, path, keys [[frame, value]], interpolation (BEZIER, LINEAR, CONSTANT, ...). They replace that path's keys
 parent: object, to
 delete: object
+sound: kind (""" + ", ".join(foley.SOUNDS) + """) with frame, where it lands, or with hits_of [objects], which finds every hit in their motion and sounds each as hard as it is. Also pitch (1), seconds (for """ + ", ".join(foley.LONG) + """), room (0 to 1), volume (1). With the name of one that is there it is made another way, or removed with remove true
 scene: values {frames: [first, last], fps, picture: [w, h], camera, now, world_color, film: {look, amount}}. film grades the preview and Blender's render alike, as a node group in the compositor: """ + ", ".join(film.LOOKS) + ". amount is 0 to 2",
      "inputSchema": schema(["label", "steps"], label={"type": "string", "description": "What this does, in a few words the person will read."}, steps={**LIST, "items": {"type": "object"}},
                            over_hand_edits={"type": "boolean", "description": "Only if the person asked to change what they had set by hand."})},

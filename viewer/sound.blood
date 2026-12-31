@@ -1,0 +1,99 @@
+/// Sounds for Blender's timeline: `BloodBlender --sound order.json out.wav`. Nothing is recorded, each is worked out.
+/// The hits are Blood's own `audio.sfx`; strings, choir, brass, bronze, drum and the room are Bloodshot's `Ensemble`,
+/// both by Anomaly (MIT).
+namespace bloodblender
+
+/// What can be heard, by name. The first ones are hits, the ones from `FIRST_LONG` on last as long as they are told to.
+pub const SOUNDS: [str; 15] = ["Wood", "Glass", "Metal", "Bell", "Soft", "Heavy", "Drum", "Stamp", "Tick", "Whoosh", "Riser", "Strings", "Choir", "Brass", "Bronze"]
+pub const FIRST_LONG: u64 = 9
+
+/// One sound, as the add-on asks for it. Each hit is its second, its level in dB, its place from -1 to 1, and its pitch.
+@derive(std.Json) pub struct SoundOrder {
+    pub kind: str = "Wood"
+    pub hits: Vec<Vec<f32>> = [[0.0, 0.0, 0.0, 1.0]]
+    /// How long there is before second 0: a swell or a rush of air begins before its mark.
+    pub lead: f32 = 0.1
+    pub seconds: f32 = 1.0
+    pub pitch: f32 = 1.0
+    /// How much of a hall is heard, 0 to 1.
+    pub room: f32 = 0.0
+}
+
+priv fn linear(db: f32) -> f64 { std.f64.pow(10.0, db.to_f64() / 20.0) }
+
+/// How long one of these rings on after its mark.
+priv fn rings(kind: str, seconds: f32) -> f32 {
+    match kind { "Glass" => 1.6, "Metal" => 2.0, "Bell" => 4.0, "Heavy" => 0.8, "Drum" => 1.6, "Wood" | "Soft" | "Stamp" | "Tick" => 0.6, _ => seconds + 0.5 }
+}
+
+/// Works the sound out. Its loudest moment is at 6 dB under full, so that the strip's own volume says how loud it is.
+pub fn sound_of(o: SoundOrder) -> audio.Buffer {
+    let last: f32 = 0.0
+    for h in o.hits { if h.len() > 0 { last = most(last, h[0]) } }
+    let whole = least(o.lead + last + rings(o.kind, o.seconds), 600.0)
+    let e = bloodshot.Ensemble.new((whole.to_f64() * 1000000000.0).to_u64())
+    for h in o.hits {
+        if h.len() < 4 { continue }
+        let (at, level, pan, pitch) = ((o.lead + h[0]).to_f64(), h[1], h[2], (o.pitch * h[3]).to_f64())
+        let (ns, gain) = ((most(at.to_f32(), 0.0).to_f64() * 1000000000.0).to_u64(), 0.3 * linear(level))
+        let half = o.seconds.to_f64() * 0.5
+        // A swell is loudest on its mark, a third of the way in.
+        let from = at - o.seconds.to_f64() * 0.35
+        let swell = bloodshot.Swell { start_s: if from > 0.0 { from } else { 0.0 }, crest_s: at, end_s: at + o.seconds.to_f64() * 0.65, hz: pitch, level_db: level - 12.0, pan }
+        match o.kind {
+            "Wood" => e.track.strike(ns, .Wood, 240.0 * pitch, 260.0, 0.5, pan, gain)
+            "Glass" => e.track.strike(ns, .Glass, 1500.0 * pitch, 1200.0, 0.6, pan, gain)
+            "Metal" => e.track.strike(ns, .Metal, 520.0 * pitch, 1600.0, 0.6, pan, gain)
+            "Bell" => e.track.strike(ns, .Bell, 440.0 * pitch, 3600.0, 0.5, pan, gain)
+            "Soft" => e.track.strike(ns, .Felt, 110.0 * pitch, 300.0, 0.4, pan, gain)
+            "Heavy" => e.track.add_cinema_impact(at, if pitch < 0.5 { 0.5 } else if pitch > 2.0 { 2.0 } else { pitch }, level - 6.0)
+            "Drum" => e.drum(at, 62.0 * pitch.to_f32(), 0.9, level - 6.0)
+            "Stamp" => e.track.stamp_thunk(ns, pan, gain)
+            "Tick" => e.track.add_harmonic_tick(at, 880.0 * pitch, pan, level - 6.0)
+            "Whoosh" => e.track.sweep((most((at - half).to_f32(), 0.0).to_f64() * 1000000000.0).to_u64(), o.seconds.to_f64() * 1000.0, 260.0 * pitch, 1900.0 * pitch, 2.2, pan - 0.35, pan + 0.35, gain)
+            "Riser" => e.track.add_anticipation_riser(at, o.seconds.to_f64(), level - 6.0)
+            "Strings" => e.bow(bloodshot.Swell { hz: 196.0 * pitch, ..swell })
+            "Choir" => e.sing(bloodshot.Swell { hz: 220.0 * pitch, ..swell }, .A, .O)
+            "Brass" => e.brass(bloodshot.Swell { hz: 98.0 * pitch, ..swell }, 7.0, 0.4)
+            _ => e.bronze(bloodshot.Swell { hz: 130.0 * pitch, ..swell })
+        }
+    }
+    let room = least(most(o.room, 0.0), 1.0)
+    let track = if room > 0.0 { e.hall_with_tail(1.2 + 2.4 * room, -24.0 + 18.0 * room) } else { move e.track }
+    let b = track.to_buffer()
+    let top: f32 = 0.0
+    for x in b.samples { if x.abs() > top { top = x.abs() } }
+    if top > 0.00001 { let k = 0.501187 / top; for i in 0..b.samples.len() { b.samples[i] = b.samples[i] * k } }
+    move b
+}
+
+/// Writes the sound that `order` asks for. The answer is why it could not, if so.
+pub fn write_sound(order: str, to: str) -> Option<str> needs { std.sys.Host } {
+    let text = std.sys.Fs.read_text(order) catch { _ => return .Some("There is no such order.") }
+    let o = std.json.decode<SoundOrder>(text) catch { _ => return .Some("The order is not one.") }
+    let known = false
+    for k in SOUNDS { if k == o.kind { known = true } }
+    if !known { return .Some("There is no sound called ${o.kind}.") }
+    if o.hits.len() == 0 || o.hits.len() > 5000 || !(o.seconds >= 0.05 && o.seconds <= 60.0) || !(o.lead >= 0.0 && o.lead <= 60.0) { return .Some("The order is out of range.") }
+    let wav = audio.encode_wav_i24(sound_of(o)) catch { _ => return .Some("The sound did not come out right.") }
+    let _ = try { std.sys.Fs.write(to, wav)? } catch { _ => return .Some("Could not write the sound.") }
+    .None
+}
+
+priv fn loudest(b: audio.Buffer) -> f32 {
+    let (top, at): (f32, u64) = (0.0, 0)
+    for i in 0..b.samples.len() { if b.samples[i].abs() > top { top = b.samples[i].abs(); at = i } }
+    (at / 2).to_f32() / b.sample_rate.to_f32()
+}
+
+test "a hit is heard on its mark, and every sound makes some" {
+    for i in 0..SOUNDS.len {
+        let long = i >= FIRST_LONG
+        let b = sound_of(SoundOrder { kind: SOUNDS[i].clone(), lead: if long { 1.0 } else { 0.1 } })
+        let top: f32 = 0.0
+        for x in b.samples { if x.abs() > top { top = x.abs() } }
+        assert (top - 0.5012).abs() < 0.001
+        // A swell takes its time, a hit does not.
+        if !long { assert (loudest(b) - 0.1).abs() < 0.06 }
+    }
+}

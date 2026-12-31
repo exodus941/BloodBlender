@@ -1,0 +1,15 @@
+/// The solvers and instruments of Bloodshot that BloodBlender uses, by Anomaly (MIT). `tools/lift_bloodshot.py` made
+/// this from commit bc67988.
+Package {
+    name: "bloodshot"
+    caps: [.Fs, .Clock, .Env, .Stdio, .Scheduler]
+    deps: [
+        Dep { name: "abi", source: .Blood }
+        Dep { name: "ui.tokens", source: .Blood }
+        Dep { name: "audio", source: .Blood }
+        Dep { name: "audio.sfx", source: .Blood }
+        Dep { name: "color", source: .Blood }
+        Dep { name: "noise", source: .Blood }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+    ]
+}

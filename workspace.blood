@@ -1,5 +1,5 @@
 /// BloodBlender: a live ray traced window onto Blender. `viewer` is the program, `blender` holds the
 /// add-on, and `vendor` has the parts of bgpu it draws with (commit e347f0c, MIT).
 Workspace {
-    members: ["viewer", "vendor/bgpu/pkg/*", "vendor/bloodgrip"]
+    members: ["viewer", "vendor/bgpu/pkg/*", "vendor/bloodgrip", "vendor/bloodshot"]
 }

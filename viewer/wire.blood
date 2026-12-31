@@ -114,6 +114,9 @@ priv const LONGEST: u64 = 1500000000
 /// angle in radians, which is shown in degrees.
 @derive(std.Json) pub struct Setting { pub id: str = "", pub label: str = "", pub kind: str = "", pub round: bool = false, pub value: f32 = 0.0, pub low: f32 = 0.0, pub high: f32 = 1.0, pub items: Vec<str> = [] }
 
+/// A sound on Blender's timeline: `SOUNDS` has its kind, `frame` is where it lands, and it may have many hits.
+@derive(std.Json) pub struct Sounding { pub name: str = "", pub kind: str = "", pub frame: f32 = 0.0, pub pitch: f32 = 1.0, pub seconds: f32 = 1.0, pub room: f32 = 0.0, pub volume: f32 = 1.0, pub hits: u32 = 1 }
+
 @derive(std.Json) pub struct Scene {
     pub name: str = ""
     /// The last change of the window's that is in this scene, what Blender has selected, something it has to say, and
@@ -139,6 +142,9 @@ priv const LONGEST: u64 = 1500000000
     pub lamp: Vec<Setting> = []
     /// The film look on Blender's own render, as `Knobs.stock` and `Knobs.film` have it, or empty.
     pub film: Vec<f32> = []
+    /// What is heard along the timeline that was made here, and the one last made or changed from the window.
+    pub sounds: Vec<Sounding> = []
+    pub heard: str = ""
     /// All the settings of the camera in use.
     pub settings: Vec<Setting> = []
     /// Width, height and percentage, as Blender has them set.

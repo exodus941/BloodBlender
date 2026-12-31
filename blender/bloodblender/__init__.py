@@ -33,9 +33,10 @@ from mathutils import Matrix, Vector
 if "ai" in locals():
     importlib.reload(ai)
     importlib.reload(film)
+    importlib.reload(foley)
     importlib.reload(grip)
 else:
-    from . import ai, film, grip
+    from . import ai, film, foley, grip
 
 bl_info = {
     "name": "BloodBlender",
@@ -663,6 +664,7 @@ class Hand:
 
     def __init__(self):
         self.looked = False  # Whether the scene was looked over for lights.
+        self.heard = ""  # The sound that the window last made or changed.
         self.steps = 0  # How many times anything has been changed or undone, by anyone.
         self.mirror = True  # The window shows this view, not one of its own.
         self.edit = 0  # The number of the window's last change that is in the scene.
@@ -874,6 +876,9 @@ def hear_camera(data):
     if e["what"] == "studio":
         add_studio()
         return
+    if e["what"].startswith("sound"):
+        hear_sound(scene, e)
+        return
     if e["what"] == "film":
         # Which look is in `matrix`, counted from one, and how much of it in `value`. Nothing takes it off.
         try:
@@ -936,6 +941,32 @@ def hear_camera(data):
         space.region_3d.view_perspective = "CAMERA"
     bpy.context.view_layer.update()
     bpy.ops.ed.undo_push(message="Add camera in BloodBlender" if e["what"] == "add" else "Use camera in BloodBlender")
+
+
+def hear_sound(scene, e):
+    """Puts a sound on the timeline, or makes one that is there another way. What it is comes in `id`, and its pitch,
+    length, room and volume in `matrix`."""
+    try:
+        if e["what"] == "sound_off":
+            foley.take_off(scene, e["name"])
+            hand.heard = ""
+            bpy.ops.ed.undo_push(message="Remove sound in BloodBlender")
+            return
+        pitch, seconds, room, volume = e["matrix"][:4]
+        how = {"pitch": round(pitch, 3), "seconds": round(seconds, 2), "room": round(room, 2), "volume": round(volume, 3)}
+        if e["what"] == "sound_set":
+            hand.heard = foley.again(scene, e["name"], kind=e["id"], **how).name
+            hand.turning = time.monotonic()
+            return
+        if e["what"] == "sound_hits":
+            c = bpy.context
+            moving = [o for o in c.view_layer.objects if o.select_get() and o.type not in {"CAMERA", "LIGHT", "EMPTY"}]
+            hand.heard = foley.add_hits(scene, e["id"], moving, **how).name
+        else:
+            hand.heard = foley.add(scene, e["id"], scene.frame_current, **how).name
+        bpy.ops.ed.undo_push(message=f"{e['id']} sound in BloodBlender")
+    except foley.NoSound as why:
+        hand.note = str(why)
 
 
 def film_of(scene):
@@ -1093,7 +1124,7 @@ def push():
         del sent.meshes[key]
     active = bpy.context.view_layer.objects.active
     text = json.dumps({"edit": hand.edit, "picked": active.name if active and active.select_get() else "", "word": hand.note, "one_way": one_way(deps),
-                       "grip": grip_of(scene.camera), "film": film_of(scene), "lamp": settings(active) if active and active.type == "LIGHT" and active.select_get() else [], "name": scene.name, "objects": objects, "materials": mats, "lights": lights, "world": world(scene), "cameras": [camera(o, deps) for o in cameras()], "active": scene.camera.name if scene.camera else "", "ai": desk.linked() if desk else "", "doing": desk.doing if desk else "", "focus": scene.camera.data.dof.focus_object.name if scene.camera and scene.camera.type == "CAMERA" and scene.camera.data.dof.focus_object else "", "settings": settings(scene.camera) if scene.camera and scene.camera.type == "CAMERA" else [],
+                       "grip": grip_of(scene.camera), "film": film_of(scene), "sounds": foley.told(scene), "heard": hand.heard, "lamp": settings(active) if active and active.type == "LIGHT" and active.select_get() else [], "name": scene.name, "objects": objects, "materials": mats, "lights": lights, "world": world(scene), "cameras": [camera(o, deps) for o in cameras()], "active": scene.camera.name if scene.camera else "", "ai": desk.linked() if desk else "", "doing": desk.doing if desk else "", "focus": scene.camera.data.dof.focus_object.name if scene.camera and scene.camera.type == "CAMERA" and scene.camera.data.dof.focus_object else "", "settings": settings(scene.camera) if scene.camera and scene.camera.type == "CAMERA" else [],
                        "size": [scene.render.resolution_x, scene.render.resolution_y, scene.render.resolution_percentage],
                        "output": [int(v * scene.render.resolution_percentage / 100) for v in (scene.render.resolution_x, scene.render.resolution_y)]})
     if text != sent.scene:
@@ -1234,6 +1265,9 @@ def tick():
         for i, (kind, data) in enumerate(asked):
             # Of a drag only the newest place matters, but its end always counts.
             if kind == EDIT and i + 1 < len(asked) and asked[i + 1][0] == EDIT and not json.loads(data)["done"]:
+                continue
+            # A slider that is dragged asks for many sounds, and only its last one is worth making.
+            if kind == CAMERA and i + 1 < len(asked) and asked[i + 1][0] == CAMERA and b'"sound_set"' in data and b'"sound_set"' in asked[i + 1][1]:
                 continue
             hear(kind, data)
         if link.connected:
