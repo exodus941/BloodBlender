@@ -48,14 +48,14 @@ def like(base, **starts):
 KINDS |= {
     "Fire": ("Burns with real flames", GAS),
     "Smoke": ("Smokes without a flame", like(GAS, height=6.0)),
-    "Explosion": ("Goes off in a fireball", {"burst": ("Force", 6.0, 1.0, 9.0), "smoke": ("Smoke", 2.0, 0.0, 4.0), "detail": ("Detail", 6.0, 3.0, 16.0), "seed": SEED}),
+    "Explosion": ("Goes off in a fireball", {"burst": ("Force", 6.0, 1.0, 9.0), "smoke": ("Smoke", 2.0, 0.0, 4.0), "detail": ("Detail", 11.0, 4.0, 20.0), "seed": SEED}),
     "Cotton": ("Folds and drapes", CLOTH),
     "Silk": ("Light, and flows", like(CLOTH, weight=70.0, bend=0.1)),
     "Denim": ("Heavy, with stiff folds", like(CLOTH, weight=400.0, bend=1.0)),
     "Rubber": ("Falls and bounces", {"bounce": ("Bounce", 0.7, 0.0, 1.0), "weight": ("Weight (kg)", 2.0, 0.01, 1000.0)}),
     "Stone": ("Falls and stays put", {"bounce": ("Bounce", 0.05, 0.0, 1.0), "weight": ("Weight (kg)", 50.0, 0.01, 10000.0)}),
     "Water": ("Pours and splashes", LIQUID),
-    "Honey": ("Pours slowly and folds", like(LIQUID, thick=0.1)),
+    "Honey": ("Pours slowly and folds", like(LIQUID, thick=0.5)),
     "Sea": ("Becomes open water", {"wind": ("Wind (m/s)", 10.0, 1.0, 30.0), "height": ("Wave height", 1.0, 0.0, 5.0), "across": ("Size (m)", 100.0, 5.0, 1000.0)}),
     "Hair": ("Grows hair that hangs and swings", {"length": ("Length (cm)", 20.0, 1.0, 100.0), "count": ("Hairs", 400.0, 10.0, 5000.0), "stiff": ("Stiffness", 0.9, 0.0, 1.0)}),
 }
@@ -186,6 +186,15 @@ def solids(scene, target, first, last, near, body):
     return out
 
 
+def partner(o, kind):
+    """The other thing a river comes from or lightning strikes. It stays the same one until another is selected along with it."""
+    also = [x for x in bpy.context.view_layer.objects if x.select_get() and x != o and MADE not in x and x.type not in {"CAMERA", "LIGHT", "LIGHT_PROBE", "SPEAKER"}]
+    k = kept(o)
+    if k and k["kind"] == kind and not (also and o.select_get()):
+        return bpy.data.objects.get(k.get("with") or "")
+    return also[0] if also else None
+
+
 def order(scene, o, kind, n):
     """What the program is asked for."""
     first, last = scene.frame_start, scene.frame_end
@@ -231,9 +240,10 @@ def order(scene, o, kind, n):
         a |= {"what": "break", "count": int(n["pieces"]), "rough": n["rough"] * size * 0.03, "density": 2400.0}
     elif kind == "Lightning":
         middle = (lo + hi) / 2
-        others = [x for x in bpy.context.view_layer.objects if x.select_get() and x != o and MADE not in x]
-        if others:
-            to = others[0].matrix_world.translation
+        other = partner(o, kind)
+        a["with"] = other.name if other else ""
+        if other:
+            to = other.matrix_world.translation
         else:
             deps = bpy.context.evaluated_depsgraph_get()
             hit, place, *_ = scene.ray_cast(deps, Vector((middle[0], middle[1], lo[2] - 1e-3)), Vector((0, 0, -1)))
@@ -244,6 +254,36 @@ def order(scene, o, kind, n):
     elif kind == "Frost":
         a |= {"what": "frost", "count": int(n["crystals"]), "size": 1024, "verts": [], "tris": []}
     return a
+
+
+def upstream(ground, there):
+    """Where a river would come in: the highest valley that the edge of the ground cuts through."""
+    inner = np.pad(there, 1)
+    inner = there & inner[:-2, 1:-1] & inner[2:, 1:-1] & inner[1:-1, :-2] & inner[1:-1, 2:]
+    edge = np.argwhere(there & ~inner)
+    middle = np.argwhere(there).mean(0)
+    edge = edge[np.argsort(np.arctan2(*(edge - middle).T))]
+    h = ground[tuple(edge.T)]
+    h = sum(np.roll(h, k) for k in range(-2, 3)) / 5
+    count, found = len(h), []
+    for k in range(count):
+        if h[k] > min(h[k - 1], h[(k + 1) % count]):
+            continue
+        # How far one has to climb, either way, before it goes lower than here.
+        climbs = []
+        for way in (1, -1):
+            ring = h[(k + way * np.arange(1, count)) % count]
+            lower = np.flatnonzero(ring < h[k])
+            climbs.append(ring[:lower[0] + 1].max() - h[k] if len(lower) else np.inf)
+        found.append((min(climbs), float(h[k]), k))
+    valleys = [f for f in found if np.isfinite(f[0])]
+    if valleys and max(valleys)[0] > 0.05 * np.ptp(h):
+        k = max((f for f in valleys if f[0] > max(valleys)[0] / 3), key=lambda f: f[1])[2]
+    else:
+        # A plain slope: the middle of its top side.
+        top = edge[h >= h.max() - 0.02 * max(np.ptp(h), 1e-9)]
+        k = int(np.abs(edge - top.mean(0)).sum(1).argmin()) if np.ptp(h) > 1e-6 else 0
+    return tuple(int(v) for v in edge[k])
 
 
 def river_ground(o, lo, hi, n):
@@ -268,14 +308,12 @@ def river_ground(o, lo, hi, n):
         raise NoSim(f"{o.name} is no ground for a river. It needs a side that faces up.")
     bottom = float(ground[there].min())
     ground[~there] = bottom - size * 0.05
-    chosen = [x for x in bpy.context.view_layer.objects if x.select_get() and x != o and MADE not in x]
-    if chosen:
-        w = chosen[0].matrix_world.translation
+    other = partner(o, "River")
+    if other:
+        w = other.matrix_world.translation
         j, i = (min(max(int((w[k] - lo[k]) / cell), 1), count - 2) for k in (1, 0))
     else:
-        # Each side has a lowest place, such as the bed of a valley. The water comes in at the highest of those.
-        sides = [min(((ground[c], c) for c in side if there[c]), default=(-1e9, (1, 1))) for side in ([(0, k) for k in range(count)], [(count - 1, k) for k in range(count)], [(k, 0) for k in range(count)], [(k, count - 1) for k in range(count)])]
-        j, i = max(sides)[1]
+        j, i = upstream(ground, there)
     y, x = np.mgrid[0:count, 0:count]
     r = np.hypot(x - i, y - j) * cell
     wide = 0.04 * size * n["wide"]
@@ -288,7 +326,7 @@ def river_ground(o, lo, hi, n):
         way = np.array((count / 2 - i, count / 2 - j))
     way = way / max(np.linalg.norm(way), 1e-9)
     level = 0.015 * size * n["water"]
-    return {"what": "river", "size": count, "cell": cell, "ground": flat(ground), "depth": [0.0] * count ** 2, "spring": flat(spring), "level": level, "speed": 1.2 * math.sqrt(9.81 * level) * n["fast"], "velocity": flat((*way, 0.0)), "verts": [], "tris": []}
+    return {"what": "river", "with": other.name if other else "", "size": count, "cell": cell, "ground": flat(ground), "depth": [0.0] * count ** 2, "spring": flat(spring), "level": level, "speed": 1.2 * math.sqrt(9.81 * level) * n["fast"], "velocity": flat((*way, 0.0)), "verts": [], "tris": []}
 
 
 # ── What comes back ──────────────────────────────────────────────────────────
@@ -503,10 +541,19 @@ def input_path(m, name):
     return f'modifiers["{m.name}"].properties.inputs.{i.identifier}.value' if hasattr(m, "properties") else f'modifiers["{m.name}"]["{i.identifier}"]'
 
 
+LOOK = "bloodblender_look"
+
+
+def ours(name):
+    """The material made here for this look. One of the person's own may well have the same name, and is left alone."""
+    return next((m for m in bpy.data.materials if m.get(LOOK) == name), None)
+
+
 def plain_material(name, color, rough, glow=0.0):
-    m = bpy.data.materials.get(name)
+    m = ours(name)
     if m is None:
         m = bpy.data.materials.new(name)
+        m[LOOK] = name
         if m.node_tree is None:
             m.use_nodes = True
         p = next(n for n in m.node_tree.nodes if n.type == "BSDF_PRINCIPLED")
@@ -585,9 +632,10 @@ def take_dust(scene, o, k, data):
     v.filepath = in_file(os.path.join(folder, f"dust_{scene.frame_start:04d}.vdb"))
     v.is_sequence, v.frame_duration, v.frame_start, v.frame_offset = True, int(head[0]), scene.frame_start, scene.frame_start - 1
     x = new_object(scene, o, "dust", v, k)
-    m = bpy.data.materials.get("Dust")
+    m = ours("Dust")
     if m is None:
         m = bpy.data.materials.new("Dust")
+        m[LOOK] = "Dust"
         if m.node_tree is None:
             m.use_nodes = True
         t = m.node_tree
@@ -611,11 +659,14 @@ def take_gas(scene, o, k, data):
     lx, ly, lz, cell = (float(v) for v in np.frombuffer(data, "<f4", 4, 16))
     cells = np.frombuffer(data, np.uint8, offset=32).reshape(count, nz, ny, nx, 4)
     place = openvdb.createLinearTransform([[cell, 0, 0, 0], [0, cell, 0, 0], [0, 0, cell, 0], [lx + cell / 2, -(lz + nz * cell) + cell / 2, ly + cell / 2, 1]])
+    # It thins out towards the sides and the top of the room it was worked out in, or the room itself shows as a flat cut.
+    away = lambda size, both: (lambda t: t * t * (3 - 2 * t))(np.clip((np.minimum(np.arange(size), size - 1 - np.arange(size)) if both else size - 1 - np.arange(size)) / (0.18 * size), 0, 1))
+    fade = (away(nx, True)[:, None, None] * away(nz, True)[None, :, None] * away(ny, False)[None, None, :]).astype(np.float32)
     for j in range(count):
         grids = []
         for name, c, most in (("density", 0, 3.0), ("flame", 1, 1.0)):
             g = openvdb.FloatGrid()
-            g.copyFromArray(np.ascontiguousarray(cells[j, ::-1, :, :, c].transpose(2, 0, 1).astype(np.float32) * (most / 255.0)), tolerance=0.006)
+            g.copyFromArray(np.ascontiguousarray(cells[j, ::-1, :, :, c].transpose(2, 0, 1).astype(np.float32) * fade * (most / 255.0)), tolerance=0.006)
             g.name, g.transform = name, place
             grids.append(g)
         openvdb.write(os.path.join(folder, f"{kind.lower()}_{scene.frame_start + j:04d}.vdb"), grids=grids)
@@ -634,8 +685,19 @@ def take_river(scene, o, k, data):
     count, n = (int(v) for v in np.frombuffer(data, "<u4", 2))
     a = np.frombuffer(data, "<f4", offset=8).reshape(count, n, n, 4)
     deps = bpy.context.evaluated_depsgraph_get()
-    co, _ = world_mesh(o, deps)
+    co, tri = world_mesh(o, deps)
     lo, cell = co.min(0), k["cell"]
+    # Where it is dry the sheet lies under the bed itself, never on a stone: it would stick out below the stone's belly.
+    from mathutils.bvhtree import BVHTree
+    tree, high = BVHTree.FromPolygons(co.tolist(), tri.reshape(-1, 3).tolist()), float(co[:, 2].max()) + 1.0
+    bed = a[0, ..., 1].astype(np.float64)
+    for q in np.ndindex(n, n):
+        hit = tree.ray_cast(Vector((lo[0] + (q[1] + 0.5) * cell, lo[1] + (q[0] + 0.5) * cell, high)), Vector((0, 0, -1)))[0]
+        if hit:
+            bed[q] = hit.z
+    # Between two corners the ground may dip, so it goes under the lowest ground next to it.
+    around = np.pad(bed, 1, mode="edge")
+    bed = np.min([around[1 + i:n + 1 + i, 1 + j:n + 1 + j] for i in (-1, 0, 1) for j in (-1, 0, 1)], 0) - 0.5 * cell
     middle = o.matrix_world.translation.copy()
     y, x = np.mgrid[0:n, 0:n]
     thin, frames = 0.002 * cell * n * 0.5, []
@@ -646,14 +708,15 @@ def take_river(scene, o, k, data):
         known = wet.copy()
         for _ in range(3):
             total, number = np.zeros_like(stage), np.zeros(stage.shape)
-            for step in ((0, 1), (0, -1), (1, 0), (-1, 0)):
-                near = np.roll(known, step, (0, 1))
-                total += np.where(near, np.roll(stage, step, (0, 1)), 0)
+            edge_known, edge_stage = np.pad(known, 1), np.pad(stage, 1)
+            for y_, x_ in ((0, 1), (2, 1), (1, 0), (1, 2)):
+                near = edge_known[y_:y_ + n, x_:x_ + n]
+                total += np.where(near, edge_stage[y_:y_ + n, x_:x_ + n], 0)
                 number += near
             new = ~known & (number > 0)
             stage = np.where(new, np.minimum(total / np.maximum(number, 1), f[..., 1] - 0.02 * cell), stage)
             known |= new
-        z = np.where(known, stage, f[..., 1] - 0.5 * cell)
+        z = np.where(known, stage, bed)
         frames.append(np.stack([lo[0] + (x + 0.5) * cell - middle.x, lo[1] + (y + 0.5) * cell - middle.y, z - middle.z], -1).reshape(-1, 3))
     folder = folder_for(o)
     path = os.path.join(folder, "river.pc2")
@@ -977,6 +1040,14 @@ def cloth(scene, o, k, n):
     c.tension_damping = c.compression_damping = c.shear_damping = 5.0
     c.bending_damping = 0.5
     c.vertex_group_mass = held
+    # A fold tighter than the mesh comes out as saw teeth from corner to corner. This rounds them, after the cloth is worked out.
+    r = o.modifiers.new("BloodBlender round", "SMOOTH")
+    r.factor, r.iterations = 0.5, 3
+    k["modifiers"].append(r.name)
+    if len(e.polygons) <= 20000:
+        r = o.modifiers.new("BloodBlender fine", "SUBSURF")
+        r.levels = r.render_levels = 1
+        k["modifiers"].append(r.name)
     q.use_collision, q.distance_min, q.collision_quality, q.use_self_collision, q.self_distance_min = True, 0.002, 4, True, 0.002
     k["collide"] = []
     for x in others(o):
@@ -1072,9 +1143,10 @@ def hide_later(o, k):
 
 def gas_material(kind):
     fire = kind != "Smoke"
-    m = bpy.data.materials.get(kind)
+    m = ours(kind)
     if m is None:
         m = bpy.data.materials.new(kind)
+        m[LOOK] = kind
         if m.node_tree is None:
             m.use_nodes = True
         t = m.node_tree
@@ -1092,8 +1164,17 @@ def gas_material(kind):
             e[1].position, e[1].color = 0.9, (1.0, 0.75, 0.3, 1.0)
             e.new(0.4).color = (1.0, 0.22, 0.02, 1.0)
             much.inputs[1].default_value = 15.0
+            if kind == "Explosion":
+                # A fireball is thick: only a steep fall from its hottest parts to the rest shows its folds.
+                e[0].position, e[1].position, e[2].position = 0.1, 0.45, 1.0
+                e[0].color, e[1].color, e[2].color = (0.25, 0.008, 0.0, 1.0), (1.0, 0.14, 0.01, 1.0), (1.0, 0.55, 0.16, 1.0)
+                much.inputs[1].default_value = 45.0
+                steep = t.nodes.new("ShaderNodeMath")
+                steep.operation, steep.location = "POWER", (-570, -200)
+                steep.inputs[1].default_value = 2.5
+                t.links.new(hot.outputs["Fac"], steep.inputs[0])
             t.links.new(hot.outputs["Fac"], ramp.inputs[0])
-            t.links.new(hot.outputs["Fac"], much.inputs[0])
+            t.links.new(steep.outputs[0] if kind == "Explosion" else hot.outputs["Fac"], much.inputs[0])
             t.links.new(ramp.outputs[0], a.inputs["Emission Color"])
             t.links.new(much.outputs[0], a.inputs["Emission Strength"])
         t.links.new(a.outputs[0], b.inputs["Volume"])
@@ -1181,7 +1262,7 @@ class Work:
         self.folder = tempfile.mkdtemp(prefix="bloodblender-")
         self.since = time.monotonic()
         a = order(scene, o, kind, n)
-        self.cell = a.get("cell", 0.0)
+        self.cell, self.other = a.get("cell", 0.0), a.pop("with", "")
         self.out = os.path.join(self.folder, "out.bin")
         ask = os.path.join(self.folder, "order.json")
         with open(ask, "w", encoding="utf-8") as f:
@@ -1211,16 +1292,16 @@ class Work:
             raise NoSim(f"{self.name} is gone.")
         with open(self.out, "rb") as f:
             data = f.read()
-        put(scene, o, self.kind, self.numbers, lambda k: TAKE[self.kind](scene, o, k, data), self.cell)
+        put(scene, o, self.kind, self.numbers, lambda k: TAKE[self.kind](scene, o, k, data), self.cell, self.other)
 
 
 work = None
 
 
-def put(scene, o, kind, n, build, cell=0.0):
+def put(scene, o, kind, n, build, cell=0.0, other=""):
     """Takes off what was there and builds the new one, all of it or nothing."""
     take_off(scene, o)
-    k = {"kind": kind, "numbers": n, "cell": cell, "objects": [], "modifiers": [], "files": []}
+    k = {"kind": kind, "numbers": n, "cell": cell, "with": other, "objects": [], "modifiers": [], "files": []}
     try:
         build(k)
     except Exception:
