@@ -7,7 +7,7 @@
 Move something in Blender and it moves in a live, ray traced window. Move it in that window and it moves in Blender.
 People and AIs work on the same scene, with the same parts, at the same time.
 
-![Blender's scene in BloodBlender's window](docs/window.png)
+![A fire and an explosion in BloodBlender's window, with the Simulate tab open](docs/window.png)
 
 ## Why
 
@@ -29,6 +29,11 @@ Windows, Blender 4.2 or later, and a graphics card with hardware ray tracing and
 1. Get `BloodBlender.exe` from the [newest release](https://github.com/exodus941/BloodBlender/releases/latest) and start it.
 2. It lists the Blenders it finds. Press **Install** beside yours. Close Blender first, and it is switched on for you.
 3. In Blender's 3D view, open the sidebar, tab **Blood**, and press **Open preview**.
+
+A short guide opens in both windows the first three times. It ticks off each step as you do it, and you can open it again
+under Settings, App, or in Blender's tab **Blood**.
+
+![Blender on the left and BloodBlender on the right, each with its guide](docs/both.png)
 
 Or by hand, in Blender: Preferences, Add-ons, Install from Disk, `BloodBlender-addon.zip`. The program is inside it.
 
@@ -74,8 +79,11 @@ go back. This is [BloodGrip](https://github.com/IchoTolotos/bloodgrip) by Pablo 
 **Simulate** leaves ordinary Blender things behind, so you can go on by hand. Cotton, silk, denim, rubber, stone, water,
 honey, sea and hair are Blender's own simulations, with settings measured beside Bloodshot's. Fire, smoke, explosions,
 rivers, jelly, snow, mud, sand, dust, shattering, lightning and frost are worked out by Bloodshot's solvers in the
-background. Save the file
-first if you can: long results are kept in a folder `bloodblender` beside it.
+background. Save the file first if you can: long results are kept in a folder `bloodblender` beside it.
+
+| | |
+|---|---|
+| ![A river running round stones](docs/river.png) | ![Two sheets of cloth and a head of hair](docs/cloth.png) |
 
 A scene without lights gets a studio: a real sun and world in Blender, which says so. A notice shows when something
 can only cross one way.
@@ -101,6 +109,11 @@ what changed, checks it against GitHub's checksum, and renews itself and the add
 - Principled and Emission shaders with pictures plugged straight in show at once. Other materials are baked by a second
   Blender, unseen, once you pause. Until then a plain version stands in. Baked materials do not animate.
 - Clear coat and glass get one strength for each material.
+- Cloth on a mesh of more than 5,000 faces is worked out on a simpler copy, which your full mesh follows. The Simulate
+  tab tells you when that happens.
+- Smoke and fire show here if they come from files, as this program's own do. Volumes made by nodes show only in Blender.
+- Hair in the Simulate tab needs Blender 5.3 or later.
+- Tested on NVIDIA cards only so far.
 - Sky strength, exposure and tone, under Settings, Look, belong to this window only.
 - A `.blood` file holds one pose. Videos and EXEs hold the whole animation. EXEs are silent.
 - RivaTuner's overlay is kept out, because it lost memory with every frame.

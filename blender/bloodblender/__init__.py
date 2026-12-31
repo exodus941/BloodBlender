@@ -31,10 +31,10 @@ from gpu_extras.batch import batch_for_shader
 from mathutils import Matrix, Vector
 
 # After an update the old parts are still in memory. A part that is new has nothing to be read again.
-for _part in ("film", "grip", "sims", "foley", "mist", "strands", "ai"):
+for _part in ("film", "grip", "sims", "foley", "mist", "strands", "welcome", "ai"):
     if f"{__name__}.{_part}" in sys.modules:
         importlib.reload(sys.modules[f"{__name__}.{_part}"])
-from . import ai, film, foley, grip, mist, sims, strands
+from . import ai, film, foley, grip, mist, sims, strands, welcome
 
 bl_info = {
     "name": "BloodBlender",
@@ -670,11 +670,13 @@ class Hand:
     def __init__(self):
         self.looked = False  # Whether the scene was looked over for lights.
         self.heard = ""  # The sound that the window last made or changed.
+        self.playing = False  # A step of the timeline is no move by hand.
         self.steps = 0  # How many times anything has been changed or undone, by anyone.
         self.mirror = True  # The window shows this view, not one of its own.
         self.edit = 0  # The number of the window's last change that is in the scene.
         self.master = 1  # 0 Blender, 1 both alike, 2 the window.
         self.held, self.note = {}, ""
+        self.moved = 0.0  # When something was last moved from the window, or a step undone.
         self.turning = 0.0  # When a setting was last turned, until that is a step of undo.
 
 
@@ -1050,6 +1052,8 @@ def step_back(forward):
 def stepped(*_):
     """After any undo or redo, wherever it was asked for: everything is looked at again."""
     global dirty_scene
+    hand.moved = time.monotonic()
+    welcome.tick("undo")
     hand.steps += 1
     dirty_scene = True
     dirty_meshes.update(sent.meshes)
@@ -1358,6 +1362,10 @@ def hear(kind, data):
             hear_camera(data)
         elif kind == EDIT:
             edit(data)
+            o = bpy.data.objects.get(json.loads(data)["name"])
+            if o and o.type != "CAMERA":
+                welcome.tick("there")
+            hand.moved = time.monotonic()
         elif kind == PICK:
             pick(data)
         elif kind == MASTER:
@@ -1404,6 +1412,7 @@ def tick():
         if link.connected:
             if link.fresh:
                 link.fresh, sent, dirty_scene = False, Sent(), True
+                welcome.tick("open")
                 hand.__init__()
                 redraw()
                 link.send(HELLO, json.dumps({"app": "Blender", "version": bpy.app.version_string, "file": bpy.data.filepath}).encode())
@@ -1435,6 +1444,8 @@ def changed_scene():
 @persistent
 def changed(scene, deps):
     global dirty_scene, looks
+    if welcome.state.shown and time.monotonic() - hand.moved > 1.0 and not hand.playing and welcome.moved(deps):
+        welcome.tick("here")
     if deps.updates:
         hand.steps += 1
         if baker:
@@ -1462,8 +1473,9 @@ def changed(scene, deps):
 def framed(scene, deps):
     """The timeline was moved or plays. Blender says so here only, and nothing was edited by it."""
     steps = hand.steps
+    hand.playing = True
     changed(scene, deps)
-    hand.steps = steps
+    hand.steps, hand.playing = steps, False
     # A volume has another file on each frame, and that is no update to Blender.
     if any(o.type == "VOLUME" for o in scene.objects):
         changed_scene()
@@ -1682,6 +1694,8 @@ class BLOOD_PT_link(bpy.types.Panel):
         self.layout.label(text="Connected" if on else "Preview is not open", icon="LINKED" if on else "UNLINKED")
         if on and baker and (baker.process or baker.wanted):
             self.layout.label(text=f"Baking materials: {max(len(baker.wanted), 1)} left", icon="MATERIAL")
+        if not welcome.state.shown:
+            self.layout.operator("blood.welcome", icon="QUESTION")
 
 
 @persistent
@@ -1698,6 +1712,8 @@ def register():
     global link, drawn, desk
     bpy.utils.register_class(BLOOD_OT_preview)
     bpy.utils.register_class(BLOOD_PT_link)
+    for c in welcome.CLASSES:
+        bpy.utils.register_class(c)
     if bpy.app.background:  # A Blender without a window has no one to show a preview to.
         return
     bpy.app.handlers.depsgraph_update_post.append(changed)
@@ -1712,11 +1728,14 @@ def register():
     desk = ai.Desk(sys.modules[__name__])
     bpy.app.timers.register(tick, persistent=True)
     bpy.app.timers.register(remember, first_interval=3.0, persistent=True)
+    welcome.begin()
     drawn = bpy.types.SpaceView3D.draw_handler_add(outline, (), "WINDOW", "POST_PIXEL")
 
 
 def unregister():
     global link, baker, desk
+    for c in reversed(welcome.CLASSES):
+        bpy.utils.unregister_class(c)
     if bpy.app.background:
         bpy.utils.unregister_class(BLOOD_PT_link)
         bpy.utils.unregister_class(BLOOD_OT_preview)

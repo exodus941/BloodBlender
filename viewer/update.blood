@@ -415,6 +415,34 @@ pub fn want_updates(yes: bool) needs { std.sys.Host } {
     }
 }
 
+/// How often the welcome guide opens by itself.
+priv const WELCOMES: u64 = 3
+
+/// Whether the welcome guide is due at this start. A few times at first, unless it was switched off.
+pub fn welcome_due() -> bool needs { std.sys.Host } {
+    let said = std.sys.Fs.read_text("${state_folder()}\\welcome.txt") catch { _ => "0" }
+    if said == "always" { return true }
+    let n = std.text.parse_u64(said) catch { _ => return false }
+    if n >= WELCOMES { return false }
+    keep_welcome("${n + 1}")
+    true
+}
+
+/// Whether it opens at the next start as well.
+pub fn welcome_next() -> bool needs { std.sys.Host } {
+    let said = std.sys.Fs.read_text("${state_folder()}\\welcome.txt") catch { _ => "0" }
+    said == "always" || (std.text.parse_u64(said) catch { _ => WELCOMES }) < WELCOMES
+}
+
+pub fn want_welcome(yes: bool) needs { std.sys.Host } { keep_welcome(if yes { "always" } else { "off" }) }
+
+priv fn keep_welcome(words: str) needs { std.sys.Host } {
+    let _ = try {
+        std.sys.Fs.make_dir_all(state_folder())?
+        std.sys.Fs.write("${state_folder()}\\welcome.txt", std.bytes.of_str(words))?
+    }
+}
+
 /// Where a helper says how far it is.
 pub fn say_file() -> str needs { std.sys.Host } {
     let _ = try { std.sys.Fs.make_dir_all(state_folder())? }

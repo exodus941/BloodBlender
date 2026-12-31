@@ -68,6 +68,22 @@ pub enum Drawer { Shut, Settings, Export }
 @derive(Copy, Eq)
 pub enum Ask { None, Update, Install(u64), Renew(bool), Restart }
 
+/// What is done with the welcome guide: `Always` is its box to be shown again.
+@derive(Copy, Eq)
+pub enum Lead { None, Open, Close, Page(u64), Always(bool) }
+
+/// The welcome guide: whether it is open, its page, what of it was tried, and whether it opens at the next start.
+@derive(Copy)
+pub struct Guide {
+    pub on: bool = false
+    pub page: u64 = 0
+    /// Something was picked here, moved here, moved in Blender, and a step was undone.
+    pub did: [bool; 4] = [false; 4]
+    pub always: bool = true
+    /// For the loop: what to remember.
+    pub ask: Lead = .None
+}
+
 @derive(Copy, Eq)
 pub enum Msg {
     Grab(f32, f32, bool), Drag(f32, f32, bool), Let, Zoom(f32)
@@ -75,7 +91,7 @@ pub enum Msg {
     Frame, Do(Job), Open(Drawer), Bar, Play, Seek(f32)
     AddCamera, AddLight(u64), SetLamp(u64, f32), Studio, Focus(bool), SeatLens(f32), Side(u64, u32), Shape(u32), Set(u64, f32), Hands(bool)
     Tool(u32), Master(u32), Back, Again, Escape, Hush(u64)
-    Ask(Ask), Tab(u64), Stock(u64), Film(f32), Filmed(bool), Kind(u64), Tune(u64, f32), Sound(bool), Listen(u64), Silence, Sim(u64), Simmed(u64, f32), Unsim, Hold(u64), Shake(f32), Retake, LetGo
+    Ask(Ask), Tab(u64), Stock(u64), Film(f32), Filmed(bool), Kind(u64), Tune(u64, f32), Sound(bool), Listen(u64), Silence, Sim(u64), Simmed(u64, f32), Unsim, Hold(u64), Shake(f32), Retake, LetGo, Lead(Lead)
 }
 
 /// Everything the window draws from.
@@ -93,6 +109,7 @@ pub struct Look {
     pub ready: str = ""
     pub renews: bool = true
     pub ask: Ask = .None
+    pub guide: Guide = Guide {}
     pub busy: bool = false
     /// Nothing has come from Blender yet.
     pub empty: bool = true
@@ -412,10 +429,11 @@ priv fn stage(s: Look, mut v: ui.View<Msg>) {
             let (w, h) = s.picture_size()
             v.image("picture", ui.Size { w, h }, ui.ImageId.external(ui.ExternalSlot { raw: SLOT }))
         }
-        if s.empty && !s.connected && !s.alone { welcome(s, mut v) }
+        if s.empty && !s.connected && !s.alone && !s.guide.on { welcome(s, mut v) }
         if s.hands() && s.place is .Some(m) {
             v.canvas("handles", ui.Size { w: s.wide, h: s.high }) { mut c, _ => s.pane().handles(m, s.tool, if s.grip > 0u32 { s.grip } else { s.near }, mut c) }
         }
+        if s.guide.on && !s.alone { guide(s, mut v) }
     }
     v.on_input(|move e| match e.kind {
         .Down { button, .. } => .Send(Msg.Grab(e.x, e.y, !(button is .Left) || e.mods.shift))
@@ -433,6 +451,103 @@ priv fn welcome(s: Look, mut v: ui.View<Msg>) {
     let card = v.style(ui.Style { bg: .Some(t.surface), radius: 8.0, pad: ui.Insets.xy(24.0, 24.0) })
     v.col("welcome", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
         v.col("card", ui.Box { style: card, w: .Fixed { pt: INNER + 48.0 }, gap: 16.0 }) { mut v => homes(s, mut v) }
+    }
+}
+
+priv const GUIDE_WIDE: f32 = 360.0
+/// What there is to try, and what comes of it.
+priv const TRIES: [(str, str); 4] = [
+    ("Click something in this picture", "Blender selects it too"),
+    ("Drag one of its arrows", "It moves in Blender as well"),
+    ("Move it in Blender", "Press G there, move the mouse, then click"),
+    ("Undo", "Ctrl Z in either window takes back the last step"),
+]
+priv const FACTS: [(str, str); 5] = [
+    ("Who leads", "The switch at the bottom right. Both works two ways. Blender makes this window only follow. BloodBlender puts back what is moved in Blender."),
+    ("The red frame", "In Blender it marks what this window shows."),
+    ("Settings", "Cameras, lights, film looks, simulations and sounds. They arrive in Blender as things you can edit there."),
+    ("Export", "Pictures, videos, and an EXE that plays by itself."),
+    ("AI", "One can work on this scene along with you. How to link it is in the README on GitHub."),
+]
+
+/// The welcome guide. It stands in the middle until a Blender is linked. Then it makes room for the picture, as there is
+/// something to try in it.
+priv fn guide(s: Look, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let g = s.guide
+    let (muted, bright) = (ink(mut v, 12.0, 0u8, t.muted), ink(mut v, 12.0, 0u8, t.text))
+    let title = ink(mut v, 16.0, ui.FACE_MEDIUM, t.text)
+    let card = v.style(ui.Style { bg: .Some(t.surface), radius: 8.0, pad: ui.Insets.xy(16.0, 16.0) })
+    let low = s.high < 560.0
+    let clear = v.style(ui.Style { pad: if low { ui.Insets.xy(PAD, PAD) } else { ui.Insets.xy(PAD * 2.0, PAD * 2.0) } })
+    let middle = !s.connected
+    v.col("guide", ui.Box { style: clear, w: .Fill, h: .Fill, align: if middle { .Center } else { .Start }, justify: if middle { .Center } else { .End } }) { mut v =>
+        v.col("card", ui.Box { style: card, w: .Fixed { pt: GUIDE_WIDE }, gap: 16.0 }) { mut v =>
+            v.row("top", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                v.text_box("title", ["Welcome to BloodBlender", "Try it", "Good to know"][g.page], .Fill, .Hug, title)
+                small(mut v, "close", "Close the guide", ICON_X, Msg.Lead(.Close))
+            }
+            // In a low window only the middle of the card scrolls, so that its buttons stay in sight.
+            if low { v.scroll("body${g.page}", ui.Box { w: .Fill, h: .Fixed { pt: most(s.high - 200.0, 64.0) }, gap: 16.0 }) { mut v => guide_body(s, mut v, muted, bright) } }
+            else { v.col("body", ui.Box { w: .Fill, gap: 16.0 }) { mut v => guide_body(s, mut v, muted, bright) } }
+            ui.kit.checkbox(mut v, "always", "Show this at the next start", if g.always { .Checked } else { .Unchecked }, Msg.Lead(.Always(!g.always)), .Dark)
+            v.row("foot", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                v.text_box("page", "${g.page + 1} of 3", .Fill, .Hug, muted)
+                if g.page > 0 { press(mut v, "back", "Back", ICON_ARROW_LEFT, false, .Hug, Msg.Lead(.Page(g.page - 1))) }
+                if g.page < 2 { press(mut v, "next", "Next", ICON_ARROW_RIGHT, true, .Hug, Msg.Lead(.Page(g.page + 1))) } else { press(mut v, "done", "Done", ICON_CHECK, true, .Hug, Msg.Lead(.Close)) }
+            }
+            // A press on the card is none on the picture behind it.
+            v.on_input(|move e| match e.kind { .Down { .. } => .Take, .Wheel { .. } => .Take, _ => .Pass })
+        }
+    }
+}
+
+priv fn guide_body(s: Look, mut v: ui.View<Msg>, muted: ui.StyleId, bright: ui.StyleId) {
+    let g = s.guide
+    if g.page == 0 { first_page(s, mut v, muted, bright) } else if g.page == 1 {
+        if !s.connected { v.text_box("wait", "Link Blender first. The page before this one says how.", .Fill, .Hug, muted) } else if s.empty { v.text_box("wait", "Blender's scene is empty. Add something there with Shift A, such as a cube.", .Fill, .Hug, muted) }
+        for i in 0..TRIES.len { try_row(mut v, "try$i", TRIES[i].0, TRIES[i].1, g.did[i]) }
+    } else {
+        for i in 0..FACTS.len {
+            v.col("fact$i", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                v.text("name", FACTS[i].0, bright)
+                v.text_box("words", FACTS[i].1, .Fill, .Hug, muted)
+            }
+        }
+    }
+}
+
+priv fn first_page(s: Look, mut v: ui.View<Msg>, muted: ui.StyleId, bright: ui.StyleId) {
+    v.text_box("what", "This window and Blender show the same scene. Move something in either one, and it moves in both.", .Fill, .Hug, bright)
+    v.row("both", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+        link_light(mut v, "blender", s.blender, s.connected)
+        let color = ui.Theme.dark().muted
+        v.row("there", ui.Box { w: .Fixed { pt: 14.0 }, align: .Center }) { mut v => draw_icon(mut v, ICON_ARROW_LEFT, color) }
+        v.row("back", ui.Box { w: .Fixed { pt: 14.0 }, align: .Center }) { mut v => draw_icon(mut v, ICON_ARROW_RIGHT, color) }
+        link_light(mut v, "here", "This window", true)
+    }
+    if s.connected { v.text_box("linked", "They are linked. The next page has four things to try.", .Fill, .Hug, muted); return }
+    v.col("homes", ui.Box { w: .Fill, gap: 12.0 }) { mut v => homes(s, mut v) }
+    v.col("steps", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+        heading(mut v, "Then link them")
+        v.text_box("one", "1. Start Blender. In its 3D view, press N to open the sidebar.", .Fill, .Hug, muted)
+        v.text_box("two", "2. Open the tab Blood, and press Open preview.", .Fill, .Hug, muted)
+        v.text_box("three", "The light at the top left turns green once they are linked.", .Fill, .Hug, muted)
+    }
+}
+
+/// Something to try, ticked once it was done for real.
+priv fn try_row(mut v: ui.View<Msg>, key: str, label: str, then: str, did: bool) {
+    let t = ui.Theme.dark()
+    let green = ui.Color.from_rgb(0x7ccd8eu32, 1.0)
+    let mark = v.style(ui.Style { bg: .Some(if did { ui.Color.from_rgb(0x16301eu32, 1.0) } else { t.border }), corners: .Circle })
+    let (muted, bright) = (ink(mut v, 12.0, 0u8, t.muted), ink(mut v, 12.0, 0u8, if did { t.muted } else { t.text }))
+    v.row(key, ui.Box { w: .Fill, gap: 12.0, align: .Center }) { mut v =>
+        v.row("mark", ui.Box { style: mark, w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center }) { mut v => if did { draw_icon(mut v, ICON_CHECK, green) } }
+        v.col("words", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+            v.text_box("label", label, .Fill, .Hug, bright)
+            v.text_box("then", then, .Fill, .Hug, muted)
+        }
     }
 }
 
@@ -632,6 +747,10 @@ priv fn settings(s: Look, mut v: ui.View<Msg>) {
     if tab == TAB_APP {
         v.col("homes", ui.Box { gap: 12.0 }) { mut v => homes(s, mut v) }
         updates(s, mut v)
+        v.col("help", ui.Box { gap: 12.0 }) { mut v =>
+            heading(mut v, "Help")
+            press(mut v, "guide", "Show the welcome guide", ICON_ARROW_RIGHT, false, .Fill, Msg.Lead(.Open))
+        }
         return
     }
     if tab == 1 {
@@ -1052,6 +1171,12 @@ pub fn Look.hold(mut s: Look, support: str) {
 pub fn on(mut s: Look, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
     match msg {
         .Ask(a) => s.ask = a
+        .Lead(a) => {
+            if a is .Open { s.guide.on = true; s.guide.page = 0; s.guide.did = [false; 4] }
+            if a is .Page(i) { s.guide.page = least_u64(i, 2) }
+            if a is .Always(yes) { s.guide.always = yes; s.guide.ask = a }
+            if a is .Close { s.guide.on = false }
+        }
         .Tab(i) => s.tab = i
         .Stock(i) => {
             s.knobs.stock = i.to_u32()
@@ -1254,6 +1379,18 @@ test "each setting has one tab, and a tab that goes leaves its list" {
     assert s.shown_tab() == TAB_LIGHTS
     s.lamp = [Setting { id: "energy" }]
     assert s.shown_tab() == TAB_POWER
+}
+
+test "the welcome guide goes from page to page, and only its box decides on the next start" {
+    let s = Look {}
+    let _ = on(mut s, Msg.Lead(.Open), ui.Cmds.new())
+    assert s.guide.on && s.guide.page == 0
+    for i in 1..5u64 { let _ = on(mut s, Msg.Lead(.Page(i)), ui.Cmds.new()) }
+    assert s.guide.page == 2 && s.guide.ask == Lead.None
+    let _ = on(mut s, Msg.Lead(.Close), ui.Cmds.new())
+    assert !s.guide.on && s.guide.ask == Lead.None
+    let _ = on(mut s, Msg.Lead(.Always(false)), ui.Cmds.new())
+    assert !s.guide.always && s.guide.ask == Lead.Always(false)
 }
 
 test "a film look from Blender is followed, and undoing it brings back the one from before" {

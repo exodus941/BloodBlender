@@ -431,6 +431,8 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
     let (led_at, set_at, rolled_at): (u64, u64, u64) = (0, 0, 0)
     // Blender has said something that the panel does not show yet.
     let owed = false
+    // When a step was last undone.
+    let undone_at: u64 = 0
     let shaken_at: u64 = 0
     let (active, through): (str, bool) = ("", false)
     // A copy of this program at work out of sight: its handle, the file with its words, and whether it installs.
@@ -439,6 +441,8 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
     if rehearsal is .None && !look.alone {
         tidy(own_path())
         look.renews = wants_updates()
+        look.guide.on = welcome_due()
+        look.guide.always = welcome_next()
         if updates_itself(own_path()) { look.ask = .Update }
     }
     let (mirrored, sized_at): (bool, u64) = (look.knobs.eye != 0u32, 0)
@@ -480,6 +484,10 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
         // Blender's scene lags a little behind the hand. Until it has the last change, that change goes on top.
         if heard && serial > stage.scene.edit { if ours is .Some(m) { stage.put(look.picked, m) } }
         if heard && look.grip == 0u32 && serial <= stage.scene.edit {
+            // For the welcome guide: the same thing stands elsewhere, and it was not moved from here or by an undo.
+            if look.guide.on && look.picked != "" && look.picked == stage.scene.picked && ours is .None && now_ns - undone_at > 1500000000 && !look.guide.did[2] {
+                if look.place is .Some(a) && stage.standing(look.picked) is .Some(b) { for k in 0..12u64 { if (a[k] - b[k]).abs() > 0.001 { look.guide.did[2] = true } } }
+            }
             look.picked = stage.scene.picked.clone()
             look.place = stage.standing(look.picked)
             ours = .None
@@ -575,8 +583,10 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
             ours = .None
             look.picked = stage.under(look.pane(), x, y) ?? ""
             look.place = stage.standing(look.picked)
+            if look.picked != "" { look.guide.did[0] = true }
             let _ = line.tell(PICK, std.bytes.of_str(std.json.encode(Edit { serial, name: look.picked.clone() })))
         }
+        if look.pushed && look.grip > 0u32 { look.guide.did[1] = true }
         if look.pushed || look.dropped {
             if look.place is .Some(m) {
                 serial += 1
@@ -607,6 +617,8 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
         if caught_up && sized_at == 0 { owed = false }
         while look.steps != 0 {
             // One history, and it is Blender's.
+            undone_at = now_ns
+            if look.steps < 0 { look.guide.did[3] = true }
             let _ = line.ask(if look.steps < 0 { UNDO } else { REDO })
             look.steps += if look.steps < 0 { 1 } else { -1 }
         }
@@ -636,6 +648,9 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
         let ask = look.ask
         look.ask = .None
         if ask is .Renew(yes) { want_updates(yes); look.renews = yes }
+        let lead = look.guide.ask
+        look.guide.ask = .None
+        if lead is .Always(yes) { want_welcome(yes) }
         if ask is .Restart && look.done < 0.0 { return RESTART }
         if helper == 0 && (ask is .Update || ask is .Install(_)) {
             words_at = say_file()
@@ -897,6 +912,8 @@ pub fn window(rehearsal: Option<Rehearsal>, start_hidden: bool) -> u8 needs { Ar
             look.knobs = std.json.decode<Knobs>(std.sys.Fs.read_text(r.settings) catch { _ => "" }) catch { _ => return 10u8 }
             look.fixed = true
         }
+        // A page of the welcome guide, to look at.
+        if std.sys.Env.var("BLOODBLENDER_GUIDE") is .Some(n) { look.guide.on = true; look.guide.page = least_u64(std.text.parse_u64(n) catch { _ => 0 }, 2) }
         // Pictures are kept from a scene that plays, as in an EXE.
         if r.keep != "" { look.alone = true }
     }
