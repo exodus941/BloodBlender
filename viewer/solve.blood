@@ -26,6 +26,8 @@ namespace bloodblender
     /// What it happens to: a closed mesh in the world.
     pub verts: Vec<f32> = []
     pub tris: Vec<u32> = []
+    /// How it is turned, so that what fills it lies along its own sides.
+    pub turn: Vec<f32> = [0.0, 0.0, 0.0, 1.0]
     pub solids: Vec<Solid> = []
     pub velocity: Vec<f32> = [0.0, 0.0, 0.0]
     pub gravity: f32 = 9.81
@@ -148,8 +150,73 @@ priv fn inside_of(m: bloodshot.Mesh3D, gap: f32, seed: u32) -> Vec<bloodshot.V3>
     move out
 }
 
-priv fn jelly(o: SolveOrder, mut t: Tape) -> Option<str> {
+/// The inside of what the order is about, in rows along its own sides.
+priv fn filling(o: SolveOrder, gap: f32) -> Vec<bloodshot.V3> {
+    let q = if o.turn.len() >= 4 { bloodshot.RigidQuat { x: o.turn[0], y: o.turn[2], z: -o.turn[1], w: o.turn[3] } } else { bloodshot.RigidQuat {} }
     let m = mesh_of(o.verts, o.tris)
+    for i in 0..m.positions.len() { m.positions[i] = q.inv_rotate(m.positions[i]) }
+    let out = inside_of(m, gap, o.seed)
+    for i in 0..out.len() { out[i] = q.rotate(out[i]) }
+    move out
+}
+
+/// Which loose part of a mesh each corner belongs to, by the number of one of its corners.
+priv fn parts_of(m: bloodshot.Mesh3D) -> Vec<u64> {
+    let up: Vec<u64> = []
+    for i in 0..m.positions.len() { up.push(i) }
+    for t in 0..m.indices.len() / 3 {
+        for c in 1..3u64 {
+            let (a, b) = (m.indices[t * 3].to_u64(), m.indices[t * 3 + c].to_u64())
+            while up[a] != a { up[a] = up[up[a]]; a = up[a] }
+            while up[b] != b { up[b] = up[up[b]]; b = up[b] }
+            up[a] = b
+        }
+    }
+    for i in 0..up.len() { let a = i; while up[a] != a { a = up[a] }; up[i] = a }
+    move up
+}
+
+/// The corners that move with another part, and with which corner of it: an eye in its socket is not a jelly of its own.
+/// A part belongs to the largest one if its middle lies in the box round that.
+priv fn taken_along(m: bloodshot.Mesh3D) -> Vec<(u64, u64)> {
+    let part = parts_of(m)
+    let n = part.len()
+    let (count, lo, hi): (Vec<u64>, Vec<bloodshot.V3>, Vec<bloodshot.V3>) = (Vec.filled(n, 0), m.positions.clone(), m.positions.clone())
+    let main: u64 = 0
+    for i in 0..n {
+        let (p, r) = (m.positions[i], part[i])
+        count[r] = count[r] + 1
+        lo[r] = bloodshot.v3(least(lo[r].x, p.x), least(lo[r].y, p.y), least(lo[r].z, p.z))
+        hi[r] = bloodshot.v3(most(hi[r].x, p.x), most(hi[r].y, p.y), most(hi[r].z, p.z))
+    }
+    for r in 0..n { if count[r] > 0 && hi[r].sub(lo[r]).length() > hi[main].sub(lo[main]).length() || count[main] == 0 { main = r } }
+    let out: Vec<(u64, u64)> = []
+    for i in 0..n {
+        let r = part[i]
+        if r == main { continue }
+        let c = lo[r].add(hi[r]).mul(0.5)
+        if c.x < lo[main].x || c.x > hi[main].x || c.y < lo[main].y || c.y > hi[main].y || c.z < lo[main].z || c.z > hi[main].z { continue }
+        let (best, near): (u64, f32) = (main, 1.0e30)
+        for j in 0..n { if part[j] == main { let d = m.positions[j].sub(m.positions[i]).length(); if d < near { near = d; best = j } } }
+        out.push((i, best))
+    }
+    move out
+}
+
+priv fn jelly(o: SolveOrder, mut t: Tape) -> Option<str> {
+    let whole = mesh_of(o.verts, o.tris)
+    let rest = whole.positions.clone()
+    let follows = taken_along(whole)
+    // The solver gets the rest, with its corners counted anew.
+    let place: Vec<u64> = Vec.filled(rest.len(), 0)
+    for (i, _) in follows { place[i] = rest.len() }
+    let m = bloodshot.Mesh3D {}
+    let from: Vec<u64> = []
+    for i in 0..rest.len() { if place[i] < rest.len() { place[i] = from.len(); from.push(i); m.positions.push(rest[i]) } }
+    for k in 0..whole.indices.len() / 3 {
+        if place[whole.indices[k * 3].to_u64()] == rest.len() { continue }
+        for c in 0..3u64 { m.indices.push(place[whole.indices[k * 3 + c].to_u64()].to_u32()) }
+    }
     let dt = 1.0 / o.fps
     let w = bloodshot.SolidWorld.from_mesh(m, bloodshot.SolidBuildSpec { cell_size: o.cell, material: bloodshot.SolidMaterial { young_pa: o.stiff, poisson: 0.45, density: o.density, damping: o.damp } }, bloodshot.SolidConfig { gravity: bloodshot.v3(0.0, -o.gravity, 0.0), substeps: 4u32 }) catch { _ => return .Some("The mesh cannot be made solid. It has to be closed, and thicker than a cell.") }
     let moving: Vec<(u64, u32)> = []
@@ -162,14 +229,16 @@ priv fn jelly(o: SolveOrder, mut t: Tape) -> Option<str> {
         if s.path.len() > 1 { moving.push((i, id)) }
     }
     t.n(o.frames)
-    t.n(m.positions.len().to_u32())
+    t.n(rest.len().to_u32())
     for f in 0..o.frames.to_u64() {
         if f > 0 {
             for (i, id) in moving { let _ = w.set_mesh_collider(id, o.solids[i].corners(f)) }
             w.step(dt)
             let _ = try { w.write_mesh(mut m)? } catch { _ => return .Some("The jelly came apart. Make it stiffer, or its cells smaller.") }
         }
-        for p in m.positions { t.p(p) }
+        for k in 0..from.len() { whole.positions[from[k]] = m.positions[k] }
+        for (i, j) in follows { whole.positions[i] = rest[i].add(whole.positions[j].sub(rest[j])) }
+        for p in whole.positions { t.p(p) }
     }
     .None
 }
@@ -187,7 +256,7 @@ priv fn grains(o: SolveOrder, mut t: Tape) -> Option<str> {
     for s in o.solids { slots.push(w.push_collider(collider_of(s, 0, dt))) }
     let stuff = if o.what == "snow" { bloodshot.MpmMaterial.snow() } else if o.what == "mud" { bloodshot.MpmMaterial.mud() } else if o.kind == "wet" { bloodshot.MpmMaterial.wet_sand() } else { bloodshot.MpmMaterial.dry_sand() }
     let start = up_or(o.velocity)
-    for p in inside_of(mesh_of(o.verts, o.tris), o.cell * 0.5, o.seed) { w.push_particle(bloodshot.MpmParticle { position: p, velocity: start, material: stuff }) }
+    for p in filling(o, o.cell * 0.5) { w.push_particle(bloodshot.MpmParticle { position: p, velocity: start, material: stuff }) }
     let n = w.particles().len
     if n == 0 { return .Some("There is nothing inside the mesh. It has to be closed, and thicker than a grain.") }
     t.n(o.frames)
@@ -213,7 +282,7 @@ priv fn dust(o: SolveOrder, mut t: Tape) -> Option<str> {
     let (lo, hi) = (up(o.low[0], o.high[1], o.low[2]), up(o.high[0], o.low[1], o.high[2]))
     let s = bloodshot.DustSim.new(bloodshot.DustConfig { bounds: bloodshot.Bounds.new(lo, hi), cell_m: o.cell, settle_m_s2: o.settle, decay_per_s: o.thin, vorticity: o.swirl, floor_y: .Some(lo.y) }) catch { _ => return .Some("That is too fine for the room it has. Make the cells larger or the space smaller.") }
     // It pours from all over the inside of the mesh.
-    let from = inside_of(mesh_of(o.verts, o.tris), o.cell * 1.5, o.seed)
+    let from = filling(o, o.cell * 1.5)
     if from.len() == 0 { return .Some("There is nothing inside the mesh. It has to be closed, and thicker than a cell.") }
     if from.len() > 20000 { return .Some("The mesh is too large for cells this small.") }
     let v = up_or(o.velocity)
@@ -341,6 +410,27 @@ test "the inside of a cube is filled, and nothing outside" {
     let ps = inside_of(mesh_of(v, i), 0.1, 1u32)
     assert ps.len() > 900 && ps.len() < 1100
     for p in ps { assert p.x.abs() < 0.53 && p.z.abs() < 0.53 && p.y > -0.03 && p.y < 1.03 }
+}
+
+test "a small part inside a large one goes with it, and one beside it does not" {
+    let (v, i) = cube(1.0, 0.5)
+    let (w, _) = cube(0.1, 0.5)
+    let (x, _) = cube(0.1, 3.0)
+    let (all_, tris): (Vec<f32>, Vec<u32>) = ([], [])
+    for a in [v, w, x] { let from = (all_.len() / 3).to_u32(); for y in a { all_.push(y) }; for k in i { tris.push(k + from) } }
+    let f = taken_along(mesh_of(all_, tris))
+    assert f.len() == 8
+    for (a, b) in f { assert a >= 8 && a < 16 && b < 8 }
+}
+
+test "a tilted cube is filled as well as a straight one" {
+    let (v, i) = cube(1.0, 0.0)
+    let (c, s): (f32, f32) = (0.8, 0.6)
+    let tilted: Vec<f32> = []
+    // Turned about Y by the angle whose sine is 0.6; half of it has a sine of 0.3162 and a cosine of 0.9487.
+    for k in 0..8u64 { let (x, z) = (v[k * 3], v[k * 3 + 2]); tilted.push(x * c + z * s); tilted.push(v[k * 3 + 1]); tilted.push(z * c - x * s) }
+    let ps = filling(SolveOrder { verts: tilted, tris: i, turn: [0.0, 0.31622777, 0.0, 0.94868330] }, 0.1)
+    assert ps.len() > 900 && ps.len() < 1100
 }
 
 test "a place goes round and comes back" {

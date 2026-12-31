@@ -17,7 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import bpy
 from mathutils import Matrix
 
-from . import film, foley, grip
+from . import film, foley, grip, sims
 
 PORT = 9798
 VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26")
@@ -26,6 +26,7 @@ WAIT = 60.0
 
 ABOUT = """You share a live Blender scene with a person, who sees every change at once in Blender and in the BloodBlender preview.
 Start with read_scene. Build only with parts that find_parts lists, so that all of it stays editable. Prefer modifiers, node inputs and keyframes over many fixed objects.
+For anything physical (cloth, snow, liquids, breaking, fire) use simulate, for sound the sound step of change; both fit what is in the scene.
 Units are metres, seconds come from the scene's fps, Z is up, rotations are degrees. Look at your work with see.
 Settings the person changed by hand are kept: change one only if they asked for that, with over_hand_edits."""
 
@@ -176,6 +177,10 @@ def one(o):
         d["changed_by_hand"] = hands
     if MINE in o:
         d["made_with_ai"] = True
+    if (k := sims.told(o)) and k["kind"]:
+        d["simulation"] = {"kind": k["kind"], **({"now": k["doing"]} if k["doing"] else {}), "numbers": {x["id"]: round(x["value"], 4) for x in k["sliders"]}}
+    if sims.MADE in o:
+        d["made_by_the_simulation_of"] = o[sims.MADE]
     return d
 
 
@@ -596,6 +601,8 @@ Walking is 1.2 to 1.5 m/s, a jog 2.5, a run 4 to 5. Eyes on a shoulder are about
                            kg={"type": "number"}, rough={"type": "boolean", "description": "A loose, urgent hand."}, ease={"type": "number"}, mm={"type": "number"}, arm={"description": "Where a crane or jib stands."},
                            lenses={"type": "string", "enum": ["Classic", "Fast", "Vintage", "Large", "Scope", "Sixteen", "Zoom"]}, take_off={"type": "boolean", "description": "Goes back to the marks instead."},
                            over_hand_edits={"type": "boolean", "description": "Only if the person asked to change what they had set by hand."})},
+    {"name": "simulate", "description": "Makes a mesh behave like something, for the whole timeline, on everything solid in the scene. It stays editable in Blender, and calling it again changes it. Prefer it to setting up physics by hand: the numbers are measured. Give things their place, size and floor first; units are real. Kinds, and the numbers each takes with [start, least, most]:\n" + "\n".join(f"{k}: {v[0].lower()}. " + ", ".join(f"{i} {[*s[1:]]} {s[0].lower()}" for i, s in v[1].items()) for k, v in sims.KINDS.items()),
+     "inputSchema": schema(["object"], object=TEXT, kind={"type": "string", "enum": list(sims.KINDS)}, numbers={"type": "object", "additionalProperties": {"type": "number"}}, remove={"type": "boolean", "description": "Takes it off instead."})},
     {"name": "see", "description": "The picture the person sees now in the BloodBlender preview, ray traced.", "inputSchema": schema(), "annotations": {"readOnlyHint": True}},
     {"name": "undo", "description": "Takes back your last change, if nothing has been done since.", "inputSchema": schema()},
 ]
@@ -764,6 +771,8 @@ class Desk:
             return said("Taken back.")
         if name == "camera_move":
             return self.film(job, a)
+        if name == "simulate":
+            return self.simulate(job, a)
         if name != "change":
             raise Wrong(f"There is no tool {name}.")
         label = " ".join(str(a.get("label", "a change")).split())[:80]
@@ -779,6 +788,25 @@ class Desk:
         bpy.ops.ed.undo_push(message=f"{job['who']}: {label}")
         self.last, self.deep = b.hand.steps, 1
         return said(json.dumps({"done": label, "made": made}))
+
+    def simulate(self, job, a):
+        s, o = bpy.context.scene, get(a["object"])
+        try:
+            if a.get("remove"):
+                sims.stop()
+                if not sims.take_off(s, o):
+                    raise Wrong(f"{o.name} has no simulation.")
+                there = True
+            else:
+                there = sims.make(s, o, a["kind"], **a.get("numbers", {}))
+        except sims.NoSim as e:
+            raise Wrong(str(e)) from None
+        self.show(f"takes the simulation off {o.name}" if a.get("remove") else f"turns {o.name} into {a['kind'].lower()}")
+        if not there:
+            return said("The program works it out now, which can take a minute. read_scene shows it under the object as simulation, with now while it is not done. Set up nothing it depends on meanwhile.")
+        bpy.ops.ed.undo_push(message=f"{job['who']}: {o.name}, {'no simulation' if a.get('remove') else a['kind']}")
+        self.last, self.deep = self.base.hand.steps, 1
+        return said("Done. Play from the first frame to see it move.")
 
     def back_out(self, good):
         """Takes back what a change did before it failed. The change before it, if it was `good`, can still be undone."""

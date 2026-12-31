@@ -114,6 +114,9 @@ priv const LONGEST: u64 = 1500000000
 /// angle in radians, which is shown in degrees.
 @derive(std.Json) pub struct Setting { pub id: str = "", pub label: str = "", pub kind: str = "", pub round: bool = false, pub value: f32 = 0.0, pub low: f32 = 0.0, pub high: f32 = 1.0, pub items: Vec<str> = [] }
 
+/// A simulation: its kind or nothing, what the program is doing for it, and its numbers.
+@derive(std.Json) pub struct Sim { pub kind: str = "", pub doing: str = "", pub sliders: Vec<Setting> = [] }
+
 /// A sound on Blender's timeline: `SOUNDS` has its kind, `frame` is where it lands, and it may have many hits.
 @derive(std.Json) pub struct Sounding { pub name: str = "", pub kind: str = "", pub frame: f32 = 0.0, pub pitch: f32 = 1.0, pub seconds: f32 = 1.0, pub room: f32 = 0.0, pub volume: f32 = 1.0, pub hits: u32 = 1 }
 
@@ -143,6 +146,9 @@ priv const LONGEST: u64 = 1500000000
     /// The film look on Blender's own render, as `Knobs.stock` and `Knobs.film` have it, or empty.
     pub film: Vec<f32> = []
     /// What is heard along the timeline that was made here, and the one last made or changed from the window.
+    /// What the selected mesh simulates, if it can, and all there is to choose from: name, what it does, whose it is.
+    pub sim: Option<Sim> = .None
+    pub sims: Vec<Vec<str>> = []
     pub sounds: Vec<Sounding> = []
     pub heard: str = ""
     /// All the settings of the camera in use.
@@ -275,9 +281,11 @@ pub fn Stage.take(mut s: Stage, kind: u32, b: [u8]) fails { Bad } {
         let m = read_mesh(b)?
         m.measure()
         s.shapes += 1
+        // No two meshes ever have the same age, not even one of the same name in another file, or the card would keep
+        // the old one.
+        m.age = s.shapes
         for i in 0..s.meshes.len() {
             if s.meshes[i].name == m.name {
-                m.age = s.meshes[i].age + 1
                 s.meshes[i] = move m
                 return
             }
@@ -297,9 +305,9 @@ pub fn Stage.take(mut s: Stage, kind: u32, b: [u8]) fails { Bad } {
         let p = read_picture(b)?
         s.looks += 1
         s.paints += 1
+        p.age = s.paints
         for i in 0..s.pictures.len() {
             if s.pictures[i].name == p.name {
-                p.age = s.pictures[i].age + 1
                 s.pictures[i] = move p
                 return
             }
@@ -404,6 +412,22 @@ test "a scene survives being recorded and played back" {
     assert back.pictures[0].rgba == s.pictures[0].rgba
     assert back.scene.objects[0].matrix[3] == 2.5 && back.scene.materials[0].name == "Red"
     assert back.triangles() == 1
+}
+
+test "a mesh of the same name in another file is another mesh" {
+    let one: Vec<u8> = []
+    one.push_u32_le(1u32)
+    one.push(109u8)
+    one.push_u32_le(1u32)
+    one.push_u32_le(0u32)
+    for _ in 0..24u64 { one.push_u32_le(0u32) }
+    let s = Stage {}
+    s.take(MESH, one)?
+    let first = s.meshes[0].age
+    s.take(HELLO, std.bytes.of_str("{}"))?
+    assert s.meshes.len() == 0
+    s.take(MESH, one)?
+    assert s.meshes[0].name == "m" && s.meshes[0].age != first
 }
 
 test "a broken stream is refused, and half a message waits" {

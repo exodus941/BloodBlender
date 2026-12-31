@@ -6,7 +6,8 @@ It contains the works below. An EXE exported from it contains them too.
 
 The film looks of the Look tab: their numbers, their colour and their order, written anew for this program's shaders
 and for Blender's compositor. The strings, choir, brass, bronze, drum and room of the Sound tab: Bloodshot's own code,
-with a few names moved to a newer Blood. The other sounds are from Blood's own library, under the same licence. All by
+with a few names moved to a newer Blood. The jelly, snow, mud, sand, dust, shattering, lightning and frost of the Simulate
+tab: Bloodshot's own solvers, taken over the same way. The other sounds are from Blood's own library, under the same licence. All by
 Anomaly, https://github.com/anomalyco/bloodshot and https://github.com/anomalyco/blood.
 
 MIT License

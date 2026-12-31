@@ -1,0 +1,1272 @@
+"""Simulations for what is selected. What Blender can do itself is set up as Blender's own, with settings that were
+measured beside Bloodshot's. What it cannot is worked out by Bloodshot's solvers (by Anomaly, MIT) in the program,
+unseen, and left behind as ordinary Blender things: a cached mesh, points with nodes, pieces, a volume, a material.
+"""
+import json
+import math
+import os
+import re
+import shutil
+import struct
+import subprocess
+import tempfile
+import time
+
+import bpy
+import numpy as np
+from mathutils import Matrix, Quaternion, Vector
+
+PROGRAM = os.path.join(os.path.dirname(os.path.abspath(__file__)), "BloodBlender.exe")
+KEPT = "bloodblender_sim"  # On what it was made from: which one, its numbers, and all that was added.
+MADE = "bloodblender_made"  # On whatever was added, so that no simulation takes it for something solid.
+
+DETAIL = ("Detail", 10.0, 5.0, 40.0)
+SWITCHES, WHOLE = {"wet", "hang"}, {"pour", "pieces", "seed", "crystals", "count"}
+SEED = ("Another one", 1.0, 1.0, 99.0)
+# Each has its words and its sliders: name, start, least, most. SWITCHES are on or off, WHOLE ones have no parts.
+KINDS = {
+    "Jelly": ("Wobbles, squashes and springs back", {"stiff": ("Stiffness (kPa)", 30.0, 2.0, 500.0), "damp": ("Calms down", 0.02, 0.0, 0.3), "detail": ("Detail", 6.0, 4.0, 16.0)}),
+    "Snow": ("Packs, clumps and breaks apart", {"detail": DETAIL}),
+    "Mud": ("Slumps, then stops dead", {"detail": DETAIL}),
+    "Sand": ("Runs and piles up", {"wet": ("Wet", 0.0, 0.0, 1.0), "detail": DETAIL}),
+    "Dust": ("A cloud that sinks and spreads", {"pour": ("Pours for (frames)", 6.0, 1.0, 120.0), "settle": ("Sinks", 2.5, 0.0, 10.0), "swirl": ("Swirls", 0.6, 0.0, 3.0), "thin": ("Thins out", 0.0, 0.0, 3.0), "detail": ("Detail", 6.0, 3.0, 20.0)}),
+    "Shatter": ("Breaks into pieces when it is hit", {"pieces": ("Pieces", 30.0, 3.0, 300.0), "strength": ("Strength", 1200.0, 0.0, 20000.0), "rough": ("Rough breaks", 0.0, 0.0, 1.0), "seed": SEED}),
+    "Lightning": ("Strikes from here to the other thing selected, or down", {"spread": ("Branches", 1.0, 0.0, 3.0), "thick": ("Thickness (mm)", 15.0, 1.0, 100.0), "seed": SEED}),
+    "Frost": ("Ice crystals grow over it", {"crystals": ("Crystals", 12.0, 1.0, 64.0), "seconds": ("Grows for (s)", 3.0, 0.2, 20.0), "seed": SEED}),
+}
+# Blender's own, set up. The weights are Bloodshot's for these cloths, in grams for a square metre.
+CLOTH = {"weight": ("Weight (g/m2)", 81.0, 20.0, 1000.0), "bend": ("Stiffness", 1.0, 0.0, 20.0), "hang": ("Hangs from its top", 0.0, 0.0, 1.0), "wind": ("Wind (m/s)", 0.0, 0.0, 30.0)}
+LIQUID = {"thick": ("Thickness", 0.0, 0.0, 1.0), "detail": ("Detail", 12.0, 6.0, 40.0)}
+GAS = {"strength": ("Strength", 1.0, 0.1, 5.0), "detail": ("Detail", 12.0, 6.0, 40.0)}
+
+
+def like(base, **starts):
+    return {k: (v[0], starts.get(k, v[1]), *v[2:]) for k, v in base.items()}
+
+
+KINDS |= {
+    "Cotton": ("Folds and drapes", CLOTH),
+    "Silk": ("Light, and flows", like(CLOTH, weight=70.0, bend=0.1)),
+    "Denim": ("Heavy, with stiff folds", like(CLOTH, weight=400.0, bend=1.0)),
+    "Rubber": ("Falls and bounces", {"bounce": ("Bounce", 0.7, 0.0, 1.0), "weight": ("Weight (kg)", 2.0, 0.01, 1000.0)}),
+    "Stone": ("Falls and stays put", {"bounce": ("Bounce", 0.05, 0.0, 1.0), "weight": ("Weight (kg)", 50.0, 0.01, 10000.0)}),
+    "Water": ("Pours and splashes", LIQUID),
+    "Honey": ("Pours slowly and folds", like(LIQUID, thick=0.1)),
+    "Sea": ("Becomes open water", {"wind": ("Wind (m/s)", 10.0, 1.0, 30.0), "height": ("Wave height", 1.0, 0.0, 5.0), "across": ("Size (m)", 100.0, 5.0, 1000.0)}),
+    "Fire": ("Burns", GAS),
+    "Smoke": ("Smokes", GAS),
+    "Hair": ("Grows hair that hangs and swings", {"length": ("Length (cm)", 20.0, 1.0, 100.0), "count": ("Hairs", 400.0, 10.0, 5000.0), "stiff": ("Stiffness", 0.9, 0.0, 1.0)}),
+}
+
+
+class NoSim(Exception):
+    """Why it cannot be done, in words for a person or an AI."""
+
+
+def kept(o):
+    try:
+        return json.loads(o[KEPT]) if o and KEPT in o else None
+    except ValueError:
+        return None
+
+
+def told(o):
+    """What the window shows for an object: which it has, and a slider for each number."""
+    o = origin(o)
+    if o is None or o.type != "MESH" or MADE in o:
+        return None
+    k = kept(o) or {"kind": "", "numbers": {}}
+    # What it is about to be counts, so that a slider does not jump back while the program works.
+    if work and work.name == o.name:
+        k = {"kind": work.kind, "numbers": work.numbers}
+    return {"kind": k["kind"], "doing": doing() if work and work.name == o.name else "", "sliders": [
+        {"id": i, "label": s[0], "kind": "BOOLEAN" if i in SWITCHES else "INT" if i in WHOLE else "FLOAT", "value": k["numbers"].get(i, s[1]), "low": s[2], "high": s[3]} for i, s in KINDS[k["kind"]][1].items()] if k["kind"] in KINDS else []}
+
+
+def numbers(kind, given):
+    if kind not in KINDS:
+        raise NoSim(f"There is no {kind}. There are {', '.join(KINDS)}.")
+    odd = set(given) - set(KINDS[kind][1])
+    if odd:
+        raise NoSim(f"{kind} has no {', '.join(sorted(odd))}. It has {', '.join(KINDS[kind][1])}.")
+    return {i: min(max(float(given.get(i, s[1])), s[2]), s[3]) for i, s in KINDS[kind][1].items()}
+
+
+# ── What the solvers are given ───────────────────────────────────────────────
+
+def world_mesh(o, deps):
+    """An object's corners in the world and its triangles, as it is now."""
+    e = o.evaluated_get(deps)
+    m = e.to_mesh()
+    m.calc_loop_triangles()
+    co, tri = np.empty(len(m.vertices) * 3, np.float32), np.empty(len(m.loop_triangles) * 3, np.int32)
+    m.vertices.foreach_get("co", co)
+    m.loop_triangles.foreach_get("vertices", tri)
+    e.to_mesh_clear()
+    w = np.array(e.matrix_world, np.float64)
+    if np.linalg.det(w[:3, :3]) < 0:
+        tri = tri.reshape(-1, 3)[:, ::-1].ravel()
+    return co.reshape(-1, 3) @ w[:3, :3].T + w[:3, 3], tri
+
+
+def flat(a, digits=6):
+    return [round(float(x), digits) for x in np.asarray(a).ravel()]
+
+
+def wider(a, b, lo, hi, size):
+    """Whether something from `a` to `b` is ground for a thing from `lo` to `hi`: it reaches past it on every side."""
+    return bool((a[:2] < lo[:2]).all() and (b[:2] > hi[:2]).all() and (b - a)[:2].min() > 1.8 * size)
+
+
+def slab(half):
+    """A box as corners and triangles."""
+    v = [(a * half[0], b * half[1], c * half[2]) for a in (-1, 1) for b in (-1, 1) for c in (-1, 1)]
+    return np.array(v), np.array([0, 1, 3, 0, 3, 2, 4, 6, 7, 4, 7, 5, 0, 4, 5, 0, 5, 1, 2, 3, 7, 2, 7, 6, 0, 2, 6, 0, 6, 4, 1, 5, 7, 1, 7, 3])
+
+
+def closed(tri):
+    """Whether triangles shut something in: every edge is there once each way."""
+    t = tri.reshape(-1, 3).astype(np.int64)
+    e = np.concatenate([t[:, [0, 1]], t[:, [1, 2]], t[:, [2, 0]]])
+    n = int(t.max()) + 1
+    return np.array_equal(np.sort(e[:, 0] * n + e[:, 1]), np.sort(e[:, 1] * n + e[:, 0]))
+
+
+def solids(scene, target, first, last, near, body):
+    """Everything else that is solid here: its shape round its own middle, and where it is on each frame."""
+    deps = bpy.context.evaluated_depsgraph_get()
+    out, moving = [], []
+    lo, hi = near
+    for o in bpy.context.view_layer.objects:
+        if o == target or o.type != "MESH" or MADE in o or kept(o) or not o.visible_get() or not o.data.polygons:
+            continue
+        e = o.evaluated_get(deps)
+        co, tri = world_mesh(o, deps)
+        if not len(tri) or len(co) > 60000 or (co.max(0) < lo).any() or (co.min(0) > hi).any():
+            continue
+        place, turn, _ = e.matrix_world.decompose()
+        box = np.array([c[:] for c in e.bound_box])
+        middle = Vector(((box.min(0) + box.max(0)) / 2).tolist())
+        r = np.array(turn.to_matrix())
+        centre = np.array(e.matrix_world @ middle)
+        own = (co - centre) @ r
+        half = np.abs(own).max(0)
+        level = np.ptp(co[:, 2]) < 1e-4 and wider(co.min(0), co.max(0), *body)
+        if not level:
+            # Something thin has a body too, under its face, or things would fall through it.
+            thin = half < 0.02 * body[2]
+            if thin.any():
+                half = np.where(thin, 0.02 * body[2], half)
+                axis = int(np.argmax(thin))
+                down = r[:, axis] * (-1.0 if r[2, axis] > 0 else 1.0) * half[axis]
+                middle = e.matrix_world.inverted() @ Vector((centre + down).tolist())
+            if thin.any() or not closed(tri):
+                own, tri = slab(half)
+        round_ = (o.rigid_body and o.rigid_body.collision_shape == "SPHERE") or (len(co) > 20 and np.std(np.linalg.norm(own, axis=1)) < 0.02 * half.max() and np.ptp(half) < 0.05 * half.max())
+        out.append({"shape": "plane" if level else "sphere" if round_ else "box", "half": flat(half), "verts": flat(own), "tris": tri.tolist(), "path": [], "friction": min(max(o.rigid_body.friction, 0.0), 2.0) if o.rigid_body else 0.5})
+        moving.append((o, middle))
+    # Only what moves needs more than one place.
+    now = scene.frame_current
+    try:
+        moves = any(o.animation_data or o.parent or o.constraints or o.rigid_body for o, _ in moving)
+        for f in range(first, (last if moves else first) + 1):
+            scene.frame_set(f)
+            deps = bpy.context.evaluated_depsgraph_get()
+            for s, (o, middle) in zip(out, moving):
+                w = o.evaluated_get(deps).matrix_world
+                p, q = w @ middle, w.to_quaternion()
+                s["path"].append(flat((*p, q.x, q.y, q.z, q.w)))
+    finally:
+        scene.frame_set(now)
+    for s in out:
+        if all(np.allclose(p, s["path"][0], atol=1e-6) for p in s["path"]):
+            s["path"] = s["path"][:1]
+    return out
+
+
+def order(scene, o, kind, n):
+    """What the program is asked for."""
+    first, last = scene.frame_start, scene.frame_end
+    now = scene.frame_current
+    scene.frame_set(first)
+    try:
+        co, tri = world_mesh(o, bpy.context.evaluated_depsgraph_get())
+    finally:
+        scene.frame_set(now)
+    if not len(tri):
+        raise NoSim(f"{o.name} has no faces.")
+    lo, hi = co.min(0), co.max(0)
+    size = float((hi - lo).max())
+    if size <= 0:
+        raise NoSim(f"{o.name} has no size.")
+    a = {"fps": scene.render.fps / scene.render.fps_base, "frames": last - first + 1, "verts": flat(co), "tris": tri.tolist(), "turn": flat((lambda q: (q.x, q.y, q.z, q.w))(o.matrix_world.to_quaternion())), "gravity": -scene.gravity.z if scene.use_gravity else 0.0, "seed": int(n.get("seed", 1))}
+    if kind in {"Jelly", "Snow", "Mud", "Sand", "Dust"}:
+        reach = np.array([size * 6 + 2, size * 6 + 2, 1000.0])
+        there = solids(scene, o, first, last, (lo - reach, hi + (size, size, size)), (lo, hi, size))
+        floor = floor_under(o, lo, hi, size)
+        drop = max(lo[2] - floor, 0.0)
+        # As far to the sides as it could run.
+        side = size * 1.2 + min(drop, 3.0 * size) * 0.8
+        a |= {"solids": there, "low": flat((lo[0] - side, lo[1] - side, floor)), "high": flat((hi[0] + side, hi[1] + side, hi[2] + size * 0.3)), "cell": size / n["detail"]}
+        if kind == "Jelly":
+            a |= {"what": "jelly", "stiff": n["stiff"] * 1000.0, "damp": n["damp"]}
+        elif kind == "Dust":
+            a |= {"what": "dust", "density": 1.0, "pour": int(n["pour"]), "settle": n["settle"], "swirl": n["swirl"], "thin": n["thin"]}
+        else:
+            a |= {"what": kind.lower(), "kind": "wet" if n.get("wet", 0) >= 0.5 else ""}
+    elif kind == "Shatter":
+        a |= {"what": "break", "count": int(n["pieces"]), "rough": n["rough"] * size * 0.03, "density": 2400.0}
+    elif kind == "Lightning":
+        middle = (lo + hi) / 2
+        others = [x for x in bpy.context.view_layer.objects if x.select_get() and x != o and MADE not in x]
+        if others:
+            to = others[0].matrix_world.translation
+        else:
+            deps = bpy.context.evaluated_depsgraph_get()
+            hit, place, *_ = scene.ray_cast(deps, Vector((middle[0], middle[1], lo[2] - 1e-3)), Vector((0, 0, -1)))
+            to = place if hit else Vector((middle[0], middle[1], lo[2] - 2.0 * size))
+        a |= {"what": "arc", "kind": "lichtenberg" if n["spread"] > 2 else "tesla" if n["spread"] > 0.5 else "welding", "from": flat((middle[0], middle[1], lo[2])), "to": flat(to), "thick": n["thick"] / 1000.0}
+        for x in ("verts", "tris"):
+            a[x] = []
+    elif kind == "Frost":
+        a |= {"what": "frost", "count": int(n["crystals"]), "size": 1024, "verts": [], "tris": []}
+    return a
+
+
+# ── What comes back ──────────────────────────────────────────────────────────
+
+def others(o):
+    return [x for x in bpy.context.view_layer.objects if x.type == "MESH" and x != o and MADE not in x and not kept(x) and x.visible_get() and x.data.polygons]
+
+
+def floor_under(o, lo, hi, size):
+    """How high the ground is: the top of the highest thing below that is clearly wider than it. A ball below is none."""
+    deps, under = bpy.context.evaluated_depsgraph_get(), []
+    for x in others(o):
+        c, _ = world_mesh(x, deps)
+        if not len(c):
+            continue
+        a, b = c.min(0), c.max(0)
+        if wider(a, b, lo, hi, size) and b[2] <= lo[2] + 1e-3:
+            under.append(float(b[2]))
+    return max(under) if under else float(lo[2]) - 2.0 * size
+
+
+def folder_for(o):
+    """Where long results live: beside the file, or among Blender's temporary ones while there is no file."""
+    base = bpy.path.abspath("//bloodblender") if bpy.data.filepath else os.path.join(bpy.app.tempdir or tempfile.gettempdir(), "bloodblender")
+    path = os.path.join(base, re.sub(r"[^\w.-]+", "_", o.name))
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def in_file(path):
+    return bpy.path.relpath(path) if bpy.data.filepath else path
+
+
+def pc2(path, frames, first):
+    n, k, _ = frames.shape
+    with open(path, "wb") as f:
+        f.write(struct.pack("<12siiffi", b"POINTCACHE2\0", 1, k, float(first), 1.0, n))
+        f.write(frames.astype("<f4").tobytes())
+
+
+def settle(to):
+    """Before a file is saved: what was cached among Blender's temporary files, which it clears, goes beside the file."""
+    base = os.path.join(bpy.app.tempdir or tempfile.gettempdir(), "bloodblender")
+    home = os.path.join(os.path.dirname(to), "bloodblender")
+    for o in bpy.data.objects:
+        k = kept(o)
+        if not k:
+            continue
+        for x in (bpy.data.objects.get(n) for n in k["objects"]):
+            for m in x.modifiers if x else ():
+                if m.type == "FLUID" and m.fluid_type == "DOMAIN" and os.path.normcase(m.domain_settings.cache_directory).startswith(os.path.normcase(base)):
+                    m.domain_settings.cache_directory = "//bloodblender/" + os.path.relpath(m.domain_settings.cache_directory, base).replace("\\", "/")
+        if not any(os.path.normcase(f).startswith(os.path.normcase(base)) for f in k["files"]):
+            continue
+        moved = {}
+        for f in k["files"]:
+            new = os.path.join(home, os.path.relpath(f, base))
+            if os.path.isdir(f):
+                shutil.copytree(f, new, dirs_exist_ok=True)
+            elif os.path.exists(f):
+                os.makedirs(os.path.dirname(new), exist_ok=True)
+                shutil.copy(f, new)
+            moved[os.path.normcase(f)] = new
+        for x in [o, *(bpy.data.objects.get(n) for n in k["objects"])]:
+            for m in x.modifiers if x else ():
+                if m.type == "MESH_CACHE" and os.path.normcase(m.filepath) in moved:
+                    m.filepath = moved[os.path.normcase(m.filepath)]
+            if x and x.type == "VOLUME" and os.path.normcase(os.path.dirname(x.data.filepath)) in moved:
+                x.data.filepath = os.path.join(moved[os.path.normcase(os.path.dirname(x.data.filepath))], os.path.basename(x.data.filepath))
+        # No path of this computer stays in the file.
+        o[KEPT] = json.dumps(k | {"files": ["//bloodblender/" + os.path.relpath(f, home).replace("\\", "/") for f in moved.values()]})
+
+
+def cached(o, path, first):
+    m = o.modifiers.new("BloodBlender", "MESH_CACHE")
+    m.cache_format, m.filepath, m.frame_start = "PC2", in_file(path), first
+    return m
+
+
+def new_object(scene, o, name, data, k):
+    x = bpy.data.objects.new(f"{o.name} {name}", data)
+    x[MADE] = o.name
+    (o.users_collection[0] if o.users_collection else scene.collection).objects.link(x)
+    k["objects"].append(x.name)
+    return x
+
+
+def hide(o, k):
+    k["shown"] = [o.hide_viewport, o.hide_render]
+    o.hide_viewport = o.hide_render = True
+
+
+def tree(name, build, kind="GeometryNodeTree"):
+    t = bpy.data.node_groups.get(name)
+    if t is None:
+        t = bpy.data.node_groups.new(name, kind)
+        build(t)
+    return t
+
+
+def socket(t, name, kind, value=None, low=None, high=None, out=False):
+    s = t.interface.new_socket(name, in_out="OUTPUT" if out else "INPUT", socket_type=kind)
+    if value is not None:
+        s.default_value = value
+    if low is not None:
+        s.min_value, s.max_value = low, high
+    return s
+
+
+def chain(t, *steps):
+    """Nodes in a row: each a type, what its first link goes to, and its other inputs by name."""
+    last, x = None, 0
+    for kind, into, given in steps:
+        n = t.nodes.new(kind)
+        n.location = (x, 0)
+        x += 220
+        for a, v in given.items():
+            if a.startswith("."):
+                setattr(n, a[1:], v)
+            elif isinstance(v, bpy.types.NodeSocket):
+                t.links.new(v, n.inputs[a])
+            else:
+                n.inputs[a].default_value = v
+        if last is not None:
+            t.links.new(last, n.inputs[into])
+        last = next((s for s in n.outputs if s.enabled), None)
+    return last
+
+
+def grains(t):
+    """Each point as a little pebble."""
+    socket(t, "Geometry", "NodeSocketGeometry", out=True)
+    socket(t, "Geometry", "NodeSocketGeometry")
+    socket(t, "Grain size", "NodeSocketFloat", 0.01, 0.0001, 10.0)
+    socket(t, "Material", "NodeSocketMaterial")
+    start = t.nodes.new("NodeGroupInput")
+    start.location = (-300, 0)
+    pebble = t.nodes.new("GeometryNodeMeshIcoSphere")
+    pebble.location = (0, -250)
+    pebble.inputs["Subdivisions"].default_value = 1
+    t.links.new(start.outputs["Grain size"], pebble.inputs["Radius"])
+    size = t.nodes.new("FunctionNodeRandomValue")
+    size.location = (0, -450)
+    size.data_type = "FLOAT_VECTOR"
+    size.inputs["Min"].default_value, size.inputs["Max"].default_value = (0.7, 0.7, 0.7), (1.2, 1.2, 1.2)
+    end = chain(t, ("GeometryNodeMeshToPoints", 0, {}), ("GeometryNodeInstanceOnPoints", "Points", {"Instance": pebble.outputs["Mesh"], "Scale": size.outputs[0]}), ("GeometryNodeRealizeInstances", 0, {}), ("GeometryNodeSetMaterial", "Geometry", {"Material": start.outputs["Material"]}))
+    t.links.new(start.outputs["Geometry"], next(n for n in t.nodes if n.type == "MESH_TO_POINTS").inputs[0])
+    out = t.nodes.new("NodeGroupOutput")
+    out.location = (900, 0)
+    t.links.new(end, out.inputs[0])
+
+
+def skin(t):
+    """One smooth surface round all points."""
+    socket(t, "Geometry", "NodeSocketGeometry", out=True)
+    socket(t, "Geometry", "NodeSocketGeometry")
+    socket(t, "Grain size", "NodeSocketFloat", 0.02, 0.0001, 10.0)
+    socket(t, "Fineness", "NodeSocketFloat", 0.01, 0.0005, 10.0)
+    socket(t, "Smooth", "NodeSocketInt", 6, 0, 50)
+    socket(t, "Material", "NodeSocketMaterial")
+    start = t.nodes.new("NodeGroupInput")
+    start.location = (-300, 0)
+    # The steps of the solver's grid go, the shape stays.
+    where, blur = t.nodes.new("GeometryNodeInputPosition"), t.nodes.new("GeometryNodeBlurAttribute")
+    where.location, blur.location, blur.data_type = (200, -300), (400, -300), "FLOAT_VECTOR"
+    t.links.new(where.outputs[0], next(i for i in blur.inputs if i.enabled and i.name == "Value"))
+    t.links.new(start.outputs["Smooth"], blur.inputs["Iterations"])
+    end = chain(t, ("GeometryNodeMeshToPoints", 0, {}), ("GeometryNodePointsToVolume", "Points", {"Resolution Mode": "Size", "Voxel Size": start.outputs["Fineness"], "Radius": start.outputs["Grain size"], "Density": 1.0}),
+                ("GeometryNodeVolumeToMesh", "Volume", {"Threshold": 0.1}), ("GeometryNodeSetPosition", "Geometry", {"Position": blur.outputs[0]}), ("GeometryNodeSetShadeSmooth", 0, {}), ("GeometryNodeSetMaterial", "Geometry", {"Material": start.outputs["Material"]}))
+    t.links.new(start.outputs["Geometry"], next(n for n in t.nodes if n.type == "MESH_TO_POINTS").inputs[0])
+    out = t.nodes.new("NodeGroupOutput")
+    out.location = (1100, 0)
+    t.links.new(end, out.inputs[0])
+
+
+def strike(t):
+    """What of an arc has been reached yet."""
+    socket(t, "Geometry", "NodeSocketGeometry", out=True)
+    socket(t, "Geometry", "NodeSocketGeometry")
+    socket(t, "Reach", "NodeSocketFloat", 1.0, 0.0, 1.0)
+    start = t.nodes.new("NodeGroupInput")
+    start.location = (-300, 0)
+    late = t.nodes.new("GeometryNodeInputNamedAttribute")
+    late.location = (-300, -250)
+    late.inputs["Name"].default_value = "late"
+    more = t.nodes.new("FunctionNodeCompare")
+    more.location = (-80, -200)
+    t.links.new(late.outputs["Attribute"], more.inputs[0])
+    t.links.new(start.outputs["Reach"], more.inputs[1])
+    cut = t.nodes.new("GeometryNodeDeleteGeometry")
+    cut.location = (150, 0)
+    t.links.new(start.outputs["Geometry"], cut.inputs[0])
+    t.links.new(more.outputs[0], cut.inputs["Selection"])
+    out = t.nodes.new("NodeGroupOutput")
+    out.location = (400, 0)
+    t.links.new(cut.outputs[0], out.inputs[0])
+
+
+def feed(m, **values):
+    """Sets a nodes modifier's inputs by the names they show."""
+    for i in m.node_group.interface.items_tree:
+        if i.item_type == "SOCKET" and i.in_out == "INPUT" and i.name.replace(" ", "_").lower() in values:
+            v = values[i.name.replace(" ", "_").lower()]
+            try:
+                getattr(m.properties.inputs, i.identifier).value = v
+            except AttributeError:
+                m[i.identifier] = v
+
+
+def input_path(m, name):
+    i = next(i for i in m.node_group.interface.items_tree if i.item_type == "SOCKET" and i.in_out == "INPUT" and i.name == name)
+    return f'modifiers["{m.name}"].properties.inputs.{i.identifier}.value' if hasattr(m, "properties") else f'modifiers["{m.name}"]["{i.identifier}"]'
+
+
+def plain_material(name, color, rough, glow=0.0):
+    m = bpy.data.materials.get(name)
+    if m is None:
+        m = bpy.data.materials.new(name)
+        if m.node_tree is None:
+            m.use_nodes = True
+        p = next(n for n in m.node_tree.nodes if n.type == "BSDF_PRINCIPLED")
+        p.inputs["Base Color"].default_value, p.inputs["Roughness"].default_value = (*color, 1.0), rough
+        if glow:
+            p.inputs["Emission Color"].default_value, p.inputs["Emission Strength"].default_value = (*color, 1.0), glow
+    return m
+
+
+def own_material(o):
+    return next((s.material for s in o.material_slots if s.material), None)
+
+
+def take_jelly(scene, o, k, data):
+    n, count = np.frombuffer(data, "<u4", 2)
+    w = np.frombuffer(data, "<f4", offset=8).reshape(n, count, 3)
+    back = np.array(o.matrix_world.inverted(), np.float64)
+    path = os.path.join(folder_for(o), "jelly.pc2")
+    pc2(path, w @ back[:3, :3].T + back[:3, 3], scene.frame_start)
+    k["modifiers"].append(cached(o, path, scene.frame_start).name)
+    k["files"].append(in_file(path))
+
+
+LOOKS = {"Snow": ((0.92, 0.95, 1.0), 0.6), "Mud": ((0.14, 0.085, 0.048), 0.35), "Sand": ((0.76, 0.62, 0.40), 0.9)}
+
+
+def take_grains(scene, o, k, data):
+    kind = k["kind"]
+    n, count = np.frombuffer(data, "<u4", 2)
+    w = np.frombuffer(data, "<f4", offset=8).reshape(n, count, 3)
+    path = os.path.join(folder_for(o), kind.lower() + ".pc2")
+    # Its origin is where the other's is, so that it can be taken hold of there.
+    middle = o.matrix_world.translation.copy()
+    w = w - np.array(middle, np.float32)
+    pc2(path, w, scene.frame_start)
+    k["files"].append(in_file(path))
+    m = bpy.data.meshes.new(f"{o.name} {kind.lower()}")
+    m.vertices.add(int(count))
+    m.vertices.foreach_set("co", w[0].ravel())
+    m.update()
+    x = new_object(scene, o, kind.lower(), m, k)
+    x.location = middle
+    x.data.materials.append(own_material(o) or plain_material(kind, *LOOKS[kind]))
+    cached(x, path, scene.frame_start)
+    g = x.modifiers.new("Grains", "NODES")
+    gap = k["cell"] * 0.5
+    if kind == "Sand":
+        g.node_group = tree("BloodBlender grains", grains)
+        feed(g, grain_size=gap * 0.55, material=x.data.materials[0])
+    else:
+        g.node_group = tree("BloodBlender skin", skin)
+        feed(g, grain_size=gap * 0.95, fineness=gap * 0.5, material=x.data.materials[0])
+    hide(o, k)
+
+
+def take_dust(scene, o, k, data):
+    import openvdb
+    folder = os.path.join(folder_for(o), "dust")
+    shutil.rmtree(folder, ignore_errors=True)
+    os.makedirs(folder)
+    head, i = np.frombuffer(data, "<u4"), 1
+    f = head.view("<f4")
+    for j in range(int(head[0])):
+        nx, ny, nz = (int(v) for v in head[i:i + 3])
+        lo, cell = f[i + 3:i + 6], float(f[i + 6])
+        i += 7
+        d = f[i:i + nx * ny * nz].reshape(nz, ny, nx).transpose(2, 1, 0) if nx else np.zeros((1, 1, 1), "f4")
+        i += nx * ny * nz
+        g = openvdb.FloatGrid()
+        g.copyFromArray(np.ascontiguousarray(d), tolerance=1e-4)
+        g.name = "density"
+        cell = cell or k["cell"]
+        g.transform = openvdb.createLinearTransform([[cell, 0, 0, 0], [0, cell, 0, 0], [0, 0, cell, 0], [float(lo[0]) + cell / 2, float(lo[1]) + cell / 2, float(lo[2]) + cell / 2, 1]])
+        openvdb.write(os.path.join(folder, f"dust_{scene.frame_start + j:04d}.vdb"), grids=[g])
+    v = bpy.data.volumes.new(f"{o.name} dust")
+    v.filepath = in_file(os.path.join(folder, f"dust_{scene.frame_start:04d}.vdb"))
+    v.is_sequence, v.frame_duration, v.frame_start, v.frame_offset = True, int(head[0]), scene.frame_start, scene.frame_start - 1
+    x = new_object(scene, o, "dust", v, k)
+    m = bpy.data.materials.get("Dust")
+    if m is None:
+        m = bpy.data.materials.new("Dust")
+        if m.node_tree is None:
+            m.use_nodes = True
+        t = m.node_tree
+        t.nodes.clear()
+        a, b = t.nodes.new("ShaderNodeVolumePrincipled"), t.nodes.new("ShaderNodeOutputMaterial")
+        b.location.x = 300
+        a.inputs["Color"].default_value, a.inputs["Density"].default_value = (0.55, 0.48, 0.40, 1.0), 8.0
+        t.links.new(a.outputs[0], b.inputs["Volume"])
+    x.data.materials.append(m)
+    k["files"].append(in_file(folder))
+    hide(o, k)
+
+
+def take_pieces(scene, o, k, data):
+    u, f = np.frombuffer(data, "<u4"), np.frombuffer(data, "<f4")
+    i, made = 1, []
+    inside = plain_material("Broken inside", (0.55, 0.52, 0.48), 0.9)
+    group = bpy.data.collections.new(f"{o.name} pieces")
+    (o.users_collection[0] if o.users_collection else scene.collection).children.link(group)
+    k["collection"] = group.name
+    for j in range(int(u[0])):
+        middle, nv, nt = f[i:i + 3], int(u[i + 3]), int(u[i + 4])
+        i += 5
+        v = f[i:i + nv * 3].reshape(-1, 3)
+        i += nv * 3
+        t = u[i:i + nt * 3].reshape(-1, 3).astype(int)
+        i += nt * 3
+        new = u[i:i + nt]
+        i += nt
+        m = bpy.data.meshes.new(f"{o.name} piece")
+        m.from_pydata(v.tolist(), [], t.tolist())
+        m.materials.append(own_material(o))
+        m.materials.append(inside)
+        m.polygons.foreach_set("material_index", new.astype(np.int32))
+        m.update()
+        # Corners that came apart for the solver are one again, so that Blender sees a closed body.
+        import bmesh
+        b = bmesh.new()
+        b.from_mesh(m)
+        bmesh.ops.remove_doubles(b, verts=b.verts, dist=1e-6)
+        b.to_mesh(m)
+        b.free()
+        x = bpy.data.objects.new(f"{o.name} piece {j + 1}", m)
+        x.location, x[MADE] = middle.tolist(), o.name
+        group.objects.link(x)
+        k["objects"].append(x.name)
+        made.append(x)
+    pairs = [(int(u[p]), int(u[p + 1]), float(f[p + 2]), Vector(f[p + 3:p + 6].tolist())) for p in range(i + 1, i + 1 + int(u[i]) * 6, 6)]
+    hide(o, k)
+    bodies(scene, o, k, made)
+    if k["numbers"]["strength"] > 0:
+        glue(scene, o, k, group, made, pairs)
+
+
+def bodies(scene, o, k, made, friction=0.6, bounce=0.05, shape="CONVEX_HULL", mass=0.0):
+    """Things that fall, on whatever is solid here."""
+    window = bpy.context.window_manager.windows[0]
+    layer = bpy.context.view_layer
+    with bpy.context.temp_override(window=window):
+        layer.update()
+        was = [x for x in layer.objects if x.select_get()], layer.objects.active
+        k["world"] = scene.rigidbody_world is None
+        for x in layer.objects:
+            x.select_set(False)
+        for x in made:
+            x.select_set(True)
+        layer.objects.active = made[0]
+        bpy.ops.rigidbody.objects_add(type="ACTIVE")
+        for x in made:
+            r = x.rigid_body
+            r.collision_shape, r.mass, r.friction, r.restitution = shape, mass or max(volume(x.data) * 2400.0, 0.001), friction, bounce
+            r.use_margin, r.collision_margin = True, 0.0
+            # It holds still until it is touched or falls.
+            x.select_set(False)
+        ground = [x for x in others(o) if not x.rigid_body]
+        for x in ground:
+            x.select_set(True)
+            layer.objects.active = x
+        if ground:
+            bpy.ops.rigidbody.objects_add(type="PASSIVE")
+            for x in ground:
+                x.rigid_body.collision_shape, x.rigid_body.use_margin, x.rigid_body.collision_margin = "MESH", True, 0.0
+                # Blender multiplies the two that meet, so the ground leaves it to what falls.
+                x.rigid_body.friction = x.rigid_body.restitution = 1.0
+                x.rigid_body.kinematic = bool(x.animation_data or x.parent or x.constraints)
+                x.select_set(False)
+            k["ground"] = [x.name for x in ground]
+        w = scene.rigidbody_world
+        w.substeps_per_frame, w.solver_iterations = max(w.substeps_per_frame, 16), max(w.solver_iterations, 30)
+        w.point_cache.frame_start, w.point_cache.frame_end = scene.frame_start, scene.frame_end
+        for x in was[0]:
+            if not x.hide_viewport:
+                x.select_set(True)
+        layer.objects.active = o if was[1] == o else was[1]
+
+
+def volume(m):
+    m.calc_loop_triangles()
+    return abs(sum(m.vertices[a].co.dot(m.vertices[b].co.cross(m.vertices[c].co)) for a, b, c in (t.vertices for t in m.loop_triangles))) / 6.0
+
+
+def glue(scene, o, k, group, made, pairs):
+    """Every two pieces that touch hold on to each other, until a knock is stronger than their shared face."""
+    window, layer = bpy.context.window_manager.windows[0], bpy.context.view_layer
+    held = []
+    for a, b, area, middle in pairs:
+        e = bpy.data.objects.new(f"{o.name} hold", None)
+        e.empty_display_size, e.location, e[MADE], e.hide_render = 0.02, middle, o.name, True
+        group.objects.link(e)
+        held.append((e, a, b, area))
+        k["objects"].append(e.name)
+    with bpy.context.temp_override(window=window):
+        layer.update()
+        was = layer.objects.active
+        for e, a, b, area in held:
+            layer.objects.active = e
+            bpy.ops.rigidbody.constraint_add(type="FIXED")
+            c = e.rigid_body_constraint
+            c.object1, c.object2, c.disable_collisions = made[a], made[b], True
+            c.use_breaking, c.breaking_threshold = True, k["numbers"]["strength"] * area
+            e.hide_viewport = False
+            e.select_set(False)
+        layer.objects.active = was
+
+
+def take_arc(scene, o, k, data):
+    u, f = np.frombuffer(data, "<u4"), np.frombuffer(data, "<f4")
+    nv, nt = int(u[0]), int(u[1])
+    v, t, more = f[2:2 + nv * 3].reshape(-1, 3), u[2 + nv * 3:2 + nv * 3 + nt * 3].reshape(-1, 3), f[2 + nv * 3 + nt * 3:].reshape(-1, 2)
+    middle = o.matrix_world.translation.copy()
+    v = v - np.array(middle, np.float32)
+    m = bpy.data.meshes.new(f"{o.name} lightning")
+    m.from_pydata(v.tolist(), [], t.astype(int).tolist())
+    for i, name in enumerate(("bright", "late")):
+        m.attributes.new(name, "FLOAT", "POINT").data.foreach_set("value", more[:, i].astype(np.float32))
+    m.shade_smooth()
+    x = new_object(scene, o, "lightning", m, k)
+    x.location = middle
+    glow = plain_material(f"{o.name} lightning", (0.62, 0.76, 1.0), 0.5, 60.0)
+    k["materials"] = [glow.name]
+    x.data.materials.append(glow)
+    g = x.modifiers.new("Strike", "NODES")
+    g.node_group = tree("BloodBlender strike", strike)
+    # It reaches across in a tenth of a second, flashes, and dies away over the next third.
+    rate, now = scene.render.fps / scene.render.fps_base, scene.frame_current
+    path = input_path(g, "Reach")
+    for s, value in ((0.0, 0.0), (0.1, 1.0)):
+        feed(g, reach=value)
+        x.keyframe_insert(path, frame=now + s * rate)
+    shine = next(n for n in glow.node_tree.nodes if n.type == "BSDF_PRINCIPLED").inputs["Emission Strength"]
+    for s, value in ((0.0, 8.0), (0.09, 8.0), (0.1, 80.0), (0.16, 25.0), (0.2, 60.0), (0.28, 12.0), (0.45, 0.0)):
+        shine.default_value = value
+        shine.keyframe_insert("default_value", frame=now + s * rate)
+    for f_, off in ((now - 1, True), (now, False), (now + 0.45 * rate, True)):
+        for p in ("hide_viewport", "hide_render"):
+            setattr(x, p, off)
+            x.keyframe_insert(p, frame=f_)
+
+
+def frost(t):
+    """The shader as it was, with ice over it. `Freeze` grows it."""
+    socket(t, "Shader", "NodeSocketShader", out=True)
+    socket(t, "Shader", "NodeSocketShader")
+    socket(t, "Freeze", "NodeSocketFloat", 1.0, 0.0, 1.0)
+    socket(t, "When and how thick", "NodeSocketColor")
+    a = t.nodes.new("NodeGroupInput")
+    a.location = (-700, 0)
+    parts = t.nodes.new("ShaderNodeSeparateColor")
+    parts.location = (-480, -150)
+    t.links.new(a.outputs["When and how thick"], parts.inputs[0])
+    soft = t.nodes.new("ShaderNodeMapRange")
+    soft.location = (-250, 0)
+    soft.interpolation_type = "SMOOTHSTEP"
+    since = t.nodes.new("ShaderNodeMath")
+    since.location = (-450, 100)
+    since.operation = "SUBTRACT"
+    t.links.new(a.outputs["Freeze"], since.inputs[0])
+    t.links.new(parts.outputs[0], since.inputs[1])
+    t.links.new(since.outputs[0], soft.inputs["Value"])
+    soft.inputs["From Max"].default_value = 0.06
+    there = t.nodes.new("ShaderNodeMath")
+    there.location = (-50, 0)
+    there.operation = "MULTIPLY"
+    t.links.new(soft.outputs["Result"], there.inputs[0])
+    t.links.new(parts.outputs[1], there.inputs[1])
+    bump = t.nodes.new("ShaderNodeBump")
+    bump.location = (-50, -250)
+    bump.inputs["Strength"].default_value, bump.inputs["Distance"].default_value = 0.6, 0.002
+    t.links.new(parts.outputs[2], bump.inputs["Height"])
+    ice = t.nodes.new("ShaderNodeBsdfPrincipled")
+    ice.location = (150, -200)
+    ice.inputs["Base Color"].default_value, ice.inputs["Roughness"].default_value = (0.86, 0.93, 1.0, 1.0), 0.58
+    t.links.new(bump.outputs[0], ice.inputs["Normal"])
+    mix = t.nodes.new("ShaderNodeMixShader")
+    mix.location = (450, 0)
+    t.links.new(there.outputs[0], mix.inputs[0])
+    t.links.new(a.outputs["Shader"], mix.inputs[1])
+    t.links.new(ice.outputs[0], mix.inputs[2])
+    end = t.nodes.new("NodeGroupOutput")
+    end.location = (650, 0)
+    t.links.new(mix.outputs[0], end.inputs[0])
+
+
+def take_frost(scene, o, k, data):
+    w, h = (int(x) for x in np.frombuffer(data, "<u4", 2))
+    a = np.frombuffer(data, "<f4", offset=8).reshape(h, w, 3)
+    picture = bpy.data.images.new(f"{o.name} frost", w, h, float_buffer=False, is_data=True)
+    px = np.ones((h, w, 4), np.float32)
+    px[..., :3] = a[::-1]
+    picture.pixels.foreach_set(np.clip(px, 0, 1).ravel())
+    picture.pack()
+    m = own_material(o)
+    if m is None:
+        m = bpy.data.materials.new(o.name)
+        if m.node_tree is None:
+            m.use_nodes = True
+        o.data.materials.append(m)
+        k["materials"] = [m.name]
+    elif m.users > 1:
+        # Only this object freezes.
+        k["was"] = m.name
+        m = m.copy()
+        next(s for s in o.material_slots if s.material).material = m
+        k["materials"] = [m.name]
+    t = m.node_tree
+    end = next(n for n in t.nodes if n.type == "OUTPUT_MATERIAL" and n.is_active_output)
+    if not end.inputs["Surface"].is_linked:
+        raise NoSim(f"The material of {o.name} has no surface.")
+    source = end.inputs["Surface"].links[0].from_socket
+    ice, shot = t.nodes.new("ShaderNodeGroup"), t.nodes.new("ShaderNodeTexImage")
+    ice.node_tree, ice.name, ice.label = tree("BloodBlender frost", frost, "ShaderNodeTree"), "BloodBlender frost", "Frost"
+    ice.location, shot.location = (end.location.x - 200, end.location.y), (end.location.x - 500, end.location.y - 250)
+    shot.image, shot.name = picture, "BloodBlender frost picture"
+    if not o.data.uv_layers:
+        at = t.nodes.new("ShaderNodeTexCoord")
+        at.name, at.location = "BloodBlender frost place", (shot.location.x - 200, shot.location.y)
+        shot.projection, shot.projection_blend = "BOX", 0.2
+        t.links.new(at.outputs["Generated"], shot.inputs["Vector"])
+    t.links.new(source, ice.inputs["Shader"])
+    t.links.new(shot.outputs["Color"], ice.inputs["When and how thick"])
+    t.links.new(ice.outputs[0], end.inputs["Surface"])
+    rate, now = scene.render.fps / scene.render.fps_base, scene.frame_current
+    for f, v in ((now, 0.0), (now + k["numbers"]["seconds"] * rate, 1.0)):
+        ice.inputs["Freeze"].default_value = v
+        ice.inputs["Freeze"].keyframe_insert("default_value", frame=f)
+    k["frost"] = m.name
+
+
+TAKE = {"Jelly": take_jelly, "Snow": take_grains, "Mud": take_grains, "Sand": take_grains, "Dust": take_dust, "Shatter": take_pieces, "Lightning": take_arc, "Frost": take_frost}
+
+
+# ── Blender's own, set up ────────────────────────────────────────────────────
+
+def finer(o, k, pieces):
+    """Enough corners to bend, without touching the mesh itself."""
+    e = o.evaluated_get(bpy.context.evaluated_depsgraph_get()).data
+    size = max(o.dimensions)
+    longest = max(((o.matrix_world @ e.vertices[a].co - o.matrix_world @ e.vertices[b].co).length for a, b in (x.vertices for x in e.edges)), default=0.0)
+    steps = min(max(math.ceil(math.log2(max(longest * pieces / size, 1.0))), 0), 6)
+    # Four times as many faces each time. Past some thousands Blender crawls.
+    while steps and len(e.polygons) * 4 ** steps > 5000:
+        steps -= 1
+    if steps:
+        m = o.modifiers.new("BloodBlender finer", "SUBSURF")
+        m.subdivision_type, m.levels, m.render_levels = "SIMPLE", steps, steps
+        k["modifiers"].append(m.name)
+        bpy.context.view_layer.update()
+    return o.evaluated_get(bpy.context.evaluated_depsgraph_get()).data
+
+
+def cloth(scene, o, k, n):
+    # Folds are round. A mesh that was shaded flat is again, once it is no cloth.
+    if any(not p.use_smooth for p in o.data.polygons):
+        k["flat"] = [p.index for p in o.data.polygons if not p.use_smooth]
+        o.data.shade_smooth()
+    e = finer(o, k, 40)
+    area = sum(p.area for p in e.polygons) * abs(o.matrix_world.determinant()) ** (2 / 3)
+    spacing2 = area / max(len(e.vertices), 1)
+    if n["hang"] >= 0.5:
+        co = [o.matrix_world @ v.co for v in o.data.vertices]
+        top, high = max(c.z for c in co), max(max(c.z for c in co) - min(c.z for c in co), 1e-6)
+        g = o.vertex_groups.new(name="BloodBlender held")
+        g.add([i for i, c in enumerate(co) if c.z > top - high * 0.01], 1.0, "REPLACE")
+        k["group"] = g.name
+    held = next((g for g in (k.get("group"), "Pins", "Pin") if g and g in o.vertex_groups), "")
+    m = o.modifiers.new("Cloth", "CLOTH")
+    k["modifiers"].append(m.name)
+    c, q = m.settings, m.collision_settings
+    m.point_cache.frame_start, m.point_cache.frame_end = scene.frame_start, scene.frame_end
+    # Measured beside Bloodshot's cotton, silk and denim: 2, 4 and 5 cm apart on a sheet of a metre.
+    heavy = n["weight"] / 1000.0
+    c.quality, c.mass, c.air_damping = 10, 0.05, min(0.093 / heavy, 10.0)
+    c.tension_stiffness = c.compression_stiffness = 100.0
+    c.shear_stiffness, c.bending_stiffness, c.bending_model = 1.0, n["bend"], "ANGULAR"
+    c.tension_damping = c.compression_damping = c.shear_damping = 5.0
+    c.bending_damping = 0.5
+    c.vertex_group_mass = held
+    q.use_collision, q.distance_min, q.collision_quality, q.use_self_collision, q.self_distance_min = True, 0.002, 4, True, 0.002
+    k["collide"] = []
+    for x in others(o):
+        if not any(m.type == "COLLISION" for m in x.modifiers):
+            x.modifiers.new("BloodBlender solid", "COLLISION")
+            x.collision.thickness_outer, x.collision.cloth_friction, x.collision.damping = 0.001, 5.0, 0.0
+            k["collide"].append(x.name)
+    if n["wind"] > 0:
+        w = new_object(scene, o, "wind", None, k)
+        w.empty_display_type, w.location, w.rotation_euler = "SINGLE_ARROW", (o.matrix_world.translation.x - max(o.dimensions) * 1.5, *o.matrix_world.translation[1:]), (0.0, math.pi / 2, 0.0)
+        with bpy.context.temp_override(window=bpy.context.window_manager.windows[0], object=w, active_object=w, selected_objects=[w]):
+            bpy.ops.object.forcefield_toggle()
+        # Beside Bloodshot at 6 m/s: a corner of cotton every 2.5 cm gets 450 times the speed squared.
+        w.field.type, w.field.strength, w.field.flow = "WIND", 450.0 * n["wind"] ** 2 * (0.081 / heavy) * (spacing2 / 0.000625), 0.0
+        w.field.noise = 0.0
+
+
+def falls(scene, o, k, n):
+    co, _ = world_mesh(o, bpy.context.evaluated_depsgraph_get())
+    r = np.linalg.norm(co - (co.min(0) + co.max(0)) / 2, axis=1)
+    ball = len(co) > 20 and np.std(r) < 0.02 * r.max()
+    if o.rigid_body:
+        raise NoSim(f"{o.name} is a rigid body already. Its settings are in Blender's Physics tab.")
+    bodies(scene, o, k, [o], friction=0.85 if k["kind"] == "Rubber" else 0.6, bounce=n["bounce"], shape="SPHERE" if ball else "CONVEX_HULL", mass=n["weight"])
+    k["body"] = True
+
+
+def room(scene, o, k, gas):
+    """A box of air around it for Blender's fluid."""
+    co, _ = world_mesh(o, bpy.context.evaluated_depsgraph_get())
+    lo, hi = co.min(0), co.max(0)
+    size = float((hi - lo).max())
+    deps = bpy.context.evaluated_depsgraph_get()
+    floor = floor_under(o, lo, hi, size)
+    if gas:
+        lo, hi = lo - (size, size, size * 0.3), hi + (size, size, size * 4)
+    else:
+        side = size * 1.2 + min(max(float(lo[2]) - floor, 0.0), 3 * size) * 0.8
+        lo, hi = np.array((lo[0] - side, lo[1] - side, floor)), hi + (side, side, size * 0.3)
+    m = bpy.data.meshes.new(f"{o.name} {k['kind'].lower()}")
+    half = (hi - lo) / 2
+    m.from_pydata([(a * half[0], b * half[1], c * half[2]) for a in (-1, 1) for b in (-1, 1) for c in (-1, 1)], [], [(0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1), (2, 3, 7, 6), (0, 2, 6, 4), (1, 5, 7, 3)])
+    x = new_object(scene, o, k["kind"].lower(), m, k)
+    x.location = ((lo + hi) / 2).tolist()
+    bpy.context.view_layer.update()
+    f = x.modifiers.new("Fluid", "FLUID")
+    f.fluid_type = "DOMAIN"
+    d = f.domain_settings
+    d.domain_type, d.resolution_max = "GAS" if gas else "LIQUID", int(min(max((hi - lo).max() / size * k["numbers"]["detail"], 24), 192))
+    d.cache_directory = in_file(os.path.join(folder_for(o), k["kind"].lower()))
+    d.cache_type, d.cache_frame_start, d.cache_frame_end = "REPLAY", scene.frame_start, scene.frame_end
+    # What else stands in it is in its way.
+    k["effect"] = []
+    for y in others(o):
+        c, _ = world_mesh(y, deps)
+        if y == x or y.name in k["objects"] or np.ptp(c[:, 2]) < 1e-4 or (c.min(0) > hi).any() or (c.max(0) < lo).any() or c[:, 2].max() <= lo[2] + 1e-3 or any(m.type == "FLUID" for m in y.modifiers):
+            continue
+        e = y.modifiers.new("BloodBlender solid", "FLUID")
+        e.fluid_type = "EFFECTOR"
+        k["effect"].append(y.name)
+    f = o.modifiers.new("Fluid", "FLUID")
+    f.fluid_type = "FLOW"
+    k["modifiers"].append(f.name)
+    return x, d, f.flow_settings
+
+
+def liquid(scene, o, k, n):
+    x, d, f = room(scene, o, k, False)
+    f.flow_type, f.flow_behavior = "LIQUID", "GEOMETRY"
+    d.use_mesh, d.use_collision_border_top, d.use_fractions = True, False, False
+    # Measured beside Bloodshot: water 3.4 cm and honey 2.8 cm apart in a tank of a metre.
+    if n["thick"] > 0:
+        d.simulation_method, d.use_viscosity, d.viscosity_value = "APIC", True, n["thick"] * 0.01
+        d.timesteps_min, d.timesteps_max = 1, 8
+    else:
+        d.simulation_method, d.flip_ratio, d.timesteps_min, d.timesteps_max = "FLIP", 0.7, 1, 8
+    d.particle_randomness, d.particle_radius = 0.1, 1.0
+    honey = k["kind"] == "Honey"
+    m = plain_material(k["kind"], (0.95, 0.55, 0.08) if honey else (0.9, 0.97, 1.0), 0.05)
+    p = next(q for q in m.node_tree.nodes if q.type == "BSDF_PRINCIPLED")
+    p.inputs["Transmission Weight"].default_value, p.inputs["IOR"].default_value = (0.45, 1.49) if honey else (1.0, 1.33)
+    x.data.materials.append(m)
+    for q in x.data.polygons:
+        q.use_smooth = True
+    hide_later(o, k)
+
+
+def hide_later(o, k):
+    """Blender's fluid still needs it in the scene, so it is only out of sight."""
+    k["seen"] = [o.display_type, o.hide_render]
+    o.display_type, o.hide_render = "WIRE", True
+
+
+def gas(scene, o, k, n):
+    fire = k["kind"] == "Fire"
+    x, d, f = room(scene, o, k, True)
+    f.flow_type, f.flow_behavior = "FIRE" if fire else "SMOKE", "INFLOW"
+    f.fuel_amount, f.density, f.temperature = n["strength"], n["strength"], 1.0
+    d.vorticity, d.use_noise = 0.1, False
+    if fire:
+        d.burning_rate, d.flame_smoke, d.flame_vorticity = 0.75, 0.6, 0.5
+    else:
+        d.use_dissolve_smoke, d.dissolve_speed = True, 60
+    m = bpy.data.materials.get(k["kind"])
+    if m is None:
+        m = bpy.data.materials.new(k["kind"])
+        if m.node_tree is None:
+            m.use_nodes = True
+        t = m.node_tree
+        t.nodes.clear()
+        a, b = t.nodes.new("ShaderNodeVolumePrincipled"), t.nodes.new("ShaderNodeOutputMaterial")
+        b.location.x = 300
+        a.inputs["Color"].default_value, a.inputs["Density"].default_value = (0.2, 0.2, 0.2, 1.0) if fire else (0.6, 0.6, 0.6, 1.0), 6.0
+        if fire:
+            # The hotter it is the whiter it burns, and it lights what is round it.
+            hot, ramp, much = t.nodes.new("ShaderNodeAttribute"), t.nodes.new("ShaderNodeValToRGB"), t.nodes.new("ShaderNodeMath")
+            hot.attribute_name, much.operation = "flame", "MULTIPLY"
+            hot.location, ramp.location, much.location = (-700, 0), (-450, 100), (-450, -200)
+            e = ramp.color_ramp.elements
+            e[0].position, e[0].color = 0.05, (0.5, 0.02, 0.0, 1.0)
+            e[1].position, e[1].color = 0.9, (1.0, 0.75, 0.3, 1.0)
+            e.new(0.4).color = (1.0, 0.22, 0.02, 1.0)
+            much.inputs[1].default_value = 15.0
+            t.links.new(hot.outputs["Fac"], ramp.inputs[0])
+            t.links.new(hot.outputs["Fac"], much.inputs[0])
+            t.links.new(ramp.outputs[0], a.inputs["Emission Color"])
+            t.links.new(much.outputs[0], a.inputs["Emission Strength"])
+        t.links.new(a.outputs[0], b.inputs["Volume"])
+    x.data.materials.append(m)
+
+
+def ocean(scene, o, k, n):
+    m = o.modifiers.new("Ocean", "OCEAN")
+    k["modifiers"].append(m.name)
+    # Measured beside Bloodshot: waves of 2.10 against 2.08 m at 10 m/s.
+    m.geometry_mode, m.spectrum, m.spatial_size, m.size = "GENERATE", "PHILLIPS", int(n["across"]), 1.0
+    m.viewport_resolution = m.resolution = 12
+    m.wind_velocity, m.wave_scale, m.wave_scale_min, m.choppiness, m.depth, m.damping, m.wave_alignment = n["wind"], 1.31 * n["height"], 0.01, 1.0, 200.0, 0.5, 0.0
+    rate = scene.render.fps / scene.render.fps_base
+    for f in (scene.frame_start, scene.frame_end):
+        m.time = (f - scene.frame_start) / rate
+        m.keyframe_insert("time", frame=f)
+    from . import ai
+    for c in ai.curves_of(o):
+        if c.data_path.endswith(".time"):
+            c.extrapolation = "LINEAR"
+            for p in c.keyframe_points:
+                p.interpolation = "LINEAR"
+
+
+def hair(scene, o, k, n):
+    path = os.path.join(bpy.utils.system_resource("DATAFILES"), "assets", "nodes", "geometry_nodes_dynamics_assets.blend")
+    if "Hair Dynamics" not in bpy.data.node_groups:
+        if not os.path.exists(path):
+            raise NoSim("Hair needs Blender 5.3 or later, which brings the nodes for it.")
+        with bpy.data.libraries.load(path, link=False) as (a, b):
+            b.node_groups = ["Hair Dynamics"]
+    o.data.calc_loop_triangles()
+    if not o.data.uv_layers:
+        k["uv"] = o.data.uv_layers.new(name="BloodBlender hair").name
+        # Each face has a corner of the picture to itself, so that a hair's root has one place only.
+        side = math.ceil(math.sqrt(len(o.data.polygons)))
+        for i, p in enumerate(o.data.polygons):
+            for j, l in enumerate(p.loop_indices):
+                a = 2 * math.pi * j / len(p.loop_indices)
+                o.data.uv_layers[k["uv"]].data[l].uv = ((i % side + 0.5 + 0.4 * math.cos(a)) / side, (i // side + 0.5 + 0.4 * math.sin(a)) / side)
+    uv = o.data.uv_layers.active
+    tris = o.data.loop_triangles
+    dice = np.random.default_rng(1)
+    areas = np.array([t.area for t in tris])
+    points, roots = 12, []
+    size = abs(o.matrix_world.determinant()) ** (1 / 3)
+    each = n["length"] / 100.0 / size / (points - 1)
+    where = []
+    for i in dice.choice(len(tris), int(n["count"]), p=areas / areas.sum()):
+        a, b = dice.random(2)
+        if a + b > 1:
+            a, b = 1 - a, 1 - b
+        w = (1 - a - b, a, b)
+        t = tris[i]
+        p = sum((o.data.vertices[v].co * x for v, x in zip(t.vertices, w)), Vector())
+        roots.append(tuple(sum((uv.data[l].uv * x for l, x in zip(t.loops, w)), Vector((0, 0)))))
+        where += [p + t.normal * each * j for j in range(points)]
+    d = bpy.data.hair_curves.new(f"{o.name} hair")
+    d.add_curves([points] * int(n["count"]))
+    d.attributes["position"].data.foreach_set("vector", np.array(where, np.float32).ravel())
+    k["rest"] = o.add_rest_position_attribute
+    o.add_rest_position_attribute = True
+    d.surface, d.surface_uv_map = o, uv.name
+    d.attributes.new("surface_uv_coordinate", "FLOAT2", "CURVE").data.foreach_set("vector", np.array(roots, np.float32).ravel())
+    x = new_object(scene, o, "hair", d, k)
+    x.parent = o
+    x.data.materials.append(plain_material("Hair", (0.12, 0.06, 0.03), 0.4))
+    m = x.modifiers.new("Hair", "NODES")
+    m.node_group = bpy.data.node_groups["Hair Dynamics"]
+    # Measured beside Bloodshot: 0.8 cm apart on a strand of 40 cm.
+    feed(m, mode="Physics (Experimental)", bendiness=n["stiff"], root_bendiness=0.1, linear=1.0, angular=1.0, substeps=80 if n["count"] <= 100 else 20, constraint_steps=40 if n["count"] <= 100 else 10, mass=0.0004)
+
+
+NATIVE = {"Cotton": cloth, "Silk": cloth, "Denim": cloth, "Rubber": falls, "Stone": falls, "Water": liquid, "Honey": liquid, "Sea": ocean, "Fire": gas, "Smoke": gas, "Hair": hair}
+
+
+# ── Making, waiting and taking off ───────────────────────────────────────────
+
+class Work:
+    """One order at the program. Blender goes on while it works."""
+
+    def __init__(self, scene, o, kind, n):
+        self.scene, self.name, self.kind, self.numbers = scene.name, o.name, kind, n
+        self.folder = tempfile.mkdtemp(prefix="bloodblender-")
+        self.since = time.monotonic()
+        a = order(scene, o, kind, n)
+        self.cell = a.get("cell", 0.0)
+        self.out = os.path.join(self.folder, "out.bin")
+        ask = os.path.join(self.folder, "order.json")
+        with open(ask, "w", encoding="utf-8") as f:
+            json.dump(a, f)
+        self.words = open(os.path.join(self.folder, "words.txt"), "w+", encoding="utf-8")
+        try:
+            self.process = subprocess.Popen([PROGRAM, "--solve", ask, self.out], stdout=self.words, stderr=self.words, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0))
+        except OSError as e:
+            self.close()
+            raise NoSim(f"The program could not be started: {e}") from None
+
+    def close(self):
+        if getattr(self, "process", None) and self.process.poll() is None:
+            self.process.kill()
+            self.process.wait()
+        self.words.close()
+        shutil.rmtree(self.folder, ignore_errors=True)
+
+    def take(self):
+        """Puts the result into the scene."""
+        self.words.seek(0)
+        why = self.words.read().strip()
+        scene, o = bpy.data.scenes.get(self.scene), bpy.data.objects.get(self.name)
+        if self.process.returncode or not os.path.exists(self.out):
+            raise NoSim(why or f"{self.kind} did not come out right.")
+        if scene is None or o is None:
+            raise NoSim(f"{self.name} is gone.")
+        with open(self.out, "rb") as f:
+            data = f.read()
+        put(scene, o, self.kind, self.numbers, lambda k: TAKE[self.kind](scene, o, k, data), self.cell)
+
+
+work = None
+
+
+def put(scene, o, kind, n, build, cell=0.0):
+    """Takes off what was there and builds the new one, all of it or nothing."""
+    take_off(scene, o)
+    k = {"kind": kind, "numbers": n, "cell": cell, "objects": [], "modifiers": [], "files": []}
+    try:
+        build(k)
+    except Exception:
+        o[KEPT] = json.dumps(k)
+        take_off(scene, o)
+        raise
+    o[KEPT] = json.dumps(k)
+    # What is hidden cannot be selected, so its result is instead.
+    x = bpy.data.objects.get(k["objects"][0]) if k["objects"] else None
+    layer = bpy.context.view_layer
+    if x and o.hide_viewport and layer.objects.active in (o, None):
+        layer.update()
+        x.select_set(True)
+        layer.objects.active = x
+
+
+def origin(o):
+    """What a result was made from, or the thing itself."""
+    return bpy.data.objects.get(o[MADE], o) if o and MADE in o else o
+
+
+def make(scene, o, kind, **given):
+    """Sets one up. The answer is whether it is there already; if not, `step` puts it into the scene once it is worked out."""
+    global work
+    o = origin(o)
+    if o is None or o.type != "MESH":
+        raise NoSim("Select a mesh first.")
+    if MADE in o:
+        raise NoSim(f"{o.name} was made by a simulation, and what it was made from is gone.")
+    n = numbers(kind, given)
+    if work:
+        work.close()
+        work = None
+    if kind in NATIVE:
+        put(scene, o, kind, n, lambda k: NATIVE[kind](scene, o, k, n))
+        return True
+    was = suspend(o)
+    try:
+        work = Work(scene, o, kind, n)
+    finally:
+        was()
+    return False
+
+
+def suspend(o):
+    """What an earlier one added is out of the way while the object itself is read. The answer puts it back."""
+    k = kept(o)
+    if not k:
+        return lambda: None
+    off = [m for m in o.modifiers if m.name in k["modifiers"] and m.show_viewport]
+    for m in off:
+        m.show_viewport = False
+    hidden = o.hide_viewport
+    o.hide_viewport = False
+    bpy.context.view_layer.update()
+
+    def back():
+        for m in off:
+            m.show_viewport = True
+        o.hide_viewport = hidden
+    return back
+
+
+def step():
+    """Looks whether the program is done. The answer is nothing, or the kind that was put into the scene."""
+    global work
+    if work is None or work.process.poll() is None:
+        return None
+    w, work = work, None
+    try:
+        w.take()
+        return w.kind
+    finally:
+        w.close()
+
+
+def doing():
+    return f"Working out the {work.kind.lower()}" if work else ""
+
+
+def stop():
+    global work
+    if work:
+        work.close()
+        work = None
+
+
+def unkey(x, start):
+    """Keyframes of something that goes, go with it."""
+    a = x.animation_data
+    if not a or not a.action:
+        return
+    left = 0
+    for layer in a.action.layers:
+        for strip in layer.strips:
+            for bag in strip.channelbags:
+                for c in [c for c in bag.fcurves if bag.slot == a.action_slot and c.data_path.startswith(start)]:
+                    bag.fcurves.remove(c)
+                left += len(bag.fcurves)
+    if not left:
+        action = a.action
+        x.animation_data_clear()
+        if not action.users:
+            bpy.data.actions.remove(action)
+
+
+def take_off(scene, o):
+    """Everything a simulation added goes, and the object is as before."""
+    o = origin(o)
+    k = kept(o)
+    if not k:
+        return False
+    chosen = bpy.context.view_layer.objects.active
+    chosen = chosen is not None and chosen.name in k["objects"]
+    for name in k["objects"]:
+        x = bpy.data.objects.get(name)
+        if x and MADE in x:
+            data = x.data
+            bpy.data.objects.remove(x)
+            if data and not data.users:
+                {"Mesh": bpy.data.meshes, "Volume": bpy.data.volumes, "Curves": bpy.data.hair_curves}[type(data).__name__].remove(data)
+    c = bpy.data.collections.get(k.get("collection", ""))
+    if c and not c.objects:
+        bpy.data.collections.remove(c)
+    for name in k["modifiers"]:
+        if name in o.modifiers:
+            unkey(o, f'modifiers["{name}"]')
+            o.modifiers.remove(o.modifiers[name])
+    if k.get("body") and o.rigid_body:
+        k["ground"] = [*k.get("ground", []), o.name]
+    for name, kind in [(x, "COLLISION") for x in k.get("collide", ())] + [(x, "FLUID") for x in k.get("effect", ())]:
+        x = bpy.data.objects.get(name)
+        for m in [m for m in x.modifiers if m.type == kind and m.name.startswith("BloodBlender solid")] if x else ():
+            x.modifiers.remove(m)
+    if k.get("group") in {g.name for g in o.vertex_groups}:
+        o.vertex_groups.remove(o.vertex_groups[k["group"]])
+    if "seen" in k:
+        o.display_type, o.hide_render = k["seen"]
+    for i in k.get("flat", ()):
+        if i < len(o.data.polygons):
+            o.data.polygons[i].use_smooth = False
+    if "rest" in k:
+        o.add_rest_position_attribute = k["rest"]
+    if k.get("uv") in {u.name for u in o.data.uv_layers}:
+        o.data.uv_layers.remove(o.data.uv_layers[k["uv"]])
+    if k.get("ground"):
+        with bpy.context.temp_override(window=bpy.context.window_manager.windows[0]):
+            for name in k["ground"]:
+                x = bpy.data.objects.get(name)
+                if x and x.rigid_body:
+                    with bpy.context.temp_override(object=x, active_object=x, selected_objects=[x]):
+                        bpy.ops.rigidbody.object_remove()
+    w = scene.rigidbody_world
+    if k.get("world") and w and not any(x.rigid_body for x in scene.objects):
+        groups = [c for c in (w.collection, w.constraints) if c]
+        with bpy.context.temp_override(window=bpy.context.window_manager.windows[0], scene=scene):
+            bpy.ops.rigidbody.world_remove()
+        for c in groups:
+            if not c.objects:
+                bpy.data.collections.remove(c)
+    m = bpy.data.materials.get(k.get("frost", ""))
+    if m:
+        t = m.node_tree
+        ice = t.nodes.get("BloodBlender frost")
+        if ice:
+            unkey(t, 'nodes["BloodBlender frost"]')
+            source = ice.inputs["Shader"].links[0].from_socket if ice.inputs["Shader"].is_linked else None
+            ends = [l.to_socket for l in ice.outputs[0].links]
+            for name in ("BloodBlender frost", "BloodBlender frost picture", "BloodBlender frost place"):
+                if name in t.nodes:
+                    picture = getattr(t.nodes[name], "image", None)
+                    t.nodes.remove(t.nodes[name])
+                    if picture and not picture.users:
+                        bpy.data.images.remove(picture)
+            for e in ends if source else ():
+                t.links.new(source, e)
+        if k.get("was", "") in bpy.data.materials:
+            next(s for s in o.material_slots if s.material == m).material = bpy.data.materials[k["was"]]
+    for name in k.get("materials", ()):
+        x = bpy.data.materials.get(name)
+        if x and not x.users:
+            bpy.data.materials.remove(x)
+    if "shown" in k:
+        o.hide_viewport, o.hide_render = k["shown"]
+    if chosen and not o.hide_viewport:
+        bpy.context.view_layer.update()
+        o.select_set(True)
+        bpy.context.view_layer.objects.active = o
+    # Files stay: an undo may want them back. The next one of the same name writes over them.
+    del o[KEPT]
+    return True

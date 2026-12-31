@@ -10,8 +10,11 @@ import subprocess
 import tempfile
 
 import bpy
+import numpy as np
 from bpy_extras.object_utils import world_to_camera_view
 from mathutils import Vector
+
+from . import sims
 
 PROGRAM = os.path.join(os.path.dirname(os.path.abspath(__file__)), "BloodBlender.exe")
 KEPT = "bloodblender_sound"  # On the strip: the order it was made from.
@@ -138,16 +141,47 @@ def take_off(scene, name):
     return s is not None
 
 
+BENDS = {"MESH_CACHE", "CLOTH", "SOFT_BODY", "NODES", "ARMATURE", "FLUID"}
+
+
+def moving(objects):
+    """What is seen of these: a simulation's pieces or its result stand for what they were made from."""
+    out = []
+    for o in objects:
+        k = sims.kept(o)
+        made = [bpy.data.objects.get(n) for n in k["objects"]] if k else []
+        made = [x for x in made if x and x.type == "MESH"]
+        for x in made if made and (o.hide_viewport or o.hide_render) else [o]:
+            if x not in out:
+                out.append(x)
+    return out
+
+
+def middle(o, deps):
+    """Where a thing is. One that bends moves without its origin."""
+    e = o.evaluated_get(deps)
+    if o.type != "MESH" or not any(m.type in BENDS and m.show_viewport for m in o.modifiers):
+        return e.matrix_world.translation.copy()
+    m = e.to_mesh()
+    co = np.empty(len(m.vertices) * 3, np.float32)
+    m.vertices.foreach_get("co", co)
+    e.to_mesh_clear()
+    return e.matrix_world @ Vector(co.reshape(-1, 3).mean(0).tolist()) if len(co) else e.matrix_world.translation.copy()
+
+
 def hits_of(scene, objects):
     """Every sudden change of speed: its frame, how loud, how far left or right in the picture, and a slight change of pitch."""
-    now, paths, rate = scene.frame_current, {o.name: [] for o in objects}, fps(scene)
+    objects = moving(objects)
+    now, paths, seen, rate = scene.frame_current, {o.name: [] for o in objects}, {o.name: [] for o in objects}, fps(scene)
     first, last = scene.frame_start, min(scene.frame_end, scene.frame_start + 5000)
     try:
         for f in range(first, last + 1):
             scene.frame_set(f)
             deps = bpy.context.evaluated_depsgraph_get()
             for o in objects:
-                paths[o.name].append(o.evaluated_get(deps).matrix_world.translation.copy())
+                p = middle(o, deps)
+                paths[o.name].append(p)
+                seen[o.name].append(min(max((world_to_camera_view(scene, scene.camera, p).x - 0.5) * 1.6, -1.0), 1.0) if scene.camera else 0.0)
         found = [(first + f, hard, name) for name, p in paths.items() for f, hard in jolts(p, 1.0 / rate)]
         found.sort()
         # Of a rattle, only what is loud enough to be heard.
@@ -158,11 +192,7 @@ def hits_of(scene, objects):
             found = [x for x in found if x[1] >= floor][:MOST]
         out = []
         for i, (f, hard, name) in enumerate(found):
-            p, k = paths[name], min(int(f) - first, len(paths[name]) - 1)
-            pan = 0.0
-            if scene.camera:
-                scene.frame_set(int(f))
-                pan = min(max((world_to_camera_view(scene, scene.camera, p[k]).x - 0.5) * 1.6, -1.0), 1.0)
+            pan = seen[name][min(int(f) - first, len(seen[name]) - 1)]
             # Two hits of one thing never sound quite the same.
             out.append((f, round(20.0 * math.log10(hard / top), 2), round(pan, 3), round(1.0 + 0.04 * math.sin(i * 2.4), 4)))
         return out

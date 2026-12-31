@@ -30,13 +30,11 @@ from bpy_extras.view3d_utils import location_3d_to_region_2d
 from gpu_extras.batch import batch_for_shader
 from mathutils import Matrix, Vector
 
-if "ai" in locals():
-    importlib.reload(ai)
-    importlib.reload(film)
-    importlib.reload(foley)
-    importlib.reload(grip)
-else:
-    from . import ai, film, foley, grip
+# After an update the old parts are still in memory. A part that is new has nothing to be read again.
+for _part in ("film", "grip", "sims", "foley", "ai"):
+    if f"{__name__}.{_part}" in sys.modules:
+        importlib.reload(sys.modules[f"{__name__}.{_part}"])
+from . import ai, film, foley, grip, sims
 
 bl_info = {
     "name": "BloodBlender",
@@ -876,6 +874,9 @@ def hear_camera(data):
     if e["what"] == "studio":
         add_studio()
         return
+    if e["what"].startswith("sim"):
+        hear_sim(scene, e)
+        return
     if e["what"].startswith("sound"):
         hear_sound(scene, e)
         return
@@ -969,6 +970,40 @@ def hear_sound(scene, e):
         hand.note = str(why)
 
 
+def hear_sim(scene, e):
+    """Simulates what is selected, turns one of its sliders, or takes it off."""
+    o = bpy.data.objects.get(e["name"])
+    try:
+        if e["what"] == "sim_off":
+            sims.stop()
+            if sims.take_off(scene, o):
+                bpy.ops.ed.undo_push(message="Remove simulation in BloodBlender")
+            return
+        now = sims.told(o)
+        given = {x["id"]: x["value"] for x in now["sliders"]} if now and e["what"] == "sim_set" else {}
+        kind = now["kind"] if given else e["id"]
+        if given:
+            given[e["id"]] = e["value"]
+        if sims.make(scene, o, kind, **given):
+            bpy.ops.ed.undo_push(message=f"{kind} in BloodBlender")
+    except sims.NoSim as why:
+        hand.note = str(why)
+
+
+def simulated():
+    """Puts a simulation into the scene once the program has worked it out."""
+    try:
+        kind = sims.step()
+    except sims.NoSim as why:
+        hand.note, kind = str(why), ""
+        changed_scene()
+        return
+    if kind:
+        hand.note = ""
+        bpy.ops.ed.undo_push(message=f"{kind} in BloodBlender")
+        changed_scene()
+
+
 def film_of(scene):
     """The film look on Blender's render as the window counts them."""
     f = film.on(scene)
@@ -1035,7 +1070,7 @@ def lead():
 def one_way(deps):
     """What the window shows only in a made-up or fixed state, in words for a person."""
     kinds = {"VOLUME": "volumes", "CURVES": "hair", "GREASEPENCIL": "Grease Pencil", "POINTCLOUD": "point clouds", "LATTICE": None, "ARMATURE": None, "EMPTY": None, "CAMERA": None, "SPEAKER": None}
-    missing = sorted({kinds[o.type] for o in bpy.context.view_layer.objects if kinds.get(o.type) and o.visible_get()})
+    missing = sorted({kinds[o.type] for o in bpy.context.view_layer.objects if kinds.get(o.type) and o.visible_get()} | {"fire and smoke" for o in bpy.context.view_layer.objects if o.type == "MESH" and gassy(o) and o.visible_get()})
     out = []
     if baker and (baker.done or baker.wanted):
         n = len(set(baker.done) | set(baker.wanted))
@@ -1055,6 +1090,16 @@ def one_way(deps):
 
 
 # ── Sending ──────────────────────────────────────────────────────────────────
+
+def gassy(o):
+    """The box that Blender's fire or smoke burns in."""
+    return any(m.type == "FLUID" and m.fluid_type == "DOMAIN" and m.domain_settings.domain_type == "GAS" for m in o.modifiers)
+
+
+def helper(o):
+    """What only helps in Blender's view: a wire that no render shows, or a box of smoke."""
+    return o.display_type in {"WIRE", "BOUNDS"} and o.hide_render or gassy(o)
+
 
 def push():
     """Sends whatever differs from what the window has."""
@@ -1078,7 +1123,7 @@ def push():
         if o.type == "LIGHT":
             lights.append(light(o, inst.matrix_world))
             continue
-        if o.type not in {"MESH", "CURVE", "SURFACE", "FONT", "META"}:
+        if o.type not in {"MESH", "CURVE", "SURFACE", "FONT", "META"} or helper(o):
             continue
         have = baker.find(o)
         key = f"b:{have['id']}" if have else mesh_key(o)
@@ -1124,7 +1169,7 @@ def push():
         del sent.meshes[key]
     active = bpy.context.view_layer.objects.active
     text = json.dumps({"edit": hand.edit, "picked": active.name if active and active.select_get() else "", "word": hand.note, "one_way": one_way(deps),
-                       "grip": grip_of(scene.camera), "film": film_of(scene), "sounds": foley.told(scene), "heard": hand.heard, "lamp": settings(active) if active and active.type == "LIGHT" and active.select_get() else [], "name": scene.name, "objects": objects, "materials": mats, "lights": lights, "world": world(scene), "cameras": [camera(o, deps) for o in cameras()], "active": scene.camera.name if scene.camera else "", "ai": desk.linked() if desk else "", "doing": desk.doing if desk else "", "focus": scene.camera.data.dof.focus_object.name if scene.camera and scene.camera.type == "CAMERA" and scene.camera.data.dof.focus_object else "", "settings": settings(scene.camera) if scene.camera and scene.camera.type == "CAMERA" else [],
+                       "grip": grip_of(scene.camera), "film": film_of(scene), "sounds": foley.told(scene), "heard": hand.heard, "sim": sims.told(active) if active and active.select_get() else None, "sims": [[k, v[0], "" if k in sims.NATIVE else "Bloodshot"] for k, v in sims.KINDS.items()], "lamp": settings(active) if active and active.type == "LIGHT" and active.select_get() else [], "name": scene.name, "objects": objects, "materials": mats, "lights": lights, "world": world(scene), "cameras": [camera(o, deps) for o in cameras()], "active": scene.camera.name if scene.camera else "", "ai": desk.linked() if desk else "", "doing": desk.doing if desk else "", "focus": scene.camera.data.dof.focus_object.name if scene.camera and scene.camera.type == "CAMERA" and scene.camera.data.dof.focus_object else "", "settings": settings(scene.camera) if scene.camera and scene.camera.type == "CAMERA" else [],
                        "size": [scene.render.resolution_x, scene.render.resolution_y, scene.render.resolution_percentage],
                        "output": [int(v * scene.render.resolution_percentage / 100) for v in (scene.render.resolution_x, scene.render.resolution_y)]})
     if text != sent.scene:
@@ -1132,7 +1177,7 @@ def push():
         sent.scene = text
 
 
-BENDERS = {"ARMATURE", "BUILD", "CAST", "CLOTH", "DISPLACE", "LAPLACIANSMOOTH", "MESH_CACHE", "MESH_SEQUENCE_CACHE", "NODES", "OCEAN", "SMOOTH", "CORRECTIVE_SMOOTH", "CURVE", "HOOK", "LATTICE", "MESH_DEFORM", "SHRINKWRAP", "SIMPLE_DEFORM", "SOFT_BODY", "SURFACE_DEFORM", "WAVE", "WARP"}
+BENDERS = {"FLUID", "ARMATURE", "BUILD", "CAST", "CLOTH", "DISPLACE", "LAPLACIANSMOOTH", "MESH_CACHE", "MESH_SEQUENCE_CACHE", "NODES", "OCEAN", "SMOOTH", "CORRECTIVE_SMOOTH", "CURVE", "HOOK", "LATTICE", "MESH_DEFORM", "SHRINKWRAP", "SIMPLE_DEFORM", "SOFT_BODY", "SURFACE_DEFORM", "WAVE", "WARP"}
 
 
 def sound():
@@ -1155,9 +1200,10 @@ def record():
     """Plays the timeline through and sends it: places, glows, and the meshes that bend."""
     scene, deps = bpy.context.scene, bpy.context.evaluated_depsgraph_get()
     was, first, last = scene.frame_current, scene.frame_start, scene.frame_end
-    bends = {mesh_key(o): o for o in scene.objects if o.type == "MESH" and o.visible_get()
+    bends = {mesh_key(o): o for o in scene.objects if o.type == "MESH" and o.visible_get() and not helper(o)
              and (o.data.shape_keys or any(m.type in BENDERS and m.show_viewport for m in o.modifiers))}
-    names, mats, places, glows, extras, shapes, corners = None, None, [], [], [], {k: [] for k in bends}, {}
+    names, mats, places, glows, extras, shapes, corners, ways = None, None, [], [], [], {k: [] for k in bends}, {}, {}
+    smooth = set()  # Without a flat face or a sharp edge.
     lamps = [o["name"] for o in json.loads(sent.scene)["lights"]] if sent.scene else []
     eyes, active = cameras(), []
     try:
@@ -1183,28 +1229,56 @@ def record():
                 m = e.to_mesh()
                 co = np.empty(len(m.vertices) * 3, np.float32)
                 m.vertices.foreach_get("co", co)
-                if key not in corners:
+                # Water and the like are other triangles on each frame, so each is kept until it is known.
+                # Its faces tell. How a square is halved can change as it bends, and does not matter.
+                faces = np.empty(len(m.loops), np.int32)
+                m.loops.foreach_get("vertex_index", faces)
+                had = corners.setdefault(key, [])
+                if not had and not any(a.name in {"sharp_face", "sharp_edge"} for a in m.attributes):
+                    smooth.add(o.name)
+                if had and np.array_equal(ways[key], faces):
+                    had.append(had[-1])
+                else:
                     m.calc_loop_triangles()
-                    corners[key] = np.empty(len(m.loop_triangles) * 3, np.int32)
-                    m.loop_triangles.foreach_get("vertices", corners[key])
+                    tris = np.empty(len(m.loop_triangles) * 3, np.int32)
+                    m.loop_triangles.foreach_get("vertices", tris)
+                    had.append(tris)
+                    ways[key] = faces
                 shapes[key].append(co.reshape(-1, 3))
                 e.to_mesh_clear()
     finally:
         scene.frame_set(was)
-    # A mesh whose vertex count changes on the way cannot be bent; it keeps its shape.
-    good = [k for k in bends if len({len(c) for c in shapes[k]}) == 1 and len(shapes[k][0])]
+    good = [k for k in bends if any(len(c) for c in shapes[k])]
+    loose = {k for k in good if any(c is not corners[k][0] for c in corners[k])}
+    # What a video of it takes in memory. A mesh that is too much for that keeps its shape.
+    heavy = {k for k in loose if sum(len(c) for c in corners[k]) * 4 + sum(len(c) for c in shapes[k]) * 6 > 1.5e9}
+    if heavy:
+        hand.note = "Too fine to play along the whole timeline, so it stands still in the preview's exports: " + ", ".join(sorted(bends[k].name for k in heavy)) + "."
+    good = [k for k in good if k not in heavy]
     same = lambda x: all(np.array_equal(x[0], y) for y in x[1:])
-    still = same(places) and same(glows) and same(extras) and len(set(active)) == 1 and all(same(shapes[k]) for k in good)
+    still = same(places) and same(glows) and same(extras) and len(set(active)) == 1 and not loose and all(same(shapes[k]) for k in good)
     head = json.dumps({"cameras": [o.name for o in eyes], "active": active, "lights": lamps, "still": still, "fps": scene.render.fps / scene.render.fps_base, "first": first, "frames": len(places), "objects": names, "materials": mats,
                        "marks": [{"name": m.name, "frame": m.frame} for m in sorted(scene.timeline_markers, key=lambda m: m.frame) if first <= m.frame <= last],
-                       "bends": [{"mesh": k, "verts": len(shapes[k][0]), "corners": len(corners[k])} for k in good]}).encode()
+                       "bends": [{"mesh": k, "verts": max(len(c) for c in shapes[k]), "corners": max(len(c) for c in corners[k]), "loose": k in loose, "smooth": bends[k].name in smooth} for k in good]}).encode()
     parts = [struct.pack("<I", len(head)), head, np.stack(places).astype("<f4").tobytes(), np.array(glows, "<f4").tobytes(), np.array(extras, "<f4").tobytes()]
     for k in good:
+        if k in loose:
+            whole = np.concatenate([c for c in shapes[k] if len(c)])
+            lo = whole.min(axis=0)
+            size = np.maximum(whole.max(axis=0) - lo, 1e-9)
+            parts += [lo.astype("<f4").tobytes(), size.astype("<f4").tobytes()]
+            verts, most = max(len(c) for c in shapes[k]), max(len(c) for c in corners[k])
+            for c, t in zip(shapes[k], corners[k]):
+                data = np.zeros((verts, 3), "<u2")
+                data[:len(c)] = np.round((c - lo) / size * 65535)
+                data = data.tobytes()
+                parts += [np.pad(t, (0, most - len(t))).astype("<u4").tobytes(), data, b"\0" * (-len(data) % 4)]
+            continue
         all_ = np.stack(shapes[k])
         lo = all_.min(axis=(0, 1))
         size = np.maximum(all_.max(axis=(0, 1)) - lo, 1e-9)
         data = np.round((all_ - lo) / size * 65535).astype("<u2").tobytes()
-        parts += [corners[k].astype("<u4").tobytes(), lo.astype("<f4").tobytes(), size.astype("<f4").tobytes(), data, b"\0" * (-len(data) % 4)]
+        parts += [corners[k][0].astype("<u4").tobytes(), lo.astype("<f4").tobytes(), size.astype("<f4").tobytes(), data, b"\0" * (-len(data) % 4)]
     # The window starts on the timeline, so the sound goes first.
     link.send(SOUND, sound())
     link.send(MOTION, *parts)
@@ -1259,6 +1333,8 @@ def tick():
         # An AI's work goes on without a preview too.
         if desk:
             desk.step()
+        if not busy():
+            simulated()
         asked = []
         while not link.heard.empty():
             asked.append(link.heard.get_nowait())
@@ -1267,7 +1343,7 @@ def tick():
             if kind == EDIT and i + 1 < len(asked) and asked[i + 1][0] == EDIT and not json.loads(data)["done"]:
                 continue
             # A slider that is dragged asks for many sounds, and only its last one is worth making.
-            if kind == CAMERA and i + 1 < len(asked) and asked[i + 1][0] == CAMERA and b'"sound_set"' in data and b'"sound_set"' in asked[i + 1][1]:
+            if kind == CAMERA and i + 1 < len(asked) and asked[i + 1][0] == CAMERA and any(w in data and w in asked[i + 1][1] for w in (b'"sound_set"', b'"sim_set"')):
                 continue
             hear(kind, data)
         if link.connected:
@@ -1324,6 +1400,14 @@ def changed(scene, deps):
         if isinstance(u.id, bpy.types.Image):
             dirty_images.add(u.id.original.name)
             edits[u.id.original.name] = edits.get(u.id.original.name, 0) + 1
+
+
+@persistent
+def framed(scene, deps):
+    """The timeline was moved or plays. Blender says so here only, and nothing was edited by it."""
+    steps = hand.steps
+    changed(scene, deps)
+    hand.steps = steps
 
 
 desk = None
@@ -1541,6 +1625,16 @@ class BLOOD_PT_link(bpy.types.Panel):
             self.layout.label(text=f"Baking materials: {max(len(baker.wanted), 1)} left", icon="MATERIAL")
 
 
+@persistent
+def saving(to=None, *_):
+    """What simulations cached before the file had a place goes beside it."""
+    try:
+        if isinstance(to, str) and to:
+            sims.settle(to)
+    except OSError as e:
+        hand.note = f"A simulation's cache could not be put beside the file: {e}"
+
+
 def register():
     global link, drawn, desk
     bpy.utils.register_class(BLOOD_OT_preview)
@@ -1548,7 +1642,9 @@ def register():
     if bpy.app.background:  # A Blender without a window has no one to show a preview to.
         return
     bpy.app.handlers.depsgraph_update_post.append(changed)
+    bpy.app.handlers.frame_change_post.append(framed)
     bpy.app.handlers.load_post.append(loaded)
+    bpy.app.handlers.save_pre.append(saving)
     bpy.app.handlers.undo_post.append(stepped)
     bpy.app.handlers.redo_post.append(stepped)
     fresh_baker()
@@ -1581,7 +1677,10 @@ def unregister():
         baker.close()
     baker = None
     bpy.app.handlers.depsgraph_update_post.remove(changed)
+    bpy.app.handlers.frame_change_post.remove(framed)
     bpy.app.handlers.load_post.remove(loaded)
+    bpy.app.handlers.save_pre.remove(saving)
+    sims.stop()
     bpy.types.SpaceView3D.draw_handler_remove(drawn, "WINDOW")
     redraw()
     bpy.app.handlers.undo_post.remove(stepped)

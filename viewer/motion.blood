@@ -4,11 +4,13 @@
 /// The message is a length and a JSON heading, then 12 numbers for each object on each frame, then 3 for each
 /// material on each frame, then 16 for each camera and light on each frame: a matrix, then the field of
 /// view, focus, f-stop and lens, or the power and colour. For each bending mesh it then has the vertex behind each corner, the box its
-/// places are measured in, and 3 shorts for each vertex on each frame.
+/// places are measured in, and 3 shorts for each vertex on each frame. One that is `loose`, such as water, has other
+/// corners on each frame: the box, then for each frame its corners and its vertices, both filled up to the most it has.
 namespace bloodblender
 
 @derive(std.Json) pub struct Mark { pub name: str = "", pub frame: u32 = 0 }
-@derive(std.Json) priv struct Bend { priv mesh: str = "", priv verts: u64 = 0, priv corners: u64 = 0 }
+@derive(std.Json) priv struct Bend { priv mesh: str = "", priv verts: u64 = 0, priv corners: u64 = 0, priv loose: bool = false, priv smooth: bool = false }
+priv fn Bend.size(b: Bend, frames: u64) -> u64 { if b.loose { 24 + frames * (b.corners * 4 + padded(b.verts * 6)) } else { b.corners * 4 + 24 + padded(frames * b.verts * 6) } }
 @derive(std.Json) priv struct Heading {
     priv fps: f32 = 24.0
     priv first: u32 = 1
@@ -50,7 +52,7 @@ pub fn read_motion(b: [u8]) -> Motion fails { Bad } {
     let size = from + h.frames * (h.objects.len() * 48 + h.materials.len() * 12 + h.extras() * 64)
     for x in h.bends {
         if x.verts > 10000000 || x.corners > 60000000 { fail Bad.TooLong }
-        size += x.corners * 4 + 24 + padded(h.frames * x.verts * 6)
+        size += x.size(h.frames)
     }
     if size != b.len { fail Bad.CutShort }
     let marks: Vec<Mark> = []
@@ -135,17 +137,27 @@ pub fn Stage.pose(mut s: Stage, time: f32) {
     let at = s.motion.from + s.motion.frames * (objects * 48 + glow + extras * 64)
     for b in 0..s.motion.heading.bends.len() {
         let (verts, corners) = (s.motion.heading.bends[b].verts, s.motion.heading.bends[b].corners)
-        if s.mesh(s.motion.heading.bends[b].mesh) is .Some(i) { if s.meshes[i].slots.len() * 3 == corners { s.bend(i, at, verts, corners, f, part) } }
-        at += corners * 4 + 24 + padded(s.motion.frames * verts * 6)
+        let loose = s.motion.heading.bends[b].loose
+        if s.mesh(s.motion.heading.bends[b].mesh) is .Some(i) {
+            if loose && s.meshes[i].slots.len() * 3 != corners {
+                s.meshes[i].slots = Vec.filled(corners / 3, 0u32)
+                s.meshes[i].corners = Vec.filled(corners * CORNER, 0.0f32)
+            }
+            if s.meshes[i].slots.len() * 3 == corners { s.bend(i, at, verts, corners, f, part, loose, s.motion.heading.bends[b].smooth) }
+        }
+        at += s.motion.heading.bends[b].size(s.motion.frames)
     }
     // Only places and glows are different, which is much less work than a new scene.
     s.places += 1
 }
 
 /// Moves a mesh's vertices to one frame, and turns its normals with them.
-priv fn Stage.bend(mut s: Stage, mesh: u64, at: u64, verts: u64, corners: u64, f: u64, part: f32) {
-    let box = at + corners * 4
-    let from = box + 24 + f * verts * 6
+priv fn Stage.bend(mut s: Stage, mesh: u64, at: u64, verts: u64, corners: u64, f: u64, step: f32, loose: bool, smooth: bool) {
+    let box = if loose { at } else { at + corners * 4 }
+    // Where this frame's corners are, and its vertices. Two frames of water have nothing in common to go between.
+    let at = if loose { box + 24 + f * (corners * 4 + padded(verts * 6)) } else { at }
+    let from = if loose { at + corners * 4 } else { box + 24 + f * verts * 6 }
+    let part = if loose { 0.0f32 } else { step }
     let places: Vec<f32> = Vec.with_capacity(verts * 3)
     for v in 0..verts {
         for k in 0..3u64 {
@@ -171,10 +183,10 @@ priv fn Stage.bend(mut s: Stage, mesh: u64, at: u64, verts: u64, corners: u64, f
             for c in 0..3u64 { sums[p[c] + k] = sums[p[c] + k] + n[k] }
         }
     }
-    // Facets stay facets: a face whose corners all pointed one way keeps doing so.
+    // Facets stay facets, unless the mesh is smooth all over: a flat sheet has none to begin with. A face whose corners all pointed one way keeps doing so.
     for t in 0..corners / 3 {
         let q = t * 3 * CORNER
-        let flat = true
+        let flat = !loose && !smooth
         for k in 3..6u64 {
             let x = s.meshes[mesh].corners[q + k]
             if (x - s.meshes[mesh].corners[q + CORNER + k]).abs() + (x - s.meshes[mesh].corners[q + CORNER * 2 + k]).abs() > 0.001 { flat = false }
@@ -190,9 +202,29 @@ priv fn Stage.bend(mut s: Stage, mesh: u64, at: u64, verts: u64, corners: u64, f
             }
         }
     }
-    s.meshes[mesh].age = s.meshes[mesh].age + 1
+    s.meshes[mesh].age = s.shapes + 1
     s.meshes[mesh].measure()
     s.shapes += 1
+}
+
+test "water has as many corners as each frame needs" {
+    let words = "{\"fps\":24,\"first\":1,\"frames\":2,\"bends\":[{\"mesh\":\"m\",\"verts\":4,\"corners\":6,\"loose\":true}]}"
+    let b: Vec<u8> = []
+    b.push_u32_le(words.len.to_u32())
+    for x in std.bytes.of_str(words) { b.push(x) }
+    for x in [0.0f32, 0.0, 0.0, 1.0, 1.0, 1.0] { b.push_u32_le(x.to_bits()) }
+    // One triangle, then two that share an edge.
+    for x in [0u32, 1, 2, 0, 0, 0] { b.push_u32_le(x) }
+    for x in [0u16, 0, 0, 65535, 0, 0, 0, 65535, 0, 0, 0, 0] { b.push_u16_le(x) }
+    for x in [0u32, 1, 2, 2, 1, 3] { b.push_u32_le(x) }
+    for x in [0u16, 0, 65535, 65535, 0, 65535, 0, 65535, 65535, 65535, 65535, 65535] { b.push_u16_le(x) }
+    let s = Stage {}
+    s.motion = read_motion(b)?
+    s.meshes.push(Mesh { name: "m", slots: [0u32], corners: Vec.filled(24, 0.0f32) })
+    s.pose(0.0)
+    assert s.meshes[0].slots.len() == 2 && s.meshes[0].corners[8] == 1.0 && s.meshes[0].corners[5] == 1.0 && s.meshes[0].corners[24] == 0.0
+    s.pose(1.0)
+    assert s.meshes[0].corners[2] == 1.0 && s.meshes[0].corners[5 * CORNER] == 1.0 && s.meshes[0].corners[5 * CORNER + 1] == 1.0
 }
 
 test "a pose moves an object, lights a material and bends a mesh" {
