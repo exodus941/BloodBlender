@@ -30,7 +30,9 @@ An EXE enlarges a smaller picture and draws pictures in between by itself, as mu
 
 ## Limits
 
-- Materials: the Principled and Emission shaders, with image textures plugged straight in. Other nodes need baking.
+- Materials: Principled and Emission shaders with pictures plugged straight in show at once. Anything else, such as
+  MaterialWorks, is baked by a second Blender, unseen, once you pause. Until then a plain version stands in.
+  Clear coat and glass get one strength for each material. Baked materials do not animate.
 - Videos have no sound.
 - A `.glb` or `.blood` file holds one pose.
 - Needs a graphics card with hardware ray tracing and Vulkan.

@@ -47,6 +47,8 @@ priv const LONGEST: u64 = 1500000000
     pub coat: f32 = 0.0
     pub coat_roughness: f32 = 0.03
     pub color_image: str = ""
+    /// Where the picture's alpha makes it see-through.
+    pub alpha_image: str = ""
     pub rough_image: str = ""
     pub metal_image: str = ""
     pub normal_image: str = ""
@@ -220,6 +222,10 @@ pub fn Stage.take(mut s: Stage, kind: u32, b: [u8]) fails { Bad } {
         s.scene = std.json.decode<Scene>(text(b)?) catch { _ => fail Bad.NotJson }
         s.looks += 1
         s.places += 1
+        // Baked pages come under new names each time, so one that nothing uses is not needed again.
+        let kept: Vec<Picture> = []
+        for p in s.pictures { if !p.name.starts_with("bake ") || s.scene.uses(p.name) { kept.push(p.clone()) } }
+        if kept.len() < s.pictures.len() { s.pictures = move kept }
     } else if kind == IMAGE {
         let p = read_picture(b)?
         s.looks += 1
@@ -252,6 +258,11 @@ pub fn Stage.take(mut s: Stage, kind: u32, b: [u8]) fails { Bad } {
 pub fn Stage.mesh(s: Stage, name: str) -> Option<u64> {
     for i in 0..s.meshes.len() { if s.meshes[i].name == name { return .Some(i) } }
     .None
+}
+
+pub fn Scene.uses(s: Scene, picture: str) -> bool {
+    for m in s.materials { if m.color_image == picture || m.rough_image == picture || m.metal_image == picture || m.normal_image == picture || m.emission_image == picture { return true } }
+    false
 }
 
 /// The camera in use in Blender.

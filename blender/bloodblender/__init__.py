@@ -9,9 +9,11 @@ import json
 import os
 import queue
 import select
+import shutil
 import socket
 import struct
 import subprocess
+import tempfile
 import threading
 import time
 
@@ -35,6 +37,8 @@ HELLO, MESH, SCENE, IMAGE, DROP, VIEW, MOTION = 1, 2, 3, 4, 5, 6, 8
 RECORD, AGAIN = 22, 23
 TICK = 0.03
 LARGEST_IMAGE = 2048
+# How long nothing may have changed before materials are baked.
+CALM = 1.0
 
 
 class Link(threading.Thread):
@@ -106,8 +110,8 @@ dirty_meshes, dirty_images, dirty_scene = set(), set(), True
 
 # ── Reading Blender ──────────────────────────────────────────────────────────
 
-def mesh_bytes(mesh, slots):
-    """Loose triangles: a material slot each, then position, normal and uv at every corner."""
+def mesh_bytes(mesh, slots, own=None):
+    """Loose triangles: a material slot each, then position, normal and uv at every corner. `own` replaces the uv."""
     mesh.calc_loop_triangles()
     n = len(mesh.loop_triangles)
     if n == 0:
@@ -125,7 +129,9 @@ def mesh_bytes(mesh, slots):
     out = np.zeros((n * 3, 8), np.float32)
     out[:, 0:3] = places.reshape(-1, 3)[verts]
     out[:, 3:6] = normals.reshape(-1, 3)[loops]
-    if mesh.uv_layers.active:
+    if own is not None:
+        out[:, 6:8] = own[loops]
+    elif mesh.uv_layers.active:
         uv = np.empty(len(mesh.loops) * 2, np.float32)
         mesh.uv_layers.active.data.foreach_get("uv", uv)
         out[:, 6:8] = uv.reshape(-1, 2)[loops]
@@ -190,10 +196,22 @@ def number(node, name, fallback):
     return float(s.default_value) if s else fallback
 
 
+def find_principled(tree, seen=None):
+    """The first Principled shader, in groups too."""
+    seen = seen if seen is not None else set()
+    if tree in seen:
+        return None
+    seen.add(tree)
+    for n in tree.nodes:
+        if n.type == "BSDF_PRINCIPLED":
+            return n
+    return next(filter(None, (find_principled(n.node_tree, seen) for n in tree.nodes if n.type == "GROUP" and n.node_tree)), None)
+
+
 def material(m):
     out = {"name": m.name if m else "", "color": [0.8, 0.8, 0.8], "metallic": 0.0, "roughness": 0.5, "ior": 1.45,
            "transmission": 0.0, "alpha": 1.0, "emission": [0.0, 0.0, 0.0], "coat": 0.0, "coat_roughness": 0.03,
-           "color_image": "", "rough_image": "", "metal_image": "", "normal_image": "", "emission_image": ""}
+           "color_image": "", "alpha_image": "", "rough_image": "", "metal_image": "", "normal_image": "", "emission_image": ""}
     if m is None:
         return out
     out["color"] = list(m.diffuse_color[:3])
@@ -209,7 +227,7 @@ def material(m):
         out["emission"] = [c * k for c in n.inputs["Color"].default_value[:3]]
         return out
     if n is None or n.type != "BSDF_PRINCIPLED":
-        n = next((x for x in tree.nodes if x.type == "BSDF_PRINCIPLED"), None)
+        n = find_principled(tree)
     if n is None:
         return out
     out["color"] = list(n.inputs["Base Color"].default_value[:3])
@@ -222,6 +240,212 @@ def material(m):
                       ("normal_image", "Normal"), ("emission_image", "Emission Color")):
         out[key] = send_image(image_of(n.inputs.get(name)), "color" if key in {"color_image", "emission_image"} else "data")
     return out
+
+
+# ── Baking ───────────────────────────────────────────────────────────────────
+# The window reads a Principled or Emission shader with pictures plugged straight in. Anything else is turned
+# into pictures by a second Blender, unseen, which runs bake.py. Until it is done the plain reading stands in.
+
+def plain(m):
+    """Whether the window can show the material as it is."""
+    tree = m.node_tree if m else None
+    if tree is None:
+        return True
+    top = next((n for n in tree.nodes if n.type == "OUTPUT_MATERIAL" and n.is_active_output), None)
+    n = source(top.inputs["Surface"]) if top else None
+    if n is None:
+        return True
+    if n.type == "EMISSION":
+        return not any(s.is_linked for s in n.inputs)
+    if n.type != "BSDF_PRINCIPLED":
+        return False
+    straight = {"Base Color", "Roughness", "Metallic", "Normal", "Emission Color"}
+    shows = straight | {"Alpha", "Transmission Weight", "Emission Strength", "IOR", "Coat Weight"}
+    for s in n.inputs:
+        if not s.is_linked or s.name not in shows:
+            continue
+        x = source(s)
+        if s.name == "Normal" and x and x.type == "NORMAL_MAP":
+            if x.space != "TANGENT" or x.uv_map or x.inputs["Strength"].is_linked or abs(x.inputs["Strength"].default_value - 1) > 0.01:
+                return False
+            x = source(x.inputs["Color"])
+        if s.name not in straight or x is None or x.type != "TEX_IMAGE" or x.inputs["Vector"].is_linked or x.extension != "REPEAT" or x.projection != "FLAT":
+            return False
+    return True
+
+
+def tell(x, into, seen):
+    """Everything that decides how a node tree looks, fed to a hash."""
+    if x in seen:
+        return
+    seen.add(x)
+    say = lambda *v: into.update(repr(v).encode())
+    for n in x.nodes:
+        say(n.bl_idname, n.name, n.mute)
+        for p in n.bl_rna.properties:
+            if p.identifier in {"location", "location_absolute", "width", "height", "select", "dimensions", "label", "color", "show_options", "show_preview", "warning_propagation", "parent"}:
+                continue
+            v = getattr(n, p.identifier, None)
+            if p.type in {"BOOLEAN", "INT", "FLOAT", "STRING", "ENUM"}:
+                say(p.identifier, tuple(v) if getattr(p, "is_array", False) else v)
+            elif isinstance(v, bpy.types.Image):
+                say(v.name, tuple(v.size), v.filepath, v.colorspace_settings.name, edits.get(v.name, 0))
+            elif isinstance(v, bpy.types.ColorRamp):
+                say(v.interpolation, v.color_mode, [(e.position, tuple(e.color)) for e in v.elements])
+            elif isinstance(v, bpy.types.CurveMapping):
+                say([[(tuple(q.location), q.handle_type) for q in c.points] for c in v.curves])
+            elif isinstance(v, bpy.types.Object):
+                say(v.name)
+        for s in n.inputs:
+            if hasattr(s, "default_value") and not s.is_linked:
+                v = s.default_value
+                say(s.identifier, tuple(v) if hasattr(v, "__len__") and not isinstance(v, str) else v if isinstance(v, (int, float, str, bool)) else str(v))
+        if n.type == "GROUP" and n.node_tree:
+            say(n.node_tree.name)
+            tell(n.node_tree, into, seen)
+    for l in x.links:
+        say(l.from_node.name, l.from_socket.identifier, l.to_node.name, l.to_socket.identifier, l.is_muted)
+
+
+class Baker:
+    """Which objects need their materials baked, the Blender that does it, and what it has made."""
+
+    def __init__(self):
+        self.root = tempfile.mkdtemp(prefix="bloodblender-")
+        self.done, self.wanted, self.failed = {}, {}, {}
+        self.kinds, self.process, self.folder, self.asked = {}, None, "", {}
+        self.pages, self.runs, self.since = {}, 0, time.monotonic()
+
+    def kind(self, m):
+        """`None` for a material that needs no baking, or a seal of its nodes."""
+        if m is None:
+            return None
+        m = m.original
+        if m.name not in self.kinds:
+            if plain(m):
+                self.kinds[m.name] = None
+            else:
+                h = hashlib.blake2b(digest_size=16)
+                tell(m.node_tree, h, set())
+                self.kinds[m.name] = h.hexdigest()
+        return self.kinds[m.name]
+
+    def find(self, o):
+        """What was baked for an object, if it needed any. Asks for it, or for a newer one, if need be."""
+        slots = [s.material for s in o.material_slots]
+        kinds = [self.kind(m) for m in slots]
+        name = o.original.name
+        if not any(kinds):
+            self.wanted.pop(name, None)
+            self.done.pop(name, None)
+            return None
+        key = (tuple(k or m and m.name for k, m in zip(kinds, slots)), shapes.get(name, 0))
+        have = self.done.get(name)
+        if have and have["key"] == key:
+            self.wanted.pop(name, None)
+        elif self.failed.get(name) != key:
+            self.wanted[name] = key
+        # An older look is nearer the truth than the plain reading, as long as the shape is the same.
+        return have if have and have["key"][1] == key[1] else None
+
+    def step(self):
+        """Starts the other Blender once all is calm, and takes in what it has finished. True if anything came."""
+        if self.process:
+            over, came = self.process.poll() is not None, False
+            while os.path.isdir(os.path.join(self.folder, f"page{self.taken}")):
+                self.take(os.path.join(self.folder, f"page{self.taken}"))
+                self.taken += 1
+                came = True
+            if over:
+                self.process = None
+                for name, key in self.asked.items():
+                    if name in self.wanted and self.wanted[name] == key:
+                        self.failed[name] = key
+                        del self.wanted[name]
+                        print("BloodBlender: could not bake", name, "see", os.path.join(self.folder, "log.txt"))
+                self.asked = {}
+            return came
+        playing = any(w.screen.is_animation_playing for w in bpy.context.window_manager.windows)
+        if self.wanted and not playing and time.monotonic() - self.since > CALM:
+            self.start()
+        return False
+
+    def start(self):
+        objects = [o for o in (bpy.data.objects.get(n) for n in self.wanted) if o and o.mode in {"OBJECT", "TEXTURE_PAINT"}]
+        self.wanted = {o.name: self.wanted[o.name] for o in objects}
+        if not objects:
+            return
+        self.runs += 1
+        self.folder, self.taken, self.asked = os.path.join(self.root, str(self.runs)), 0, dict(self.wanted)
+        os.makedirs(self.folder)
+        # What is painted but not saved is only in memory.
+        painted = {}
+        for i in bpy.data.images:
+            if i.is_dirty and i.users and i.size[0] and i.source in {"GENERATED", "FILE"}:
+                px = np.empty(i.size[0] * i.size[1] * i.channels, np.float32)
+                i.pixels.foreach_get(px)
+                painted[i.name] = os.path.join(self.folder, f"image{len(painted)}")
+                px.tofile(painted[i.name])
+        blend = os.path.join(self.folder, "objects.blend")
+        bpy.data.libraries.write(blend, set(objects), path_remap="ABSOLUTE")
+        job = os.path.join(self.folder, "job.json")
+        with open(job, "w", encoding="utf-8") as f:
+            json.dump({"blend": blend, "out": self.folder, "frame": bpy.context.scene.frame_current, "objects": [{"name": o.name} for o in objects], "painted": painted}, f)
+        with open(os.path.join(self.folder, "log.txt"), "wb") as log:
+            # No window, and never in the way of the open Blender.
+            self.process = subprocess.Popen([bpy.app.binary_path, "-b", "--factory-startup", "--python-exit-code", "3", "--python", os.path.join(HERE, "bake.py"), "--", job],
+                                            stdout=log, stderr=log, stdin=subprocess.DEVNULL, creationflags=0x08004000 if os.name == "nt" else 0)
+
+    def take(self, folder):
+        with open(os.path.join(folder, "page.json"), encoding="utf-8") as f:
+            page = json.load(f)
+        label = f"bake {self.runs} {self.taken} "
+        for kind in ("color", "surface", "normal", "glow"):
+            if os.path.exists(os.path.join(folder, kind)):
+                self.pages[label + kind] = (os.path.join(folder, kind), page["size"])
+        for e in page["objects"]:
+            if e["name"] in self.asked:
+                uv = np.fromfile(os.path.join(folder, e["uv"]), "<f4").reshape(-1, 2)
+                self.done[e["name"]] = {"key": self.asked[e["name"]], "seal": e["seal"], "uv": uv, "slots": e["slots"], "label": label, "glow": page["top"].get("glow", 1.0), "id": f"{label}{e['name']}"}
+                self.wanted.pop(e["name"], None)
+
+    def send(self, name):
+        """A page's picture, once the window lacks it."""
+        if name in self.pages and name not in sent.images:
+            path, size = self.pages[name]
+            text = name.encode()
+            with open(path, "rb") as f:
+                link.send(IMAGE, struct.pack("<I", len(text)), text, struct.pack("<II", size, size), f.read())
+            sent.images[name] = True
+        return name if name in self.pages else ""
+
+    def material(self, m, have, k):
+        """A slot of a baked object: numbers where they are the same all over, pictures elsewhere."""
+        out = material(m)
+        if k >= len(have["slots"]):
+            return out
+        fixed, linked = have["slots"][k]["fixed"], have["slots"][k]["linked"]
+        pick = lambda name, kind: self.send(have["label"] + kind) if name in linked else ""
+        out["name"] = f"{out['name']} | {have['id']}"
+        out["color"], out["emission"] = fixed.get("color", [1.0] * 3), fixed.get("glow", [have["glow"]] * 3)
+        out["roughness"], out["metallic"], out["alpha"] = fixed.get("rough", 0.5), fixed.get("metal", 0.0), fixed.get("alpha", 1.0)
+        out["transmission"], out["coat"], out["coat_roughness"] = fixed.get("clear", 0.0), fixed.get("coat", 0.0), fixed.get("coat_rough", 0.03)
+        out["color_image"], out["alpha_image"] = pick("color", "color"), pick("alpha", "color")
+        out["rough_image"], out["metal_image"] = pick("rough", "surface"), pick("metal", "surface")
+        out["normal_image"], out["emission_image"] = pick("normal", "normal"), pick("glow", "glow")
+        return out
+
+    def close(self):
+        if self.process:
+            self.process.kill()
+            self.process.wait()
+        shutil.rmtree(self.root, ignore_errors=True)
+
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+baker = None
+# How often each painted picture and each object's shape has changed.
+edits, shapes = {}, {}
 
 
 def rows(m):
@@ -299,6 +523,7 @@ def mesh_key(o):
 def push():
     """Sends whatever differs from what the window has."""
     global dirty_scene
+    again = False
     deps = bpy.context.evaluated_depsgraph_get()
     scene = bpy.context.scene
     mats, index, objects, lights, live = [], {}, [], [], set()
@@ -319,11 +544,33 @@ def push():
             continue
         if o.type not in {"MESH", "CURVE", "SURFACE", "FONT", "META"}:
             continue
-        key = mesh_key(o)
-        used = [slot(s.material) for s in o.material_slots] or [slot(None)]
+        have = baker.find(o)
+        key = f"b:{have['id']}" if have else mesh_key(o)
+        if have:
+            used = []
+            for k, s in enumerate(o.material_slots):
+                name = (have["id"], k)
+                if name not in index:
+                    index[name] = len(mats)
+                    mats.append(baker.material(s.material, have, k))
+                used.append(index[name])
+        else:
+            used = [slot(s.material) for s in o.material_slots] or [slot(None)]
         if key not in live and (key not in sent.meshes or key in dirty_meshes):
             mesh = o.to_mesh()
-            parts = mesh_bytes(mesh, len(used)) if mesh else None
+            own = None
+            if have and mesh:
+                loops = np.empty(len(mesh.loops), np.int32)
+                mesh.loops.foreach_get("vertex_index", loops)
+                if hashlib.blake2b(loops.tobytes(), digest_size=16).hexdigest() == have["seal"]:
+                    own = have["uv"]
+                else:
+                    # The other Blender got another shape, so its pictures would not fit.
+                    baker.failed[o.original.name] = have["key"]
+                    del baker.done[o.original.name]
+                    changed_scene()
+                    again = True
+            parts = mesh_bytes(mesh, len(used), own) if mesh else None
             o.to_mesh_clear()
             if parts is None:
                 continue
@@ -335,7 +582,7 @@ def push():
         live.add(key)
         objects.append({"name": o.original.name, "mesh": key, "matrix": rows(inst.matrix_world), "materials": used})
     dirty_meshes.clear()
-    dirty_scene = False
+    dirty_scene = again
     for key in [k for k in sent.meshes if k not in live]:
         link.send(DROP, key.encode())
         del sent.meshes[key]
@@ -429,6 +676,8 @@ def tick():
             if link.fresh:
                 link.fresh, sent, dirty_scene = False, Sent(), True
                 link.send(HELLO, json.dumps({"app": "Blender", "version": bpy.app.version_string, "file": bpy.data.filepath}).encode())
+            if baker.step():
+                dirty_scene = True
             if dirty_scene or dirty_meshes:
                 push()
             v = view()
@@ -450,15 +699,33 @@ def changed_scene():
 @persistent
 def changed(scene, deps):
     global dirty_scene
+    if deps.updates and baker:
+        baker.since = time.monotonic()
     for u in deps.updates:
         dirty_scene = True
+        if isinstance(u.id, (bpy.types.Material, bpy.types.NodeTree, bpy.types.Image)) and baker:
+            baker.kinds.clear()
         if u.is_updated_geometry:
             if isinstance(u.id, bpy.types.Object):
                 dirty_meshes.add(mesh_key(u.id))
+                name = u.id.original.name
+                shapes[name] = shapes.get(name, 0) + 1
+                if baker and name in baker.done:
+                    dirty_meshes.add(f"b:{baker.done[name]['id']}")
             elif isinstance(u.id, bpy.types.Mesh):
                 dirty_meshes.add(f"m:{u.id.original.name}")
         if isinstance(u.id, bpy.types.Image):
             dirty_images.add(u.id.original.name)
+            edits[u.id.original.name] = edits.get(u.id.original.name, 0) + 1
+
+
+def fresh_baker():
+    global baker
+    if baker:
+        baker.close()
+    baker = Baker()
+    shapes.clear()
+    edits.clear()
 
 
 @persistent
@@ -466,11 +733,12 @@ def loaded(*_):
     global sent, dirty_scene
     sent, dirty_scene = Sent(), True
     dirty_meshes.clear()
+    fresh_baker()
 
 
 # ── The window ───────────────────────────────────────────────────────────────
 
-PROGRAM = os.path.join(os.path.dirname(os.path.abspath(__file__)), "BloodBlender.exe")
+PROGRAM = os.path.join(HERE, "BloodBlender.exe")
 # The share of the screen that Blender keeps.
 SHARE = 0.62
 
@@ -562,6 +830,8 @@ class BLOOD_PT_link(bpy.types.Panel):
         on = link is not None and link.connected
         self.layout.operator("blood.preview", icon="WINDOW", text="Put beside Blender" if on else "Open preview")
         self.layout.label(text="Connected" if on else "Preview is not open", icon="LINKED" if on else "UNLINKED")
+        if on and baker and (baker.process or baker.wanted):
+            self.layout.label(text=f"Baking materials: {max(len(baker.wanted), 1)} left", icon="MATERIAL")
 
 
 def register():
@@ -570,16 +840,20 @@ def register():
     bpy.utils.register_class(BLOOD_PT_link)
     bpy.app.handlers.depsgraph_update_post.append(changed)
     bpy.app.handlers.load_post.append(loaded)
+    fresh_baker()
     link = Link()
     link.start()
     bpy.app.timers.register(tick, persistent=True)
 
 
 def unregister():
-    global link
+    global link, baker
     if link:
         link.stop = True
     link = None
+    if baker:
+        baker.close()
+    baker = None
     bpy.app.handlers.depsgraph_update_post.remove(changed)
     bpy.app.handlers.load_post.remove(loaded)
     bpy.utils.unregister_class(BLOOD_PT_link)

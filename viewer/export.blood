@@ -116,7 +116,8 @@ priv fn glb_material(mut g: Glb, s: Stage, m: Material, mut known: Vec<(str, u64
     let base = texture(mut g, s, m.color_image, mut known)?
     let normal = texture(mut g, s, m.normal_image, mut known)?
     let glow = texture(mut g, s, m.emission_image, mut known)?
-    let packed = if rough_and_metal(s, m) is .Some(p) { Option<u64>.Some(g.picture(p)?) } else { Option<u64>.None }
+    // Baked materials share one picture that already has both.
+    let packed = if m.rough_image != "" && m.rough_image == m.metal_image { texture(mut g, s, m.rough_image, mut known)? } else if rough_and_metal(s, m) is .Some(p) { Option<u64>.Some(g.picture(p)?) } else { Option<u64>.None }
     // A picture replaces the plain colour, as it does in Blender.
     let factor = if base is .Some(_) { "1.0,1.0,1.0" } else { three(m.color) }
     let pbr = "\"baseColorFactor\":[$factor,${num(m.alpha)}]"
@@ -125,7 +126,7 @@ priv fn glb_material(mut g: Glb, s: Stage, m: Material, mut known: Vec<(str, u64
     else { pbr.push(",\"metallicFactor\":${num(m.metallic)},\"roughnessFactor\":${num(m.roughness)}") }
     let out = "{\"name\":${quoted(m.name)},\"doubleSided\":true,\"pbrMetallicRoughness\":{$pbr}"
     if normal is .Some(t) { out.push(",\"normalTexture\":{\"index\":$t}") }
-    if m.alpha < 1.0 { out.push(",\"alphaMode\":\"BLEND\"") }
+    if m.alpha < 1.0 || m.alpha_image != "" { out.push(",\"alphaMode\":\"BLEND\"") }
     let more: Vec<str> = []
     // glTF keeps a glow's colour at 1 or less, and its strength apart.
     let top = most(colour(m.emission, 0), most(colour(m.emission, 1), colour(m.emission, 2)))

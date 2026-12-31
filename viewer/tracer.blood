@@ -355,7 +355,7 @@ priv fn material_numbers(s: Stage, m: Material, mut out: Vec<f32>) {
         colour(m.emission, 0), colour(m.emission, 1), colour(m.emission, 2), m.roughness,
         most(m.ior, 1.0), m.transmission, m.alpha, m.coat,
         m.coat_roughness, layer(s, m.color_image), layer(s, m.rough_image), layer(s, m.metal_image),
-        layer(s, m.normal_image), layer(s, m.emission_image), 0.0f32, 0.0f32,
+        layer(s, m.normal_image), layer(s, m.emission_image), layer(s, m.alpha_image), 0.0f32,
     ] { out.push(x) }
 }
 

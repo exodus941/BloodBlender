@@ -24,7 +24,7 @@ struct Material {
     glow: vec4f,     // w roughness
     body: vec4f,     // ior, transmission, alpha, coat
     maps: vec4f,     // coat roughness, then layers: colour, roughness, metallic
-    more: vec4f,     // layers: normal, glow
+    more: vec4f,     // layers: normal, glow, see-through
 }
 struct Light {
     at: vec4f,       // w kind: 0 point, 1 sun, 2 spot, 3 area
@@ -107,15 +107,32 @@ struct Hit { t: f32, thing: u32, at: vec3f, n: vec3f, face: vec3f, color: vec3f,
 
 fn corner(i: u32) -> vec3f { return vec3f(corners[i], corners[i + 1u], corners[i + 2u]); }
 
+// How solid a surface is where a ray met it, by its picture. Anything is there from `bar` up.
+var<private> bar: f32 = 0.5;
+fn there(x: RayIntersection) -> f32 {
+    let first = things[x.instance_custom_data].first;
+    let layer = materials[palette[first.z + slots[first.y + x.primitive_index]]].more.z;
+    if (layer < 0.0) { return 1.0; }
+    let i = (first.x + x.primitive_index * 3u) * 8u; let b = x.barycentrics;
+    let uv = vec2f(corners[i + 6u], corners[i + 7u]) * (1.0 - b.x - b.y) + vec2f(corners[i + 14u], corners[i + 15u]) * b.x + vec2f(corners[i + 22u], corners[i + 23u]) * b.y;
+    return picture(layer, uv).a;
+}
+
 // The nearest surface along a ray, with its material worked out. `t` is negative for the sky.
 fn look(o: vec3f, d: vec3f) -> Hit {
     var h: Hit;
     h.t = -1.0;
-    var q: ray_query;
-    rayQueryInitialize(&q, world, RayDesc(0u, 0xFFu, 0.0, 100000.0, o, d));
-    rayQueryProceed(&q);
-    let x = rayQueryGetCommittedIntersection(&q);
-    if (x.kind == RAY_QUERY_INTERSECTION_NONE) { return h; }
+    // Past the holes in decals and the like, a few at most.
+    var x: RayIntersection; var near = 0.0;
+    for (var i = 0; i < 8; i++) {
+        var q: ray_query;
+        rayQueryInitialize(&q, world, RayDesc(0u, 0xFFu, near, 100000.0, o, d));
+        rayQueryProceed(&q);
+        x = rayQueryGetCommittedIntersection(&q);
+        if (x.kind == RAY_QUERY_INTERSECTION_NONE) { return h; }
+        if (there(x) >= bar) { break; }
+        near = x.t + 0.000002 + 0.00001 * x.t;
+    }
     h.t = x.t;
     h.thing = x.instance_custom_data;
     h.at = o + d * x.t;
@@ -171,9 +188,10 @@ fn open_way(o: vec3f, d: vec3f, far: f32) -> vec3f {
         if (x.kind == RAY_QUERY_INTERSECTION_NONE) { return pass_; }
         let first = things[x.instance_custom_data].first;
         let m = palette[first.z + slots[first.y + x.primitive_index]];
-        let clear = max(materials[m].body.y * (1.0 - materials[m].color.w), 1.0 - materials[m].body.z);
+        let hole = 1.0 - there(x);
+        let clear = max(max(materials[m].body.y * (1.0 - materials[m].color.w), 1.0 - materials[m].body.z), hole);
         if (clear < 0.01) { return vec3f(0.0); }
-        pass_ *= mix(vec3f(1.0), materials[m].color.rgb, 0.5) * clear * 0.92;
+        if (hole > 0.0) { pass_ *= hole; } else { pass_ *= mix(vec3f(1.0), materials[m].color.rgb, 0.5) * clear * 0.92; }
         from_ += d * (x.t + 0.000005 + 0.00001 * x.t + 0.000001 * (abs(from_.x) + abs(from_.y) + abs(from_.z))); left -= x.t;
         if (left <= 0.0) { return pass_; }
     }
@@ -304,7 +322,9 @@ fn trace(@builtin(global_invocation_id) id: vec3u) {
         var r = dice();
         // The first ray goes through the middle of the pixel, so that what a pixel shows does not jump about.
         let first = s == 0 && F.size.w == 0.0;
-        if (first) { r = vec4f(0.5, 0.5, 0.0, 0.0); }
+        // Half see-through is there half the time, but for the first ray, which must not jump about.
+        bar = max(dice().x, 0.004);
+        if (first) { r = vec4f(0.5, 0.5, 0.0, 0.0); bar = 0.5; }
         let spot = (vec2f(id.xy) + 0.5 + F.shift.xy + (r.xy - 0.5) * F.shift.z - F.size.xy * 0.5) / F.size.y * 2.0 * F.ahead.w;
         let aim = F.ahead.xyz + F.right.xyz * spot.x - F.up.xyz * spot.y;
         let lens = disc(r.zw) * F.eye.w;
