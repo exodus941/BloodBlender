@@ -881,7 +881,6 @@ pub fn window(rehearsal: Option<Rehearsal>, start_hidden: bool) -> u8 needs { Ar
     }
     look.wide = w
     look.high = h
-    look.skin = std.text.parse_u64(std.sys.Env.var("BB_SKIN") ?? "0") catch { _ => 0 }
     let title = if look.alone { stage.scene.name.clone() } else { "BloodBlender" }
     let mode = if rehearsal is .Some(_) { ui.SurfaceMode.Headless { scale: .Scale1x } } else { ui.SurfaceMode.Standard { start_hidden, min_w_pt: 560.0, min_h_pt: 420.0 } }
 

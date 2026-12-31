@@ -98,7 +98,6 @@ pub struct Look {
     pub drawer: Drawer = .Shut
     /// The settings on show: a place in `TABS`.
     pub tab: u64 = 0
-    pub skin: u64 = 0
     pub bar: bool = true
     /// The view was set beforehand, by a rehearsal.
     pub fixed: bool = false
@@ -479,39 +478,40 @@ priv fn Look.has_tab(s: Look, i: u64) -> bool {
 /// The tab on show. One that has gone gives way to the list it belongs to.
 pub fn Look.shown_tab(s: Look) -> u64 { if s.has_tab(s.tab) { s.tab } else if s.tab > TAB_LIGHTS { TAB_LIGHTS } else { 3 } }
 
-/// The tabs, in as many rows as the width needs, with the rows about as long as each other.
+/// The tabs, in as many rows as the width needs, with the rows about as long as each other. The one on show has the
+/// colour of what is below, and a red line under it.
 priv fn tab_strip(s: Look, mut v: ui.View<Msg>) {
     let t = ui.Theme.dark()
     let tabs: Vec<u64> = []
     for i in 0..TABS.len { if s.has_tab(i) { tabs.push(i) } }
     let most_ = most_u64((PANEL / (TAB_WIDE + 4.0)).to_u64(), 1)
     let rows = (tabs.len() + most_ - 1) / most_
-    let gap: f32 = [1.0f32, 4.0, 2.0][s.skin]
-    let around = v.style(ui.Style { bg: .Some(t.bg), pad: [ui.Insets { bottom: 1.0 }, ui.Insets.xy(PAD, 12.0), ui.Insets.xy(8.0, 8.0)][s.skin] })
+    let gap: f32 = 1.0
+    let high: f32 = 30.0
+    let around = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets { bottom: 1.0 } })
     v.col("rows", ui.Box { style: around, w: .Fill, gap }) { mut v =>
         let at: u64 = 0
         for r in 0..rows {
             // The first rows take what does not divide evenly.
             let n = tabs.len() / rows + if r < tabs.len() % rows { 1 } else { 0 }
             // Whole widths, as a divider that falls between two pixels does not show.
-            let room = PANEL - [0.0f32, PAD * 2.0, 16.0][s.skin] - gap * (n - 1).to_f32()
+            let room = PANEL - gap * (n - 1).to_f32()
             let (each, left) = (room.to_u64() / n, room.to_u64() % n)
             v.row("row$r", ui.Box { w: .Fill, gap }) { mut v =>
                 for c in 0..n {
                     let i = tabs[at + c]
                     let on_ = i == s.shown_tab()
-                    let fill = if s.skin == 0 { if on_ { t.surface } else { ui.Color.from_rgb(0x222226u32, 1.0) } } else if s.skin == 1 { if on_ { t.accent } else { t.border } } else if on_ { ui.Color.from_rgb(0x3a3a40u32, 1.0) } else { t.surface }
-                    let high: f32 = if s.skin == 0 { 30.0 } else { 28.0 }
+                    let fill = if on_ { t.surface } else { ui.Color.from_rgb(0x222226u32, 1.0) }
                     let st = v.style(ui.Style {
                         bg: .Some(fill), hover_bg: if on_ { .None } else { .Some(ui.Color.from_rgb(0x3f3f46u32, 1.0)) }
-                        radius: [0.0f32, 6.0, 4.0][s.skin], text_align: .Some(.Center), pad: ui.Insets.xy(4.0, high / 2.0 - 8.0)
+                        radius: 0.0, text_align: .Some(.Center), pad: ui.Insets { left: 4.0, right: 4.0, top: high / 2.0 - 7.0, bottom: high / 2.0 - 9.0 }
                         font: ui.Font.sized(12.0, 0u8), color: .Some(if on_ { t.text } else { t.muted })
                     })
                     let mark = v.style(ui.Style { bg: .Some(if on_ { t.accent } else { fill }) })
                     v.col("cell$i", ui.Box { w: .Fixed { pt: (each + if c < left { 1 } else { 0 }).to_f32() } }) { mut v =>
-                        if s.skin == 0 { v.rect("mark", ui.Box { style: mark, w: .Fill, h: .Fixed { pt: 2.0 } }) }
                         v.button_box("tab$i", TABS[i], .Fill, .Fixed { pt: high }, st, Msg.Tab(i))
                         v.describe(if on_ { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+                        v.rect("mark", ui.Box { style: mark, w: .Fill, h: .Fixed { pt: 2.0 } })
                     }
                 }
             }
