@@ -402,7 +402,7 @@ priv fn all_lights(s: Stage, l: Lighting) -> Vec<f32> {
 }
 
 /// Everything about the scene but the meshes themselves.
-priv fn Tracer.place(mut t: Tracer, d: bgpu.Device, s: Stage, l: Lighting) needs { Card } {
+priv fn Tracer.place(mut t: Tracer, d: bgpu.Device, s: Stage, l: Lighting, mut encoder: bgpu.CommandEncoder) needs { Card } {
     let corners: Option<(bgpu.Buffer, bgpu.Buffer)> = .None
     for p in t.parts { corners = .Some((p.corners, p.slots)) }
     let .Some((corner_buffer, slot_buffer)) = corners else { return }
@@ -462,9 +462,8 @@ priv fn Tracer.place(mut t: Tracer, d: bgpu.Device, s: Stage, l: Lighting) needs
         for old in t.tlas { d.drop(old) }
         t.tlas = [d.create_tlas(max_instances: room * 2, flags: bgpu_types.AccelerationStructureFlags.PREFER_FAST_TRACE)]
     }
-    let encoder = d.create_command_encoder()
+    // In the same go as meshes that changed, and after them: the card takes no scene older than what is in it.
     encoder.build_acceleration_structures([], [.{ tlas: t.tlas[0], instances: instances }])
-    let _ = d.submit([encoder.finish()])
 }
 
 /// Moves things, glows and lamps of a scene that is otherwise the same, in the buffers there are.
@@ -624,7 +623,8 @@ pub fn Tracer.draw(mut t: Tracer, d: bgpu.Device, s: Stage, shot: Shot, light: L
         tie = true
         t.past = false
     }
-    if t.shapes != s.shapes && t.same_sizes(s) {
+    let bent = t.shapes != s.shapes && t.same_sizes(s)
+    if bent {
         t.reshape(d, s, mut early)
         t.shapes = s.shapes
     }
@@ -654,13 +654,13 @@ pub fn Tracer.draw(mut t: Tracer, d: bgpu.Device, s: Stage, shot: Shot, light: L
     t.paints = s.paints
     if t.looks != s.looks || t.light != light {
         t.load_pictures(d, s)
-        t.place(d, s, light)
+        t.place(d, s, light, mut early)
         t.looks = s.looks
         t.placed = s.places
         t.light = light
         tie = true
     }
-    let moved = t.placed != s.places
+    let moved = t.placed != s.places || bent
     if moved {
         t.shift_things(d, s, light, mut early)
         t.placed = s.places

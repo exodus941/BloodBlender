@@ -33,7 +33,7 @@ An EXE enlarges a smaller picture and draws pictures in between by itself, as mu
 - Materials: Principled and Emission shaders with pictures plugged straight in show at once. Anything else, such as
   MaterialWorks, is baked by a second Blender, unseen, once you pause. Until then a plain version stands in.
   Clear coat and glass get one strength for each material. Baked materials do not animate.
-- Videos have no sound.
+- Videos have the sound of the timeline: sequencer strips and speakers. EXEs are silent.
 - A `.glb` or `.blood` file holds one pose.
 - Needs a graphics card with hardware ray tracing and Vulkan.
 - RivaTuner's overlay does not show on it. The overlay lost memory with every frame, so it is kept out.

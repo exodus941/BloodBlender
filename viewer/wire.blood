@@ -13,6 +13,8 @@ pub const VIEW: u32 = 6
 pub const SETTINGS: u32 = 7
 /// A timeline: see `motion.blood`.
 pub const MOTION: u32 = 8
+/// What is heard along the timeline, as a FLAC file.
+pub const SOUND: u32 = 9
 /// Asks Blender for its timeline, and for the scene as it stands.
 pub const RECORD: u32 = 22
 pub const AGAIN: u32 = 23
@@ -131,6 +133,8 @@ pub struct Stage {
     pub scene: Scene = Scene {}
     pub meshes: Vec<Mesh> = []
     pub pictures: Vec<Picture> = []
+    /// For videos. An EXE does not play it, so `record` leaves it out.
+    pub sound: Vec<u8> = []
     /// Goes up when a material or a picture is another one.
     pub paints: u64 = 0
     pub seat: Option<Seat> = .None
@@ -250,6 +254,8 @@ pub fn Stage.take(mut s: Stage, kind: u32, b: [u8]) fails { Bad } {
             if i < s.meshes.len() { s.meshes[i] = move last }
             s.shapes += 1
         }
+    } else if kind == SOUND {
+        s.sound = b.to_vec()
     } else if kind == MOTION {
         s.motion = read_motion(b)?
         s.motions += 1

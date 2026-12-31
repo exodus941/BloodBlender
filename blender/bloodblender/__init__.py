@@ -33,7 +33,7 @@ bl_info = {
 
 HOST, PORT = "127.0.0.1", 9797
 MAGIC = b"BB01"
-HELLO, MESH, SCENE, IMAGE, DROP, VIEW, MOTION = 1, 2, 3, 4, 5, 6, 8
+HELLO, MESH, SCENE, IMAGE, DROP, VIEW, MOTION, SOUND = 1, 2, 3, 4, 5, 6, 8, 9
 RECORD, AGAIN = 22, 23
 TICK = 0.03
 LARGEST_IMAGE = 2048
@@ -596,6 +596,22 @@ def push():
 BENDERS = {"ARMATURE", "CLOTH", "CORRECTIVE_SMOOTH", "CURVE", "HOOK", "LATTICE", "MESH_DEFORM", "SHRINKWRAP", "SIMPLE_DEFORM", "SOFT_BODY", "SURFACE_DEFORM", "WAVE", "WARP"}
 
 
+def sound():
+    """All that is heard along the timeline, as a FLAC file; empty if nothing is."""
+    scene = bpy.context.scene
+    strips = scene.sequence_editor and any(s.type == "SOUND" and not s.mute for s in scene.sequence_editor.strips_all)
+    if not strips and not any(o.type == "SPEAKER" and o.data.sound and not o.data.muted for o in scene.objects):
+        return b""
+    path = os.path.join(baker.root, "sound.flac")
+    try:
+        bpy.ops.sound.mixdown(filepath=path, check_existing=False, container="FLAC", codec="FLAC", format="S24", mixrate=48000)
+        with open(path, "rb") as f:
+            return f.read()
+    except (RuntimeError, OSError) as e:
+        print("BloodBlender: no sound,", e)
+        return b""
+
+
 def record():
     """Plays the timeline through and sends it: places, glows, and the meshes that bend."""
     scene, deps = bpy.context.scene, bpy.context.evaluated_depsgraph_get()
@@ -650,6 +666,8 @@ def record():
         size = np.maximum(all_.max(axis=(0, 1)) - lo, 1e-9)
         data = np.round((all_ - lo) / size * 65535).astype("<u2").tobytes()
         parts += [corners[k].astype("<u4").tobytes(), lo.astype("<f4").tobytes(), size.astype("<f4").tobytes(), data, b"\0" * (-len(data) % 4)]
+    # The window starts on the timeline, so the sound goes first.
+    link.send(SOUND, sound())
     link.send(MOTION, *parts)
 
 

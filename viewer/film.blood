@@ -57,22 +57,25 @@ pub fn find_ffmpeg(beside: str) -> Option<str> needs { Programs, std.sys.Fs } {
 pub fn film_ending(codec: u32) -> str { if codec == 2u32 { ".mov" } else { ".mp4" } }
 
 /// What ffmpeg is told. The numbers are close to lossless to the eye: this is the final render.
-pub fn film_command(ffmpeg: str, port: u16, codec: u32, wide: u64, high: u64, fps: f32, to: str) -> str {
+/// `sound` is a file, or empty.
+pub fn film_command(ffmpeg: str, port: u16, codec: u32, wide: u64, high: u64, fps: f32, sound: str, seconds: f32, to: str) -> str {
     let how = if codec == 0u32 { "-c:v libx264 -preset slow -crf 14 -pix_fmt yuv420p -movflags +faststart" }
         else if codec == 1u32 { "-c:v libx265 -preset medium -crf 16 -pix_fmt yuv420p10le -tag:v hvc1 -x265-params log-level=error -movflags +faststart" }
         else { "-c:v prores_ks -profile:v 3 -vendor apl0 -pix_fmt yuv422p10le" }
-    "\"$ffmpeg\" -y -loglevel error -f rawvideo -pixel_format rgba64le -video_size ${wide}x$high -framerate $fps -i tcp://127.0.0.1:$port -an -vf scale=out_color_matrix=bt709:out_range=tv,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709 -color_primaries bt709 -color_trc bt709 -colorspace bt709 -color_range tv $how \"$to\""
+    // Sound that is too short is followed by silence, and both end with the last frame.
+    let (heard, voice) = if sound == "" { ("", "-an") } else { (" -i \"$sound\"", "-map 0:v -map 1:a -af apad -t $seconds ${if codec == 2u32 { "-c:a pcm_s24le" } else { "-c:a aac -b:a 320k" }}") }
+    "\"$ffmpeg\" -y -loglevel error -f rawvideo -pixel_format rgba64le -video_size ${wide}x$high -framerate $fps -i tcp://127.0.0.1:$port$heard $voice -vf scale=out_color_matrix=bt709:out_range=tv,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709 -color_primaries bt709 -color_trc bt709 -colorspace bt709 -color_range tv $how \"$to\""
 }
 
 /// Starts ffmpeg, which then rings back. Fails if there is no line to be had.
-pub fn Pipe.start(mut p: Pipe, ffmpeg: str, codec: u32, wide: u64, high: u64, fps: f32, to: str) -> bool needs { Programs, std.sys.Net } fails { std.sys.IoError } {
+pub fn Pipe.start(mut p: Pipe, ffmpeg: str, codec: u32, wide: u64, high: u64, fps: f32, sound: str, seconds: f32, to: str) -> bool needs { Programs, std.sys.Net } fails { std.sys.IoError } {
     p.hang_up()
     let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
     let port = std.sys.Net.local_port(fd) catch { _ => 0u16 }
     let _ = try { std.sys.Net.set_nonblocking(fd, true)? }
     p.listener.push(move fd)
     if port == 0u16 { return false }
-    let command = std.sys.utf8_to_utf16_nul(film_command(ffmpeg, port, codec, wide, high, fps, to))
+    let command = std.sys.utf8_to_utf16_nul(film_command(ffmpeg, port, codec, wide, high, fps, sound, seconds, to))
     // `STARTUPINFOW` is 104 bytes that start with their own number; `PROCESS_INFORMATION` is two handles and two ids.
     let startup: Vec<u8> = Vec.filled(104, 0u8)
     startup[0] = 104u8
@@ -157,6 +160,13 @@ pub fn film_size(output: Vec<u32>, choice: u32) -> (u64, u64) {
     // A tall picture is measured across.
     let (a, b) = if choice != 0u32 && w < h { (high, high * h / w) } else { (high * w / h, high) }
     (most_u64(a / 2 * 2, 2), most_u64(b / 2 * 2, 2))
+}
+
+test "a video has sound only if there is some" {
+    let quiet = film_command("ffmpeg", 1u16, 0u32, 2, 2, 24.0, "", 2.0, "a.mp4")
+    assert quiet.contains(" -an ") && !quiet.contains("-map")
+    assert film_command("ffmpeg", 1u16, 0u32, 2, 2, 24.0, "a.flac", 2.0, "a.mp4").contains("-i \"a.flac\" -map 0:v -map 1:a -af apad -t 2.0 -c:a aac")
+    assert film_command("ffmpeg", 1u16, 2u32, 2, 2, 24.0, "a.flac", 2.0, "a.mov").contains("-c:a pcm_s24le")
 }
 
 test "a video keeps Blender's shape, in even numbers" {

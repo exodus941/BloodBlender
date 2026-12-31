@@ -169,6 +169,8 @@ pub fn export_all(from: str, to: str, settings: str) needs { OwnFile, std.sys.Ho
 priv struct Reel {
     on: bool = false
     path: str = ""
+    /// The mix, as a file of its own until the video is finished.
+    sound: str = ""
     wide: u64 = 0
     high: u64 = 0
     frames: u64 = 0
@@ -199,10 +201,16 @@ priv fn begin_film(mut r: Reel, mut pipe: Pipe, stage: Stage, k: Knobs, to: str)
     let .Some(ffmpeg) = find_ffmpeg(beside) else { return .Some("Video needs ffmpeg. Put ffmpeg.exe beside BloodBlender.exe, or install it.") }
     let (wide, high) = film_size(stage.scene.output, k.size)
     let fps = if stage.motion.frames > 0 { stage.motion.fps } else { 24.0 }
-    let started = pipe.start(ffmpeg, k.codec, wide, high, fps, to) catch { _ => false }
-    if !started { return .Some("ffmpeg would not start") }
+    // The mix lies beside the video until ffmpeg is done with it.
+    let sound = if stage.sound.len() > 0 { "$to.flac" } else { "" }
+    if sound != "" { let _ = try { std.sys.Fs.write(sound, stage.sound.clone())? } catch { _ => return .Some("The sound could not be written. Is the disk full?") } }
+    let started = pipe.start(ffmpeg, k.codec, wide, high, fps, sound, most_u64(stage.motion.frames, 1).to_f32() / fps, to) catch { _ => false }
+    if !started {
+        if sound != "" { let _ = try { std.sys.Fs.remove(sound)? } }
+        return .Some("ffmpeg would not start")
+    }
     r = Reel {
-        on: true, path: to.clone(), wide, high, frames: most_u64(stage.motion.frames, 1)
+        on: true, path: to.clone(), sound, wide, high, frames: most_u64(stage.motion.frames, 1)
         need: if k.care == 0u32 { 64 } else if k.care == 1u32 { 256 } else { 1024 }
         begun: std.perf.now_ns(), waiting: std.bytes.Bytes.with_capacity(0)
     }
@@ -231,12 +239,19 @@ priv fn glance(b: [u8], wide: u64, high: u64) -> (Vec<u8>, u64, u64) {
 /// picture to show once a frame is finished, or words once it is all over.
 priv enum Step { Working, Shown(Vec<u8>, u64, u64), Over(str) }
 
+/// Takes the mix away again.
+priv fn Reel.hush(mut r: Reel) needs { std.sys.Host } {
+    if r.sound != "" { let _ = try { std.sys.Fs.remove(r.sound)? } }
+    r.sound = ""
+}
+
 priv fn film_step(mut r: Reel, mut pipe: Pipe, mut stage: Stage, k: Knobs, d: bgpu.Device, mut t: Tracer) -> Step needs { Card, Programs, std.sys.Host } fails { bgpu.Error } {
     if r.ending {
         if pipe.running() { return .Working }
         let good = pipe.ended_well()
         pipe.hang_up()
         r.on = false
+        r.hush()
         let took = (std.perf.now_ns() - r.begun).to_f32() / 1000000000.0
         return .Over(if good { "Saved ${leaf(r.path)} in ${span(took)}" } else { "ffmpeg could not write the video" })
     }
@@ -244,12 +259,14 @@ priv fn film_step(mut r: Reel, mut pipe: Pipe, mut stage: Stage, k: Knobs, d: bg
         if pipe.running() && std.perf.now_ns() - r.begun < 20000000000 { return .Working }
         pipe.hang_up()
         r.on = false
+        r.hush()
         return .Over("ffmpeg did not answer")
     }
     if r.from < r.waiting.len() {
         let .Some(at) = pipe.give(r.waiting, r.from) else {
             pipe.hang_up()
             r.on = false
+            r.hush()
             return .Over("ffmpeg stopped early. Is the disk full?")
         }
         r.from = at
@@ -458,6 +475,7 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
             if reel.on {
                 pipe.hang_up()
                 let _ = try { std.sys.Fs.remove(reel.path)? }
+                reel.hush()
                 reel = new_reel()
                 let _ = line.ask(AGAIN)
             }
@@ -619,6 +637,7 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
                 if r.scene == "live" {
                     // What came over the line, to look at or to export later.
                     let kept = stage.record()
+                    if stage.sound.len() > 0 { kept.push_bytes(message(SOUND, stage.sound).view_of()) }
                     let _ = try { std.sys.Fs.write("${r.picture}.bb01", kept.view_of().to_vec())? } catch { _ => return 8u8 }
                 }
                 return if sh.screenshot(r.picture) { 0u8 } else { 7u8 }
