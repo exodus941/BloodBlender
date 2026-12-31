@@ -525,7 +525,7 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
         } else {
             // ── The picture ──
             let playing = look.knobs.playing && look.frames > 1
-            if keep != "" && look.alone { look.knobs.frame = (look.knobs.frame.to_u64() + 1).to_f32() } else if playing {
+            if keep != "" && !keep.ends_with("rest") && look.alone { look.knobs.frame = (look.knobs.frame.to_u64() + 1).to_f32() } else if playing {
                 look.knobs.frame += (now - last).to_f32() / 1000000000.0 * stage.motion.fps
                 while look.knobs.frame >= look.frames.to_f32() { look.knobs.frame -= look.frames.to_f32() }
             }
@@ -575,7 +575,7 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
                 let between = moved && playing && keep == "" && cost > 13.0 && now - full < 40000000 && !resized || (keep.ends_with("between") && moved && frames > 6 && frames % 2 == 1)
                 let n = if clean { 160 } else if keep != "" { 4 } else if between { 1 } else if stale { quick } else { each }
                 let begun = std.perf.now_ns()
-                let pixels = t.draw(d, stage, shot, light, finish, Take { each: n, wide, high, out_wide, out_high, between, late: playing && keep == "" })?
+                let pixels = t.draw(d, stage, shot, light, finish, Take { each: n, wide, high, out_wide, out_high, between, late: playing && keep == "", fsr: look.knobs.enlarge == 1u32 })?
                 look.shot = shot
                 let end = std.perf.now_ns()
                 let ms = (end - begun).to_f32() / 1000000.0

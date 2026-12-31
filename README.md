@@ -14,6 +14,7 @@ Plasticity: connect its own bridge to Blender. Its meshes then arrive here too.
 | Drag, right drag, wheel | Turn, slide, zoom. This takes the view over from Blender |
 | Settings, Look through | Blender's 3D view, any camera in the file, or a view of your own |
 | Settings, Quality | How large it draws before it enlarges the picture: half, two thirds, or all |
+| Settings, Upscaler | How it enlarges: its own way, or AMD's FSR 3. An EXE keeps the choice |
 
 | Export | Gives |
 |---|---|
@@ -48,4 +49,6 @@ Then zip `blender\bloodblender` for the add-on.
 
 AGPL-3.0, see `LICENSE`. An exported EXE contains this program, so it is under the AGPL too. Your models are not.
 
-`vendor/bgpu` is bgpu at e347f0c (MIT). Icons are Tabler (MIT).
+`vendor/bgpu` is bgpu at e347f0c (MIT), with the change in its `CHANGES.md`. Icons are Tabler (MIT).
+`viewer/fsr_shaders.blood` is AMD's FSR 3.1 upscaler (MIT, `vendor/fsr3/LICENSE.txt`), made from FidelityFX SDK v1.1.4
+by `vendor/fsr3/build.py`.

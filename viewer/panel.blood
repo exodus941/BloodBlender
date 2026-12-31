@@ -22,6 +22,8 @@ pub struct Knobs {
     pub tone: u32 = 0
     /// How large it is drawn before it is enlarged: 0 fast, 1 balanced, 2 every pixel, 3 as fits the card.
     pub quality: u32 = 1
+    /// How it is enlarged: 0 this program's own way, 1 AMD's FSR 3.
+    pub enlarge: u32 = 0
     pub at_x: f32 = 0.0
     pub at_y: f32 = 0.0
     pub at_z: f32 = 0.6
@@ -62,7 +64,7 @@ pub enum Drawer { Shut, Settings, Export }
 @derive(Copy, Eq)
 pub enum Msg {
     Grab(f32, f32, bool), Drag(f32, f32), Let, Zoom(f32)
-    Turn(Knob, f32), Eye(u32), Camera(u32), Light(u32), Tone(u32), Quality(u32), Codec(u32), Size(u32), Care(u32), Still(u32)
+    Turn(Knob, f32), Eye(u32), Camera(u32), Light(u32), Tone(u32), Quality(u32), Enlarge(u32), Codec(u32), Size(u32), Care(u32), Still(u32)
     Frame, Do(Job), Open(Drawer), Bar, Play, Seek(f32)
 }
 
@@ -259,6 +261,8 @@ priv fn settings(s: Look, mut v: ui.View<Msg>) {
         choice(mut v, "eye", "Look through", ["Orbit", "3D view", "Camera"], s.knobs.eye, INNER, |i| Msg.Eye(i.to_u32()))
         if s.knobs.eye == 2u32 { camera_list(s, mut v) }
         choice(mut v, "quality", "Quality", ["Fast", "Balanced", "Full"], s.knobs.quality, INNER, |i| Msg.Quality(i.to_u32()))
+        // Every pixel drawn leaves nothing to enlarge.
+        if s.knobs.quality != 2u32 { choice(mut v, "enlarge", "Upscaler", ["Built-in", "FSR 3"], s.knobs.enlarge, INNER, |i| Msg.Enlarge(i.to_u32())) }
         press(mut v, "frame", "Show everything", ICON_FOCUS, false, .Fill, Msg.Frame)
     }
     v.col("look", ui.Box { gap: 12.0 }) { mut v =>
@@ -431,6 +435,7 @@ pub fn on(mut s: Look, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
         .Light(i) => s.knobs.light = i
         .Tone(i) => s.knobs.tone = i
         .Quality(i) => s.knobs.quality = i
+        .Enlarge(i) => s.knobs.enlarge = i
         .Codec(i) => s.knobs.codec = i
         .Size(i) => s.knobs.size = i
         .Care(i) => s.knobs.care = i

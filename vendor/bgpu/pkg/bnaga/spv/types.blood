@@ -390,7 +390,7 @@ priv fn array_size(m: bnaga.Module, size: bnaga.ArraySize) -> Option<u32> fails 
 }
 
 /// Declares type `ty` of the module.
-priv fn declare_stored(mut w: Writer, m: bnaga.Module, ty: bnaga.TypeId, has_bool: bool) fails { Error } {
+priv fn declare_stored(mut w: Writer, m: bnaga.Module, ty: bnaga.TypeId, unseen: bool) fails { Error } {
     let i = m.types.inner(ty)
     request_type(mut w, i)?
     let id: u32 = 0
@@ -398,8 +398,7 @@ priv fn declare_stored(mut w: Writer, m: bnaga.Module, ty: bnaga.TypeId, has_boo
         id = new_id(mut w)
         match i {
             .Array { base, size, stride } => {
-                // Nothing a host can see holds booleans, so they need no layout.
-                if !has_bool { decorate(mut w, id, DECO_ARRAY_STRIDE, [stride]) }
+                if !unseen { decorate(mut w, id, DECO_ARRAY_STRIDE, [stride]) }
                 declare_array(mut w, m, id, stored_type(w, base), size)?
             }
             .BindingArray { base, size } => declare_array(mut w, m, id, stored_type(w, base), size)?
@@ -409,7 +408,7 @@ priv fn declare_stored(mut w: Writer, m: bnaga.Module, ty: bnaga.TypeId, has_boo
                 for k in 0..members.len {
                     let f = m.types.member(members, k)
                     if m.types.inner(f.ty) is .Array { size: .Dynamic, .. } { runtime = true }
-                    decorate_member(mut w, m, id, k, f, !has_bool)
+                    decorate_member(mut w, m, id, k, f, !unseen)
                     ids.push(stored_type(w, f.ty))
                 }
                 if runtime { decorate(mut w, id, DECO_BLOCK, []) }
@@ -443,6 +442,26 @@ priv fn decorate_member(mut w: Writer, m: bnaga.Module, id: u32, index: u32, f: 
         put(mut w.annotations, OP_MEMBER_DECORATE, [id, index, DECO_COL_MAJOR])
         put(mut w.annotations, OP_MEMBER_DECORATE, [id, index, DECO_MATRIX_STRIDE, stride])
     }
+}
+
+/// For each type, whether a buffer or the like holds it. Vulkan forbids a layout on any other
+/// (VUID-StandaloneSpirv-None-10684).
+priv fn host_types(m: bnaga.Module) -> Vec<bool> {
+    let seen: Vec<bool> = []
+    for _ in 0..m.types.items.len() { seen.push(false) }
+    for g in m.globals { if !(g.space is .Function | .Private | .WorkGroup) { seen[g.ty.ix.to_u64()] = true } }
+    if m.special.external_texture_params is .Some(ty) { seen[ty.ix.to_u64()] = true }
+    // A type comes after those it is made of.
+    for k in 0..seen.len() {
+        let i = seen.len() - 1 - k
+        if !seen[i] { continue }
+        match m.types.inner(bnaga.TypeId { ix: i.to_u32() }) {
+            .Array { base, .. } | .BindingArray { base, .. } => seen[base.ix.to_u64()] = true
+            .Struct { members, .. } => for j in 0..members.len { seen[m.types.member(members, j).ty.ix.to_u64()] = true }
+            _ => {}
+        }
+    }
+    seen
 }
 
 /// Whether booleans are part of the type, given the types before it.

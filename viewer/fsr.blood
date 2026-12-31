@@ -1,0 +1,253 @@
+/// AMD's FSR 3 upscaler, as the second way to enlarge a picture. Its shaders are in fsr_shaders.blood, made from
+/// AMD's own by vendor/fsr3/build.py. This file does what AMD's ffx_fsr3upscaler.cpp does for a game.
+namespace bloodblender
+
+/// Hands FSR what it asks of a game: colour in linear light, depth, and how far each pixel moved.
+pub const FEED_WGSL: str = r#"
+struct Feed { size: vec2f, shift: vec2f, half: f32, near: f32, a: f32, b: f32 }
+@group(0) @binding(0) var<uniform> P: Feed;
+@group(0) @binding(1) var<storage, read> from_: array<vec4f>;
+@group(0) @binding(2) var<storage, read> paint: array<vec4f>;
+@group(0) @binding(3) var<storage, read> guide: array<vec4f>;
+@group(0) @binding(4) var<storage, read> track: array<vec4f>;
+@group(0) @binding(5) var colour: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(6) var depth: texture_storage_2d<r32float, write>;
+@group(0) @binding(7) var motion: texture_storage_2d<rg16float, write>;
+
+@compute @workgroup_size(8, 8)
+fn feed(@builtin(global_invocation_id) id: vec3u) {
+    if (f32(id.x) >= P.size.x || f32(id.y) >= P.size.y) { return; }
+    let i = id.y * u32(P.size.x) + id.x; let here = vec2f(id.xy) + 0.5 + P.shift;
+    textureStore(colour, id.xy, vec4f(clamp(from_[i].rgb * paint[i].rgb, vec3f(0.0), vec3f(60000.0)), 1.0));
+    // `guide` has the way along the ray; a depth is straight ahead. Near is 1 and far is 0.
+    let slope = (here - P.size * 0.5) / P.size.y * 2.0 * P.half;
+    let z = guide[i].w / length(vec3f(slope, 1.0));
+    textureStore(depth, id.xy, vec4f(select(min(P.near / max(z, P.near), 1.0), 0.0, guide[i].w >= 1e8)));
+    let way = track[i];
+    textureStore(motion, id.xy, vec4f(select(vec2f(0.0), way.xy - here, way.w == 1.0 || way.w == 3.0), 0.0, 0.0));
+}
+"#
+
+/// What FSR made, toned for the screen.
+pub const SHOW_WGSL: str = r#"
+@group(0) @binding(1) var made: texture_2d<f32>;
+
+@compute @workgroup_size(8, 8)
+fn show(@builtin(global_invocation_id) id: vec3u) {
+    if (f32(id.x) >= P.out.x || f32(id.y) >= P.out.y) { return; }
+    let i = id.y * u32(P.out.x) + id.x; let c = graded(textureLoad(made, id.xy, 0).rgb);
+    shown[i] = vec4f(c, 1.0);
+    put(id.xy, i, c);
+}
+"#
+
+/// FSR's pyramid is made in blocks of 64 pixels and needs more than one.
+pub const FSR_LEAST: u64 = 160
+
+priv const NEAR: f32 = 0.05
+/// How much FSR sharpens afterwards, from 0 to 1. Its lowest still sharpens a little.
+priv const SHARP: f32 = 0.0
+
+/// The passes in the order they run. The feed is before them and the show after.
+priv const PASSES: u64 = 9
+
+pub struct Fsr {
+    priv feed: bgpu.ComputePipeline
+    priv show: bgpu.ComputePipeline
+    priv passes: Vec<bgpu.ComputePipeline> = []
+    priv feeding: bgpu.Buffer
+    priv constants: bgpu.Buffer
+    priv blocks: bgpu.Buffer
+    priv sharpen: bgpu.Buffer
+    priv sampler: bgpu.Sampler
+    priv near: Vec<bgpu.Buffer> = []
+    priv textures: Vec<bgpu.Texture> = []
+    /// The feed and the show, then each pass on even pictures, then on odd ones.
+    priv ends: Vec<bgpu.BindGroup> = []
+    priv groups: Vec<bgpu.BindGroup> = []
+    priv size: [u64; 4] = [0; 4]
+    priv into: Vec<bgpu.Buffer> = []
+    /// Pictures since the last fresh start, and altogether.
+    priv run: u64 = 0
+    priv turn: u64 = 0
+    priv shift: [f32; 2] = [0.0, 0.0]
+}
+
+/// What the card needs beyond ray tracing to run FSR.
+pub fn fsr_features() -> bgpu_types.Features { bgpu_types.Features.TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES.union(bgpu_types.Features.CLEAR_TEXTURE) }
+
+/// How many shifts to go round before the first comes again: more, the more it is enlarged.
+pub fn fsr_shifts(wide: u64, out_wide: u64) -> u64 {
+    let k = out_wide.to_f32() / most(wide.to_f32(), 1.0)
+    most_u64((8.0 * k * k).to_u64(), 1)
+}
+
+pub fn Fsr.new(d: bgpu.Device) -> Fsr needs { Card } {
+    let small = bgpu_types.BufferUsages.UNIFORM | bgpu_types.BufferUsages.COPY_DST
+    let feed = d.create_shader_module(label: "fsr feed", source: .Wgsl(FEED_WGSL))
+    let show_text = "$TONE_WGSL$SHOW_WGSL"
+    let show = d.create_shader_module(label: "fsr show", source: .Wgsl(show_text))
+    let passes: Vec<bgpu.ComputePipeline> = []
+    for text in [FSR_PREPARE_INPUTS, FSR_LUMA_PYRAMID, FSR_EXPOSURE, FSR_SHADING_CHANGE_PYRAMID, FSR_SHADING_CHANGE, FSR_PREPARE_REACTIVITY, FSR_LUMA_INSTABILITY, FSR_ACCUMULATE, FSR_RCAS] {
+        let m = d.create_shader_module(label: "fsr", source: .Wgsl(text))
+        passes.push(d.create_compute_pipeline(label: "fsr", module: m, entry_point: "main"))
+    }
+    Fsr {
+        feed: d.create_compute_pipeline(label: "fsr feed", module: feed, entry_point: "feed")
+        show: d.create_compute_pipeline(label: "fsr show", module: show, entry_point: "show")
+        passes
+        feeding: d.create_buffer(size: 32, usage: small)
+        constants: d.create_buffer(size: 176, usage: small)
+        blocks: d.create_buffer(size: 32, usage: small)
+        sharpen: d.create_buffer(size: 16, usage: small)
+        sampler: d.create_sampler(mag_filter: .Linear, min_filter: .Linear, mipmap_filter: .Nearest)
+    }
+}
+
+/// Whether it is tied to these buffers, which are made anew at every other size.
+pub fn Fsr.fits(f: Fsr, shown: bgpu.Buffer) -> bool { f.into.len() == 1 && f.into[0] == shown }
+
+/// Starts over at the next picture, as after a cut.
+pub fn Fsr.restart(mut f: Fsr) { f.run = 0 }
+
+priv fn look_at(binding: u32, v: bgpu.TextureView) -> bgpu.BindGroupEntry { bgpu.BindGroupEntry { binding, resource: .TextureView(v) } }
+priv fn all_of(binding: u32, b: bgpu.Buffer) -> bgpu.BindGroupEntry { bgpu.BindGroupEntry { binding, resource: b.as_entire_binding() } }
+
+/// Lets go of everything as large as the picture.
+priv fn Fsr.clear(mut f: Fsr, d: bgpu.Device) needs { Card } {
+    for g in f.groups { d.drop(g) }
+    for g in f.ends { d.drop(g) }
+    for x in f.textures { d.destroy(x) }
+    for b in f.near { d.destroy(b) }
+    f.groups = []
+    f.ends = []
+    f.textures = []
+    f.near = []
+}
+
+/// Makes textures for this size, and ties them to `light` and the rest, and to where the picture goes.
+pub fn Fsr.lay(mut f: Fsr, d: bgpu.Device, wide: u64, high: u64, out_wide: u64, out_high: u64, light: bgpu.Buffer, paint: bgpu.Buffer, guide: bgpu.Buffer, track: bgpu.Buffer, ending: bgpu.Buffer, shown: bgpu.Buffer, out: bgpu.Buffer) needs { Card } {
+    f.clear(d)
+    f.size = [wide, high, out_wide, out_high]
+    f.into = [shown]
+    f.run = 0
+    let how = bgpu_types.TextureUsages.TEXTURE_BINDING | bgpu_types.TextureUsages.STORAGE_BINDING | bgpu_types.TextureUsages.COPY_DST
+    let views: Vec<bgpu.TextureView> = []
+    let (w, h, hw, hh, ow, oh) = (wide.to_u32(), high.to_u32(), (wide / 2).to_u32(), (high / 2).to_u32(), out_wide.to_u32(), out_high.to_u32())
+    let list: Vec<(u32, u32, bgpu_types.TextureFormat)> = [
+        (w, h, .Rgba16Float), (w, h, .R32Float), (w, h, .Rg16Float),          // 0 colour, 1 depth, 2 motion
+        (w, h, .Rg16Float), (w, h, .R32Float), (w, h, .R16Float),            // 3 widened motion, 4 widened depth, 5 farthest depth, then unsteadiness
+        (w, h, .R16Float), (w, h, .R16Float), (hw, hh, .R16Float),           // 6 and 7 brightness, 8 farthest depth at half size
+        (1, 1, .Rgba32Float), (hw, hh, .R8Unorm), (w, h, .Rgba8Unorm),       // 9 exposure, 10 changed shading, 11 masks
+        (ow, oh, .R8Unorm), (w, h, .R8Unorm), (w, h, .R8Unorm),              // 12 locks, 13 and 14 how much is gathered
+        (w, h, .Rgba16Float), (w, h, .Rgba16Float),                          // 15 and 16 brightness over time
+        (ow, oh, .Rgba16Float), (ow, oh, .Rgba16Float), (ow, oh, .Rgba16Float), // 17 and 18 the picture over time, 19 sharpened
+        (1, 1, .R8Unorm),                                                    // 20 nothing reacts
+    ]
+    for (x, y, format) in list {
+        let t = d.create_texture(label: "fsr", size: .{ width: x, height: y }, format: format, usage: how)
+        f.textures.push(t)
+        views.push(d.create_view(t))
+    }
+    // The pyramid, 21, with a view of each level.
+    let levels: u32 = 0
+    let edge = most_u64(hw.to_u64(), hh.to_u64())
+    while edge > 0 { levels += 1; edge /= 2 }
+    let pyramid = d.create_texture(label: "fsr pyramid", size: .{ width: hw, height: hh }, format: .Rg16Float, usage: how, mip_level_count: levels)
+    f.textures.push(pyramid)
+    let whole = d.create_view(pyramid)
+    let level: Vec<bgpu.TextureView> = []
+    for i in 0..6u32 { level.push(d.create_view(pyramid, .{ base_mip_level: i, mip_level_count: .Some(1) })) }
+    let near = d.create_buffer(label: "fsr near", size: wide * high * 4, usage: bgpu_types.BufferUsages.STORAGE | bgpu_types.BufferUsages.COPY_DST)
+    f.near = [near]
+
+    f.ends = [
+        d.create_bind_group(layout: d.get_bind_group_layout(f.feed, 0u32), entries: [
+            all_of(0, f.feeding), all_of(1, light), all_of(2, paint), all_of(3, guide), all_of(4, track), look_at(5, views[0]), look_at(6, views[1]), look_at(7, views[2]),
+        ]),
+        d.create_bind_group(layout: d.get_bind_group_layout(f.show, 0u32), entries: [all_of(0, ending), look_at(1, views[19]), all_of(3, out), all_of(7, shown)]),
+    ]
+    let linear = bgpu.BindGroupEntry { binding: 31, resource: .Sampler(f.sampler) }
+    for odd in 0..2u64 {
+        // What the last picture wrote is read in this one.
+        let even = 1 - odd
+        let sets: Vec<Vec<bgpu.BindGroupEntry>> = [
+            [look_at(0, views[2]), look_at(1, views[1]), look_at(2, views[0]), look_at(3, views[3]), look_at(4, views[4]), all_of(5, near), look_at(6, views[5]), look_at(7, views[6 + odd]), all_of(8, f.constants)],
+            [look_at(0, views[6 + odd]), look_at(1, views[5]), look_at(3, views[8]), look_at(10, level[5]), all_of(11, f.constants), all_of(12, f.blocks)],
+            [look_at(3, views[9]), look_at(10, level[5]), all_of(11, f.constants), all_of(12, f.blocks)],
+            [look_at(0, views[6 + odd]), look_at(1, views[6 + even]), look_at(2, views[3]), look_at(3, views[9]), look_at(5, level[0]), look_at(6, level[1]), look_at(7, level[2]), look_at(8, level[3]), look_at(9, level[4]), look_at(10, level[5]), all_of(11, f.constants), all_of(12, f.blocks)],
+            [look_at(0, whole), look_at(1, views[10]), all_of(2, f.constants), linear],
+            [all_of(0, near), look_at(1, views[3]), look_at(2, views[4]), look_at(3, views[20]), look_at(4, views[20]), look_at(5, views[13 + odd]), look_at(6, views[10]), look_at(7, views[6 + odd]), look_at(8, views[9]), look_at(9, views[11]), look_at(10, views[12]), look_at(11, views[13 + even]), all_of(12, f.constants), linear],
+            [look_at(0, views[9]), look_at(1, views[11]), look_at(2, views[3]), look_at(4, views[15 + odd]), look_at(5, views[8]), look_at(6, views[6 + odd]), look_at(7, views[15 + even]), look_at(8, views[5]), all_of(9, f.constants), linear],
+            [look_at(0, views[9]), look_at(1, views[11]), look_at(2, views[3]), look_at(3, views[17 + odd]), look_at(5, views[8]), look_at(7, views[5]), look_at(8, views[0]), look_at(9, views[17 + even]), look_at(11, views[12]), all_of(12, f.constants), linear],
+            [look_at(0, views[9]), look_at(1, views[17 + even]), look_at(2, views[19]), all_of(4, f.sharpen)],
+        ]
+        for i in 0..PASSES { f.groups.push(d.create_bind_group(layout: d.get_bind_group_layout(f.passes[i], 0u32), entries: sets[i])) }
+    }
+}
+
+priv fn eighth(x: u64) -> u32 { ((x + 7) / 8).to_u32() }
+
+/// Enlarges the picture that `light` holds. `shift` is where in its pixel each ray went.
+pub fn Fsr.draw(mut f: Fsr, d: bgpu.Device, mut encoder: bgpu.CommandEncoder, half: f32, shift: [f32; 2]) needs { Card } {
+    let (wide, high, out_wide, out_high) = (f.size[0], f.size[1], f.size[2], f.size[3])
+    let (w, h, ow, oh) = (wide.to_f32(), high.to_f32(), out_wide.to_f32(), out_high.to_f32())
+    let odd = f.turn % 2
+    if f.run == 0 {
+        f.shift = shift
+        for i in [13u64, 14, 6, 7, 12] { encoder.clear_texture(f.textures[i]) }
+        // An average far above any real one is taken for none, so that the exposure starts out right.
+        let to = f.textures[9].as_image_copy()
+        d.write_texture(to, bgpu.bytes_of([0.0f32, 100000.0, 0.0, 0.0]), .{ bytes_per_row: .Some(16), rows_per_image: .Some(1) }, .{ width: 1, height: 1 })
+    }
+    encoder.clear_texture(f.textures[21])
+    encoder.clear_buffer(f.near[0])
+    d.write_buffer(f.feeding, 0, bgpu.bytes_of([w, h, shift[0], shift[1], half, NEAR, 0.0, 0.0]))
+    // FSR takes a shift the other way round: from where a ray went to the pixel's middle.
+    let sizes: [u64; 12] = [wide, high, wide, high, out_wide, out_high, out_wide, out_high, wide, high, out_wide, out_high]
+    let words: Vec<u32> = []
+    for x in sizes { words.push(x.to_u32()) }
+    for x in [
+        -0.00000011920929f32, NEAR, half * w / h, half,
+        -shift[0], -shift[1], -f.shift[0], -f.shift[1],
+        1.0 / w, 1.0 / h, w / ow, h / oh,
+        0.0, 0.0, half * w / h, fsr_shifts(wide, out_wide).to_f32(),
+        1.0 / 60.0, 1.0, 1.0, f.run.to_f32(),
+        1.0, 1.0, 1.0, 1.0 / 3.0,
+        -1.0 / 3.0, 0.0, 0.0, 0.0,
+    ] { words.push(x.to_bits()) }
+    d.write_buffer(f.constants, 0, bgpu.bytes_of(words))
+    let (bx, by) = ((wide + 63) / 64, (high + 63) / 64)
+    let mips: u32 = 0
+    let edge = most_u64(wide, high)
+    while edge > 1 && mips < 12 { mips += 1; edge /= 2 }
+    d.write_buffer(f.blocks, 0, bgpu.bytes_of([mips, (bx * by).to_u32(), 0u32, 0u32, wide.to_u32(), high.to_u32(), 0u32, 0u32]))
+    d.write_buffer(f.sharpen, 0, bgpu.bytes_of([std.f32.pow(2.0, 2.0 * SHARP - 2.0).to_bits(), 0u32, 0u32, 0u32]))
+    f.shift = shift
+
+
+    let pass = encoder.begin_compute_pass()
+    pass.set_pipeline(f.feed)
+    pass.set_bind_group(0, f.ends[0])
+    pass.dispatch_workgroups(eighth(wide), eighth(high))
+    let runs: [(u32, u32); 9] = [
+        (eighth(wide), eighth(high)), (bx.to_u32(), by.to_u32()), (1, 1), (bx.to_u32(), by.to_u32()), (eighth(wide / 2), eighth(high / 2)),
+        (eighth(wide), eighth(high)), (eighth(wide), eighth(high)), (eighth(out_wide), eighth(out_high)), (((out_wide + 15) / 16).to_u32(), ((out_high + 15) / 16).to_u32()),
+    ]
+    for i in 0..PASSES {
+        pass.set_pipeline(f.passes[i])
+        pass.set_bind_group(0, f.groups[odd * PASSES + i])
+        pass.dispatch_workgroups(runs[i].0, runs[i].1)
+    }
+    pass.set_pipeline(f.show)
+    pass.set_bind_group(0, f.ends[1])
+    pass.dispatch_workgroups(eighth(out_wide), eighth(out_high))
+    pass.end(mut encoder)
+    f.run += 1
+    f.turn += 1
+}
+
+test "FSR goes round more shifts the more it enlarges" {
+    // AMD's own counts for its performance and quality modes.
+    assert fsr_shifts(960, 1920) == 32 && fsr_shifts(1280, 1920) == 18
+}

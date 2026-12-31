@@ -510,7 +510,8 @@ fn smooth_pass(@builtin(global_invocation_id) id: vec3u) {
 }
 "#
 
-pub const FINISH_WGSL: str = r#"
+/// What both ways to finish a picture begin with: tones, and the way out to the window or a video.
+pub const TONE_WGSL: str = r#"
 struct Finish {
     size: vec2f, exposure: f32, tone: f32,
     out: vec2f,     // the size it is shown at
@@ -520,14 +521,8 @@ struct Finish {
     deep: f32,      // 1 to write 16 bits a colour, for video
     b: f32,
 }
-// `part` is how much of a pixel is new; the rest is what its surface looked like in the last picture.
 @group(0) @binding(0) var<uniform> P: Finish;
-@group(0) @binding(1) var<storage, read> from_: array<vec4f>;
-@group(0) @binding(2) var<storage, read> paint: array<vec4f>;
 @group(0) @binding(3) var<storage, read_write> into: array<u32>;
-@group(0) @binding(4) var<storage, read> track: array<vec4f>;
-@group(0) @binding(5) var<storage, read> guide: array<vec4f>;
-@group(0) @binding(6) var<storage, read> last: array<vec4f>;
 @group(0) @binding(7) var<storage, read_write> shown: array<vec4f>;
 
 fn filmic(x: vec3f) -> vec3f { return clamp(x * (2.51 * x + 0.03) / (x * (2.43 * x + 0.59) + 0.14), vec3f(0.0), vec3f(1.0)); }
@@ -539,12 +534,34 @@ fn neutral(c_: vec3f) -> vec3f {
     let new_ = 1.0 - 0.0576 / (peak - 0.52);
     return mix(vec3f(new_), c * new_ / peak, 1.0 / (0.15 * (peak - new_) + 1.0));
 }
-fn screen(i: u32) -> vec3f {
-    var c = max(from_[i].rgb * paint[i].rgb * P.exposure, vec3f(0.0));
+fn graded(light: vec3f) -> vec3f {
+    var c = max(light * P.exposure, vec3f(0.0));
     if (P.tone < 0.5) { c = filmic(c * 0.8); } else if (P.tone < 1.5) { c = neutral(c); }
     c = clamp(c, vec3f(0.0), vec3f(1.0));
     return select(1.055 * pow(c, vec3f(1.0 / 2.4)) - 0.055, c * 12.92, c <= vec3f(0.0031308));
 }
+fn put(at: vec2u, i: u32, c: vec3f) {
+    if (P.deep > 0.5) {
+        let v = vec3u(clamp(c, vec3f(0.0), vec3f(1.0)) * 65535.0 + 0.5);
+        into[i * 2u] = v.r | (v.g << 16u); into[i * 2u + 1u] = v.b | 0xFFFF0000u;
+        return;
+    }
+    let grain = (fract(52.9829189 * fract(dot(vec2f(at), vec2f(0.06711056, 0.00583715)))) - 0.5) / 255.0;
+    let q = vec3u(clamp((c + grain) * 255.0 + 0.5, vec3f(0.0), vec3f(255.0)));
+    into[i] = q.b | (q.g << 8u) | (q.r << 16u) | 0xFF000000u;
+}
+"#
+
+/// Goes after `TONE_WGSL`.
+pub const FINISH_WGSL: str = r#"
+// `part` is how much of a pixel is new; the rest is what its surface looked like in the last picture.
+@group(0) @binding(1) var<storage, read> from_: array<vec4f>;
+@group(0) @binding(2) var<storage, read> paint: array<vec4f>;
+@group(0) @binding(4) var<storage, read> track: array<vec4f>;
+@group(0) @binding(5) var<storage, read> guide: array<vec4f>;
+@group(0) @binding(6) var<storage, read> last: array<vec4f>;
+
+fn screen(i: u32) -> vec3f { return graded(from_[i].rgb * paint[i].rgb); }
 // The colour of a pixel, steadied along the way its surface moved.
 fn steady(at: vec2i, i: u32) -> vec3f {
     let size = vec2i(P.size); let c = screen(i);
@@ -615,13 +632,6 @@ fn finish(@builtin(global_invocation_id) id: vec3u) {
     var c: vec3f;
     if (P.out.x > P.size.x) { c = enlarge(vec2i(id.xy)); } else { c = steady(vec2i(id.xy), i); }
     shown[i] = vec4f(c, 1.0);
-    if (P.deep > 0.5) {
-        let v = vec3u(clamp(c, vec3f(0.0), vec3f(1.0)) * 65535.0 + 0.5);
-        into[i * 2u] = v.r | (v.g << 16u); into[i * 2u + 1u] = v.b | 0xFFFF0000u;
-        return;
-    }
-    let grain = (fract(52.9829189 * fract(dot(vec2f(id.xy), vec2f(0.06711056, 0.00583715)))) - 0.5) / 255.0;
-    let q = vec3u(clamp((c + grain) * 255.0 + 0.5, vec3f(0.0), vec3f(255.0)));
-    into[i] = q.b | (q.g << 8u) | (q.r << 16u) | 0xFF000000u;
+    put(id.xy, i, c);
 }
 "#
