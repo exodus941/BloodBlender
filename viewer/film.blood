@@ -60,7 +60,12 @@ pub fn Pipe.idle() -> Pipe { Pipe {} }
 /// Where ffmpeg is: beside this program, or wherever Windows finds it.
 pub fn find_ffmpeg(beside: str) -> Option<str> needs { Programs, std.sys.Fs } {
     if std.sys.Fs.exists(beside) catch { _ => false } { return .Some(beside.clone()) }
-    let name = std.sys.utf8_to_utf16_nul("ffmpeg.exe")
+    find_program("ffmpeg.exe")
+}
+
+/// A program by its name, wherever Windows finds it.
+pub fn find_program(called: str) -> Option<str> needs { Programs } {
+    let name = std.sys.utf8_to_utf16_nul(called)
     let to: Vec<u16> = Vec.filled(1024, 0u16)
     let n = Programs.find(0, name, 0, 1024u32, mut to, 0).to_u64()
     if n == 0 || n >= 1024 { return .None }

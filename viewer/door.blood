@@ -1,0 +1,238 @@
+/// The line for AIs: an MCP server on this computer only, at http://127.0.0.1:9799/mcp. An AI writes a scene in Blood with
+/// the kit, this program builds and plays it, and sends it on to Blender. `cook.blood` does the building.
+///
+/// Requests are read as they come and answered from the window's own loop, so nothing here ever waits.
+namespace bloodblender
+
+pub const DOOR: u16 = 9799
+priv const LARGEST: u64 = 8000000
+priv const VERSIONS: [str; 3] = ["2025-11-25", "2025-06-18", "2025-03-26"]
+
+/// What an AI asked for that takes a while, and which request it was.
+pub enum Wish {
+    /// New code. `over` may replace what a hand changed.
+    Make { code: str, over: bool },
+    /// Places in the code that are there now, and what comes instead.
+    Change { edits: Vec<(str, str)>, over: bool },
+    Read,
+    See { frame: u32 },
+}
+
+priv struct Caller { priv fd: Vec<std.os.Fd>, priv heard: std.bytes.Bytes, priv id: str = "", priv waits: bool = false, priv since: u64 = 0 }
+
+pub struct Door {
+    priv listener: Vec<std.os.Fd> = []
+    priv callers: Vec<Caller> = []
+    /// The AI on the line by its own name, its session, and when it was last heard.
+    pub who: str = ""
+    priv session: str = ""
+    priv last: u64 = 0
+    priv made: u64 = 0
+}
+
+/// One that nobody can come in by.
+pub fn Door.shut() -> Door { Door {} }
+
+/// Opens it, unless another window has the port. Then there is none.
+pub fn Door.open() -> Door needs { std.sys.Net } {
+    let d = Door {}
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(DOOR), std.sys.ListenOptions {}) catch { _ => return d }
+    if (try { std.sys.Net.set_nonblocking(fd, true)? }) is .Err(_) { std.sys.Net.close_quiet(move fd); return d }
+    d.listener.push(move fd)
+    d
+}
+
+pub fn Door.close(move d: Door) needs { std.sys.Net } {
+    let Door { listener, callers, .. } = move d
+    for fd in move listener { std.sys.Net.close_quiet(move fd) }
+    for c in move callers { for fd in move c.fd { std.sys.Net.close_quiet(move fd) } }
+}
+
+priv struct Request { priv verb: str, priv heads: Map<str, str>, priv body: str, priv size: u64 }
+
+/// A whole request at the start of `b`, or nothing until it is there. `fails` if it never will be one.
+priv fn request(b: [u8]) -> Option<Request> fails { Bad } {
+    let end: Option<u64> = .None
+    for i in 3..b.len { if b[i] == 10u8 && b[i - 1] == 13u8 && b[i - 2] == 10u8 && b[i - 3] == 13u8 { end = .Some(i + 1); break } }
+    let .Some(at) = end else { if b.len > 65536 { fail Bad.TooLong }; return .None }
+    let lines = (std.text.from_utf8_slice(b[0..at]) catch { _ => fail Bad.NotOurs }).lines()
+    let heads: Map<str, str> = Map.new()
+    for i in 1..lines.len() { let cut = lines[i].find(":") catch { _ => continue }; heads.insert(lines[i][0..cut].lower(), lines[i][cut + 1..lines[i].len()].trim()) }
+    let long = std.text.parse_u64(heads.lookup("content-length") ?? "0") catch { _ => fail Bad.NotOurs }
+    if long > LARGEST { fail Bad.TooLong }
+    if b.len < at + long { return .None }
+    let body = std.text.from_utf8_slice(b[at..at + long]) catch { _ => fail Bad.NotOurs }
+    .Some(Request { verb: lines[0].split(" ")[0].clone(), heads: move heads, body, size: at + long })
+}
+
+/// Keeps web pages out: a browser says where a request comes from, and which name it used for this computer.
+priv fn Request.local(r: Request) -> bool {
+    let host = r.heads.lookup("host") ?? ""
+    let ours = host == "127.0.0.1:$DOOR" || host == "localhost:$DOOR"
+    let from = r.heads.lookup("origin") ?? ""
+    ours && (from == "" || from == "http://127.0.0.1:$DOOR" || from == "http://localhost:$DOOR")
+}
+
+priv fn answer(code: u32, more: str, body: str) -> std.bytes.Bytes {
+    let words = match code { 200 => "OK", 202 => "Accepted", 400 => "Bad Request", 403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed", _ => "Error" }
+    let b = std.bytes.Bytes.with_capacity(body.len() + 256)
+    b.push_str("HTTP/1.1 $code $words\r\nContent-Length: ${body.len()}\r\n${if body == "" { "" } else { "Content-Type: application/json\r\n" }}$more\r\n")
+    b.push_str(body)
+    b
+}
+
+priv fn json_text(s: str) -> str { std.json.encode(s) }
+priv fn result(id: str, body: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$body}" }
+priv fn refusal(id: str, code: i64, words: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${json_text(words)}}}" }
+priv fn said_text(words: str, wrong: bool) -> str { "{\"content\":[{\"type\":\"text\",\"text\":${json_text(words)}}]${if wrong { ",\"isError\":true" } else { "" }}}" }
+
+priv const ABOUT: str = "BloodBlender plays what you write in Blood, ray traced and at once, and hands it to Blender as ordinary objects, materials, lamps, particles and keyframes that the person can edit. Call kit first: it has all there is to build with. Write fn make(), call make, look with see, and go on until it is good. Where the person changed something in Blender, that change is at the end of the code, and it stays."
+
+priv const TOOLS_LIST: str = r#"{"tools":[{"name":"kit","description":"The guide and everything there is to build with: objects, materials, particles, lamps, camera and motion, in Blender's own measures. Read it before the first make.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true}},{"name":"make","description":"Builds a scene from Blood code and plays it. The code has pub fn make() -> kit.Scene. It replaces the scene that was made before. If Blender is linked, it goes there at once. An error comes back with its line, and the scene before stays.","inputSchema":{"type":"object","properties":{"code":{"type":"string"},"over_hand_edits":{"type":"boolean","description":"Drops what the person changed in Blender. Only if they asked for it."}},"required":["code"],"additionalProperties":false}},{"name":"change","description":"Changes places in the code that is there now, and builds it again. Each old text must be in the code exactly once.","inputSchema":{"type":"object","properties":{"edits":{"type":"array","items":{"type":"object","properties":{"old":{"type":"string"},"new":{"type":"string"}},"required":["old","new"]}},"over_hand_edits":{"type":"boolean","description":"Drops what the person changed in Blender. Only if they asked for it."}},"required":["edits"],"additionalProperties":false}},{"name":"read_code","description":"The code as it is now, with what the person changed in Blender at its end, and whether the scene is in Blender.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true}},{"name":"see","description":"The ray traced picture the person sees. With a frame, the scene at that frame of its timeline.","inputSchema":{"type":"object","properties":{"frame":{"type":"integer","minimum":1}},"additionalProperties":false},"annotations":{"readOnlyHint":true}}]}"#
+
+@derive(std.Json) priv struct Who { priv name: str = "", priv title: str = "" }
+@derive(std.Json) priv struct Swap { priv old: str = "", priv new: str = "" }
+@derive(std.Json) priv struct Given { priv code: str = "", priv edits: Vec<Swap> = [], priv over_hand_edits: bool = false, priv frame: u32 = 0 }
+
+/// The text of a field of a JSON object as it stands there, or nothing.
+priv fn field(text: str, name: str) -> Option<str> {
+    let v = std.json.decode<std.json.Value>(text) catch { _ => return .None }
+    let x = v.get(name) catch { _ => return .None }
+    .Some(std.json.encode(x))
+}
+priv fn words_of(text: Option<str>) -> str { if text is .Some(t) { std.json.decode<str>(t) catch { _ => "" } } else { "" } }
+
+/// Answers what can be answered at once. The rest comes back: who asked, by a number, and what.
+pub fn Door.listen(mut d: Door, now: u64) -> Option<(u64, Wish)> needs { Around, std.sys.Host } {
+    if d.listener.len() == 0 { return .None }
+    for _ in 0..4u64 {
+        let fd = std.sys.Net.accept_nonblocking(d.listener[0]) catch { _ => break }
+        let _ = try { std.sys.Net.set_nonblocking(fd, true)? }
+        let fds: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+        fds.push_linear(move fd)
+        d.made += 1
+        d.callers.push(Caller { fd: move fds, heard: std.bytes.Bytes.with_capacity(0), since: d.made })
+    }
+    if d.who != "" && now - d.last > 600000000000 { d.who = "" }
+    for i in 0..d.callers.len() {
+        if d.callers[i].waits || d.callers[i].fd.len() == 0 { continue }
+        let heard = std.mem.replace(mut d.callers[i].heard, std.bytes.Bytes.with_capacity(0))
+        let over = gulp(d.callers[i].fd[0], mut heard)
+        let whole = try { request(heard.view_of())? }
+        match move whole {
+            .Ok(.Some(r)) => {
+                d.callers[i].heard = after(heard.view_of(), r.size)
+                if d.hear(i, r, now) is .Some(ask) { return .Some((d.callers[i].since, ask)) }
+            }
+            .Ok(.None) => { d.callers[i].heard = move heard; if over { d.hang(i) } }
+            .Err(_) => { d.tell(i, answer(400, "Connection: close\r\n", "")); d.hang(i) }
+        }
+    }
+    d.sweep()
+    .None
+}
+
+priv fn Door.hang(mut d: Door, i: u64) needs { std.sys.Net } { for fd in move std.mem.take(mut d.callers[i].fd) { std.sys.Net.close_quiet(move fd) } }
+priv fn Door.tell(mut d: Door, i: u64, b: std.bytes.Bytes) needs { std.sys.Net } { if d.callers[i].fd.len() > 0 { if (try { std.sys.Net.send(d.callers[i].fd[0], b.view_of())? }) is .Err(_) { d.hang(i) } } }
+/// Forgets the callers who have gone.
+priv fn Door.sweep(mut d: Door) needs { std.sys.Net } {
+    let kept: Vec<Caller> = Vec.new_linear<Caller>()
+    for c in move std.mem.take(mut d.callers) { if c.fd.len() > 0 { kept.push_linear(move c) } else { for fd in move c.fd { std.sys.Net.close_quiet(move fd) } } }
+    for c in move std.mem.replace(mut d.callers, move kept) { for fd in move c.fd { std.sys.Net.close_quiet(move fd) } }
+}
+
+priv fn Door.hear(mut d: Door, i: u64, r: Request, now: u64) -> Option<Wish> needs { Around, std.sys.Host } {
+    if !r.local() { d.tell(i, answer(403, "Connection: close\r\n", "")); d.hang(i); return .None }
+    if r.verb == "DELETE" { d.who = ""; d.session = ""; d.tell(i, answer(200, "", "")); return .None }
+    if r.verb != "POST" { d.tell(i, answer(405, "", "")); return .None }
+    let (id, method) = (field(r.body, "id"), words_of(field(r.body, "method")))
+    let .Some(id) = id else { d.tell(i, answer(202, "", "")); return .None }
+    if method == "initialize" {
+        let params = field(r.body, "params") ?? "{}"
+        let who = std.json.decode<Who>(field(params, "clientInfo") ?? "{}") catch { _ => Who {} }
+        d.who = calm(if who.title != "" { who.title } else if who.name != "" { who.name } else { "An AI" })
+        d.session = sha(std.bytes.of_str("$now ${d.made} ${std.perf.now_ns()}"))[0..32].clone()
+        d.last = now
+        let wanted = words_of(field(params, "protocolVersion"))
+        let version = if VERSIONS.to_vec().contains(wanted) { wanted } else { VERSIONS[0] }
+        d.tell(i, answer(200, "Mcp-Session-Id: ${d.session}\r\n", result(id, "{\"protocolVersion\":\"$version\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"bloodblender-studio\",\"title\":\"BloodBlender\",\"version\":\"$VERSION\"},\"instructions\":${json_text(ABOUT)}}")))
+        return .None
+    }
+    let session = r.heads.lookup("mcp-session-id") ?? ""
+    if session == "" || session != d.session { d.tell(i, answer(if session == "" { 400 } else { 404 }, "", refusal(id, -32600, "Start with initialize."))); return .None }
+    d.last = now
+    if method == "ping" { d.tell(i, answer(200, "", result(id, "{}"))); return .None }
+    if method == "tools/list" { d.tell(i, answer(200, "", result(id, TOOLS_LIST))); return .None }
+    if method != "tools/call" { d.tell(i, answer(200, "", refusal(id, -32601, "There is no $method here."))); return .None }
+    let params = field(r.body, "params") ?? "{}"
+    let (name, given) = (words_of(field(params, "name")), std.json.decode<Given>(field(params, "arguments") ?? "{}") catch { _ => { d.tell(i, answer(200, "", result(id, said_text("The arguments are not what this tool takes.", true)))); return .None } })
+    let ask: Option<Wish> = match name {
+        "make" => .Some(.Make { code: given.code.clone(), over: given.over_hand_edits })
+        "change" => { let e: Vec<(str, str)> = []; for s in given.edits { e.push((s.old.clone(), s.new.clone())) }; .Some(.Change { edits: move e, over: given.over_hand_edits }) }
+        "read_code" => .Some(.Read)
+        "see" => .Some(.See { frame: given.frame })
+        "kit" => { d.tell(i, answer(200, "", result(id, said_text("$GUIDE\n\n${kit.limits()}\n\nTHE KIT\n${kit_text()}", false)))); .None }
+        _ => { d.tell(i, answer(200, "", result(id, said_text("There is no tool $name.", true)))); .None }
+    }
+    if ask is .Some(_) { d.callers[i].waits = true; d.callers[i].id = id }
+    ask
+}
+
+/// Gives the one who asked an answer in words.
+pub fn Door.reply(mut d: Door, to: u64, words: str, wrong: bool) needs { std.sys.Net } { d.finish(to, said_text(words, wrong)) }
+/// Gives the one who asked a picture, as a PNG.
+pub fn Door.show(mut d: Door, to: u64, png: [u8]) needs { std.sys.Net } { d.finish(to, "{\"content\":[{\"type\":\"image\",\"data\":\"${std.enc.base64_str(png, .Standard)}\",\"mimeType\":\"image/png\"}]}") }
+priv fn Door.finish(mut d: Door, to: u64, body: str) needs { std.sys.Net } {
+    for i in 0..d.callers.len() { if d.callers[i].since == to && d.callers[i].waits { d.callers[i].waits = false; let id = d.callers[i].id.clone(); d.tell(i, answer(200, "", result(id, body))); return } }
+}
+
+priv const GUIDE: str = r#"HOW TO WRITE A SCENE
+Write one file of Blood that starts with `namespace recipe` and has `pub fn make() -> kit.Scene`. It may have helper functions (priv fn), loops and lists. It cannot open files, use the web or start anything, and it needs none of that.
+Everything follows Blender: metres, Z up, degrees, frames from 1. Size 1 is Blender's own shape, 2 m across. What you push is what the person gets to edit, so name things as a person would ("Petal 12"), and make many simple things rather than one large mesh.
+Motion is keys: Key { frame, at, turn, size }. Three good keys beat thirty. Give things weight: start slow, overshoot, settle, and start neighbours a few frames apart. For hundreds of small things that fly, use a Swarm and call step once for each frame.
+Sparks and embers: a Swarm with glowing in place of step. Keep them small (size 0.005 to 0.015), with streak 0.5. Give each its own birth, weight and life. Drag slows it, warm air lifts it while it is hot, and its heat falls until it goes out: some in the air, the others soon after they land, since the floor is cold.
+Flames, smoke and explosions: a Fire on a small closed thing. Embers belong to it, and so does a dark sky.
+Light it: one large warm AREA lamp as key, a cool one behind, a dark sky. Set the camera with one or two Shots. Look at the result with see at several frames, and improve it.
+Blood in short: `let x = 1.0` can be changed later; numbers do not mix, so write i.to_f32(); lists are `[a, b]` and `v.push(x)`; `for i in 0..n { }`; `if a { x } else { y }` gives a value; std.f32.sin, cos, sqrt, pow, abs: x.abs(); text with values: "Petal $i" or "Petal ${i + 1}". A struct's fields that you leave out keep their usual value.
+
+EXAMPLE
+namespace recipe
+
+pub fn make() -> kit.Scene {
+    let s = kit.Scene { name: "Hop", frames: 90 }
+    s.stuff.push(kit.Stuff { name: "Clay", color: kit.v(0.8, 0.25, 0.1), rough: 0.6 })
+    s.stuff.push(kit.Stuff { name: "Floor", color: kit.v(0.05, 0.05, 0.06), rough: 0.4 })
+    s.things.push(kit.Thing { name: "Floor", shape: "plane", stuff: "Floor", keys: [kit.Key { size: kit.v(20.0, 20.0, 1.0) }] })
+    for i in 0..8u64 {
+        let (x, from) = (i.to_f32() - 3.5, 1.0 + i.to_f32() * 5.0)
+        let size = kit.v(0.4, 0.4, 0.4)
+        s.things.push(kit.Thing { name: "Block ${i + 1}", stuff: "Clay", bevel: 0.15, keys: [
+            kit.Key { frame: from, at: kit.v(x, 0.0, 0.4), size }
+            kit.Key { frame: from + 12.0, at: kit.v(x, 0.0, 1.9), turn: kit.v(0.0, 90.0, 0.0), size }
+            kit.Key { frame: from + 24.0, at: kit.v(x, 0.0, 0.4), turn: kit.v(0.0, 180.0, 0.0), size }
+        ] })
+    }
+    s.lamps.push(kit.Lamp { name: "Key", at: kit.v(-4.0, -5.0, 6.0), power: 700.0, wide: 3.0, color: kit.v(1.0, 0.9, 0.8) })
+    s.camera.push(kit.Shot { at: kit.v(3.0, -9.0, 3.5), aim: kit.v(0.0, 0.0, 0.7), lens: 40.0 })
+    s
+}"#
+
+test "a request is whole only with all of its body, and a web page is kept out" {
+    let b = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:9799\r\nContent-Length: 5\r\n\r\nhello"
+    assert (try { request(std.bytes.of_str(b[0..b.len() - 1]))? }) is .Ok(.None)
+    let r = try { request(std.bytes.of_str(b))? }
+    let .Ok(.Some(q)) = move r else { assert false; return }
+    assert q.verb == "POST" && q.body == "hello" && q.size == b.len() && q.local()
+    let w = try { request(std.bytes.of_str("POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:9799\r\nOrigin: https://example.com\r\n\r\n"))? }
+    let .Ok(.Some(p)) = move w else { assert false; return }
+    assert !p.local()
+    let n = try { request(std.bytes.of_str("POST /mcp HTTP/1.1\r\nHost: evil.example:9799\r\n\r\n"))? }
+    let .Ok(.Some(m)) = move n else { assert false; return }
+    assert !m.local()
+}
+
+test "the list of tools is sound JSON, and so is an answer" {
+    assert (try { std.json.decode<std.json.Value>(TOOLS_LIST)? }) is .Ok(_)
+    assert (try { std.json.decode<std.json.Value>(result("7", said_text("a \"b\"\nc", true)))? }) is .Ok(_)
+    assert words_of(field("{\"id\":\"x\",\"method\":\"ping\"}", "method")) == "ping" && field("{\"id\":\"x\"}", "id") is .Some(i) && i == "\"x\""
+}

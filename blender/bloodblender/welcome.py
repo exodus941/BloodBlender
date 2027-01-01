@@ -5,7 +5,6 @@ import textwrap
 
 import bpy
 
-TIMES = 3
 STEPS = (
     ("open", "Press Open preview above", "A ray traced window opens beside Blender."),
     ("here", "Move something here", "Select it, press G. It moves in the preview too."),
@@ -50,14 +49,10 @@ def write(d):
 
 
 def begin():
-    """Counts this run of Blender, and not each time the add-on is read again in it."""
+    """Shows the guide at every start until it is switched off."""
     d = read()
-    if d.get("off"):
-        return
-    if d.get("run") != os.getpid():
-        d["run"], d["times"] = os.getpid(), int(d.get("times", 0)) + 1
-        write(d)
-    state.shown = d["times"] <= TIMES
+    # Before 1.2.0 it came three times and kept count. Who has had those is left alone.
+    state.shown = not d.get("off") and int(d.get("times", 0)) <= 3
     if state.shown and not d.get("seen"):
         bpy.app.timers.register(lead_there, first_interval=1.0)
 

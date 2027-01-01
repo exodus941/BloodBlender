@@ -9,6 +9,8 @@
 namespace bloodblender
 
 /// The version of the program and of the add-on, which are always the same.
+/// The version of Blood that recipes are built with.
+pub const TOOLS: str = "0.0.30"
 pub const VERSION: str = "1.0.1"
 priv const RELEASES: str = "https://api.github.com/repos/exodus941/BloodBlender/releases?per_page=20"
 priv const PROGRAM: str = "BloodBlender.exe"
@@ -185,7 +187,7 @@ pub fn carried_as(number: u64) -> Vec<u8> needs { Around } {
 }
 
 /// A name and a content, each behind its length in four bytes, again and again.
-priv fn unpacked(all: [u8]) -> Vec<(str, Vec<u8>)> {
+pub fn unpacked(all: [u8]) -> Vec<(str, Vec<u8>)> {
     let out: Vec<(str, Vec<u8>)> = []
     let at: u64 = 0
     while at + 8 <= all.len {
@@ -417,24 +419,11 @@ pub fn want_updates(yes: bool) needs { std.sys.Host } {
     }
 }
 
-/// How often the welcome guide opens by itself.
-priv const WELCOMES: u64 = 3
+/// Whether the welcome guide opens at a start: every time, until its box is unticked. Before 1.2.0 it came three times and
+/// kept count; who has had those is left alone.
+priv fn guide_wanted(said: str) -> bool { said != "off" && (std.text.parse_u64(said) catch { _ => 0 }) < 3 }
 
-/// Whether the welcome guide is due at this start. A few times at first, unless it was switched off.
-pub fn welcome_due() -> bool needs { std.sys.Host } {
-    let said = std.sys.Fs.read_text("${state_folder()}\\welcome.txt") catch { _ => "0" }
-    if said == "always" { return true }
-    let n = std.text.parse_u64(said) catch { _ => return false }
-    if n >= WELCOMES { return false }
-    keep_welcome("${n + 1}")
-    true
-}
-
-/// Whether it opens at the next start as well.
-pub fn welcome_next() -> bool needs { std.sys.Host } {
-    let said = std.sys.Fs.read_text("${state_folder()}\\welcome.txt") catch { _ => "0" }
-    said == "always" || (std.text.parse_u64(said) catch { _ => WELCOMES }) < WELCOMES
-}
+pub fn welcome_due() -> bool needs { std.sys.Host } { guide_wanted(std.sys.Fs.read_text("${state_folder()}\\welcome.txt") catch { _ => "always" }) }
 
 pub fn want_welcome(yes: bool) needs { std.sys.Host } { keep_welcome(if yes { "always" } else { "off" }) }
 
@@ -546,4 +535,8 @@ test "a patch makes the new file, and not from another old one" {
     let patch = std.compress.zstd.compress_with_dict(new_, std.compress.zstd.Dict.raw_content(old))
     let made = try { patched(old, patch, new_.len())? }
     assert made is .Ok(b) && b == new_
+}
+
+test "the guide comes until it is switched off" {
+    assert guide_wanted("always") && guide_wanted("") && guide_wanted("2") && !guide_wanted("3") && !guide_wanted("off")
 }

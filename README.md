@@ -30,7 +30,7 @@ Windows, Blender 4.2 or later, and a graphics card with hardware ray tracing and
 2. It lists the Blenders it finds. Press **Install** beside yours. Close Blender first, and it is switched on for you.
 3. In Blender's 3D view, open the sidebar, tab **Blood**, and press **Open preview**.
 
-A short guide opens in both windows the first three times. It ticks off each step as you do it, and you can open it again
+A short guide opens in both windows until you switch it off. It ticks off each step as you do it, and you can open it again
 under Settings, App, or in Blender's tab **Blood**.
 
 ![Blender on the left and BloodBlender on the right, each with its guide](docs/both.png)

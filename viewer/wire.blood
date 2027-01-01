@@ -33,6 +33,9 @@ pub const LOOK: u32 = 30
 /// The picture shown now, which Blender asks for with `WANT` when an AI wants to see it.
 pub const PICTURE: u32 = 31
 pub const WANT: u32 = 10
+/// A recipe for Blender to build: see `Kitchen.parcel`. Blender answers with what a hand changed, as code.
+pub const RECIPE: u32 = 33
+pub const HAND_CODE: u32 = 13
 /// `BB01`, the kind, the length.
 pub const HEAD: u64 = 12
 /// Numbers for each corner of a triangle: position, normal, uv.
@@ -50,6 +53,8 @@ priv const LONGEST: u64 = 1500000000
     /// Three rows of four.
     pub matrix: Vec<f32> = []
     pub materials: Vec<u32> = []
+    /// How many places further on in `materials` its slots begin: an ember that cools.
+    pub step: u32 = 0
     /// Whether it can be moved: a copy that a collection or nodes made cannot.
     pub free: bool = true
 }
@@ -216,6 +221,9 @@ pub struct Stage {
     pub tape: Vec<(u64, Vec<u8>)> = []
     /// How often a picture was asked for.
     pub wanted: u64 = 0
+    /// What a hand changed in a recipe, as calls of the kit, and how often that came.
+    pub hand: str = ""
+    pub hands: u64 = 0
     /// For videos. An EXE does not play it, so `record` leaves it out.
     pub sound: Vec<u8> = []
     /// Goes up when a material or a picture is another one.
@@ -397,6 +405,9 @@ pub fn Stage.take(mut s: Stage, kind: u32, b: [u8]) fails { Bad } {
         if b.len == 4 { s.tape = [] } else { s.tape.push((u32_at(b, 0).to_u64(), b[4..b.len].to_vec())) }
     } else if kind == WANT {
         s.wanted += 1
+    } else if kind == HAND_CODE {
+        s.hand = text(b)?
+        s.hands += 1
     } else if kind == SOUND {
         s.sound = b.to_vec()
     } else if kind == MOTION {

@@ -410,7 +410,7 @@ priv fn still_step(mut r: Still, stage: Stage, d: bgpu.Device, mut t: Tracer) ->
 
 // ── The loop ────────────────────────────────────────────────────────────────
 
-priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut pipe: Pipe, mut look: Look, d: bgpu.Device, mut t: Tracer, mut sh: ui.Window, mut smooth: Smooth) -> u8
+priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut pipe: Pipe, mut look: Look, d: bgpu.Device, mut t: Tracer, mut sh: ui.Window, mut smooth: Smooth, mut door: Door, mut kitchen: Kitchen) -> u8
     needs { Around, Card, Engine, Library, OwnFile, Programs, ui.WindowHost, std.Unsafe, std.sys.Host } fails { bgpu.Error } {
     let w = ui.Scene.open<Msg>(1024, look.wide, look.high)
     let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
@@ -418,6 +418,7 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
     let slot = ui.ExternalSlot { raw: SLOT }
     let arriving = std.bytes.Bytes.with_capacity(0)
     let rates: str = ""
+    let (was_linked, hands, resumes): (bool, u64, bool) = (false, 0, false)
     let (keep, clean, filming, posing) = if rehearsal is .Some(r) { (r.keep.clone(), r.keep.ends_with("clean"), r.film, r.still) } else { ("", false, false, false) }
     let reel = new_reel()
     let still = Still {}
@@ -443,7 +444,7 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
         tidy(own_path())
         look.renews = wants_updates()
         look.guide.on = welcome_due()
-        look.guide.always = welcome_next()
+        look.guide.always = look.guide.on
         if updates_itself(own_path()) { look.ask = .Update }
     }
     let (mirrored, sized_at): (u32, u64) = (look.knobs.eye, 0)
@@ -480,6 +481,40 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
         let heard = !reel.on && !still.on && line.listen(mut arriving, mut stage)
         if line.connected && !look.connected { let _ = line.tell(MASTER, [look.master.to_u8(), if look.knobs.eye != 0u32 { 1u8 } else { 0u8 }]) }
         look.connected = line.connected
+        // ── Recipes ──
+        if line.connected && !was_linked {
+            // Blender's own scene takes the stage, and a recipe goes there at once.
+            look.own = false
+            kitchen.waits = kitchen.code != ""
+        }
+        was_linked = line.connected
+        if door.listen(std.perf.now_ns()) is .Some((to, wish)) { kitchen.take(mut door, to, wish, std.perf.now_ns()) }
+        if kitchen.step(mut door, line.connected, std.perf.now_ns()) is .Some(scene) {
+            if !line.connected {
+                let air: Vec<u8> = std.sys.Fs.read("${studio_folder()}\\air.bin") catch { _ => [] }
+                if (try { stage.perform(scene)?; stage.burns(air)? }) is .Ok(_) {
+                    look.own = true
+                    look.knobs.eye = 2
+                    look.knobs.camera = 0
+                    look.knobs.frame = 0.0
+                    look.knobs.playing = true
+                }
+            }
+        }
+        if kitchen.seer is .Some((to, frame, since)) {
+            if stage.scene.objects.len() == 0 { door.reply(to, "There is nothing to see yet. Call make first.", true); kitchen.seer = .None }
+            else if std.perf.now_ns() - since > 20000000000 { door.reply(to, "The picture did not come in time. Try again in a moment.", true); kitchen.seer = .None }
+            else if look.own && frame > 0u32 && (look.knobs.playing || look.knobs.frame != (least_u64(frame.to_u64(), look.frames) - 1).to_f32()) && look.frames > 0 {
+                // It stands still at that frame until it is clear enough to be looked at, and plays on after.
+                resumes = look.knobs.playing
+                look.knobs.playing = false
+                look.knobs.frame = (least_u64(frame.to_u64(), look.frames) - 1).to_f32()
+            }
+        }
+        if look.sends { look.sends = false; if line.connected { kitchen.waits = true } else { look.note = "Open Blender and press Open preview. The scene goes there by itself." } }
+        if line.connected && kitchen.waits && kitchen.code != "" { if line.tell(RECIPE, kitchen.parcel()) { kitchen.waits = false } }
+        if stage.hands != hands { hands = stage.hands; if kitchen.code != "" { kitchen.hand = stage.hand.clone() } }
+        look.sendable = kitchen.code != "" && kitchen.waits
         // ── The bridge ──
         let now_ns = std.perf.now_ns()
         // Blender's scene lags a little behind the hand. Until it has the last change, that change goes on top.
@@ -630,6 +665,7 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
             look.focus = stage.scene.focus.clone()
         }
         if !line.connected { look.ai = ""; look.doing = "" }
+        if door.who != "" { look.ai = door.who.clone(); if kitchen.busy() { look.doing = "is cooking" } else if look.doing == "is cooking" { look.doing = "" } }
         look.empty = stage.scene.objects.len() == 0
         // ── The helper ──
         if helper != 0 && now_ns - asked_at > 200000000 {
@@ -769,7 +805,7 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
                 while look.knobs.frame >= look.frames.to_f32() { look.knobs.frame -= look.frames.to_f32() }
             }
             let due = !playing || keep != "" || now - drawn > 7000000
-            let moved = look.alone && look.frames > 1 && due && shown != look.knobs.frame
+            let moved = (look.alone || look.own) && look.frames > 1 && due && shown != look.knobs.frame
             if moved {
                 let from = std.perf.now_ns()
                 stage.pose(look.knobs.frame)
@@ -814,7 +850,7 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
             let new_finish = Finish { exposure: look.knobs.exposure, tone: look.knobs.tone, stock: look.knobs.stock, film: look.knobs.film }
             let resized = new_out_wide != out_wide || new_out_high != out_high || new_wide != wide
             let stale = heard || handled || moved || resized || shot != look.shot || new_finish != finish || !t.lit_by(light)
-            if stage.scene.objects.len() > 0 && (stale || (t.gathered < ENOUGH && !playing && !smooth.busy(std.perf.now_ns())) || stage.wanted != given) {
+            if stage.scene.objects.len() > 0 && (stale || (t.gathered < ENOUGH && !playing && !smooth.busy(std.perf.now_ns())) || stage.wanted != given || kitchen.seer is .Some(_)) {
                 out_wide = new_out_wide
                 out_high = new_out_high
                 wide = new_wide
@@ -850,6 +886,14 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
                     }
                 }
                 // An AI sees what the person sees, once it has settled a little.
+                if kitchen.seer is .Some((to, _, _)) && (t.gathered >= 160 || playing) {
+                    kitchen.seer = .None
+                    let turned: Vec<u8> = Vec.with_capacity(pixels.len())
+                    for i in 0..pixels.len() / 4 { turned.push(pixels[i * 4 + 2]); turned.push(pixels[i * 4 + 1]); turned.push(pixels[i * 4]); turned.push(255u8) }
+                    let png = image.png_encode(image.Image { w: out_wide.to_u32(), h: out_high.to_u32(), pixels: move turned }) catch { _ => [] }
+                    if png.len() > 0 { door.show(to, png) } else { door.reply(to, "The picture could not be made.", true) }
+                    if resumes { look.knobs.playing = true; resumes = false }
+                }
                 if stage.wanted != given && t.gathered >= 24 {
                     given = stage.wanted
                     let b = std.bytes.Bytes.with_capacity(pixels.len() + 8)
@@ -943,11 +987,14 @@ pub fn window(rehearsal: Option<Rehearsal>, start_hidden: bool, move smooth: Smo
         Line.open() catch { _ => { look.note = "Another BloodBlender window is already listening to Blender"; Line.silent() } }
     }
     let pipe = Pipe.idle()
+    let door = if live { Door.open() } else { Door.shut() }
+    let kitchen = Kitchen {}
     let sh = ui.Window.open(w, h, title, .Dark, mode)
     let code = if !sh.is_open() { 2u8 } else {
-        run(rehearsal, mut stage, mut line, mut pipe, mut look, device, mut t, mut sh, mut smooth) catch { bgpu.Error { message, .. } => { std.sys.Stdio.eprintln("The card gave up: $message"); 1u8 } }
+        run(rehearsal, mut stage, mut line, mut pipe, mut look, device, mut t, mut sh, mut smooth, mut door, mut kitchen) catch { bgpu.Error { message, .. } => { std.sys.Stdio.eprintln("The card gave up: $message"); 1u8 } }
     }
     smooth.close()
+    door.close()
     sh.close()
     line.close()
     pipe.close()

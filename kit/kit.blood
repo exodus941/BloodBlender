@@ -1,0 +1,262 @@
+/// What a recipe builds a scene with: only things that Blender has too, in Blender's own measures, so that every part of
+/// it can be edited there. Metres, Z up, degrees, and frames that count from 1.
+namespace kit
+
+/// A place, a turn about X, Y and Z in degrees, a size, or a colour as light: red, green and blue from 0 to 1.
+@derive(Copy, std.Json) pub struct V { pub x: f32 = 0.0, pub y: f32 = 0.0, pub z: f32 = 0.0 }
+
+pub fn v(x: f32, y: f32, z: f32) -> V { V { x, y, z } }
+pub fn V.add(a: V, b: V) -> V { v(a.x + b.x, a.y + b.y, a.z + b.z) }
+pub fn V.sub(a: V, b: V) -> V { v(a.x - b.x, a.y - b.y, a.z - b.z) }
+pub fn V.mul(a: V, k: f32) -> V { v(a.x * k, a.y * k, a.z * k) }
+pub fn V.dot(a: V, b: V) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+pub fn V.length(a: V) -> f32 { std.f32.sqrt(a.dot(a)) }
+
+/// Part of the way from `a` to `b`: `k` from 0 to 1.
+pub fn mix(a: f32, b: f32, k: f32) -> f32 { a + (b - a) * k }
+pub fn V.mix(a: V, b: V, k: f32) -> V { a.add(b.sub(a).mul(k)) }
+
+/// A number from 0 to 1 by chance, and the same one each time for the same `n`.
+pub fn chance(n: u64) -> f32 {
+    let a = (n + 0x9e3779b97f4a7c15).wrapping_mul(0xbf58476d1ce4e5b9)
+    let b = (a ^ (a >> 30)).wrapping_mul(0x94d049bb133111eb)
+    ((b ^ (b >> 31)) >> 40).to_f32() / 16777216.0
+}
+
+/// Where a thing is at a frame, how it is turned, and its size: 1 is Blender's own shape, 2 metres across.
+@derive(Copy, std.Json) pub struct Key { pub frame: f32 = 1.0, pub at: V = V {}, pub turn: V = V {}, pub size: V = V { x: 1.0, y: 1.0, z: 1.0 } }
+
+/// A material. `metal` and `rough` go from 0 to 1, `clear` is how much light goes through, `glow` is light it gives off.
+@derive(std.Json) pub struct Stuff { pub name: str = "Plain", pub color: V = V { x: 0.8, y: 0.8, z: 0.8 }, pub metal: f32 = 0.0, pub rough: f32 = 0.5, pub clear: f32 = 0.0, pub glow: f32 = 0.0 }
+
+/// An object. `shape` is `cube`, `ball`, `cone`, `tube`, `ring` or `plane`, as Blender adds them, or `mesh` with its own
+/// corners and faces. One key places it; more move it, with `BEZIER`, `LINEAR` or `CONSTANT` between them, as in Blender.
+/// With a `parent` its places count from there. `bevel` rounds a cube's edges, in metres at size 1.
+@derive(std.Json) pub struct Thing {
+    pub name: str = ""
+    pub shape: str = "cube"
+    pub stuff: str = ""
+    pub parent: str = ""
+    pub bevel: f32 = 0.0
+    pub corners: Vec<V> = []
+    pub faces: Vec<Vec<u32>> = []
+    pub smooth: bool = false
+    pub keys: Vec<Key> = [Key {}]
+    pub ease: str = "BEZIER"
+}
+
+/// Particles: many of one shape, each with a place on every frame. In Blender they are points that a node group puts the
+/// shape on. Call `step` once for each frame, from frame 1 on, with as many places each time.
+@derive(std.Json) pub struct Swarm {
+    pub name: str = ""
+    pub shape: str = "ball"
+    pub stuff: str = ""
+    /// As a thing's size: 1 is 2 metres across.
+    pub size: f32 = 0.02
+    pub count: u32 = 0
+    /// Frame after frame: x, y and z of each.
+    pub paths: Vec<f32> = []
+    /// Embers and sparks: frame after frame how large each is (times `size`; 0 is not there), and how hot, from 1, which is
+    /// yellow and bright, over orange and a dull red to 0, which is ash. They need no `stuff`. Empty for plain particles.
+    pub sizes: Vec<f32> = []
+    pub heats: Vec<f32> = []
+    /// How bright the hottest is.
+    pub glow: f32 = 30.0
+    /// How much of its way in a frame each is drawn out along, as a camera sees sparks: 0 is round, 0.5 is usual.
+    pub streak: f32 = 0.0
+}
+
+pub fn Swarm.step(mut s: Swarm, places: Vec<V>) {
+    if s.count == 0u32 { s.count = places.len().to_u32() }
+    for p in places { s.paths.push(p.x); s.paths.push(p.y); s.paths.push(p.z) }
+}
+
+/// One frame of embers: a place, a size and a heat for each.
+pub fn Swarm.glowing(mut s: Swarm, places: Vec<V>, sizes: Vec<f32>, heats: Vec<f32>) {
+    s.step(places)
+    for x in sizes { s.sizes.push(x) }
+    for x in heats { s.heats.push(x) }
+}
+
+/// Flames on a thing, from frame 1 on, which BloodBlender's solver works out. In Blender it is what Simulate makes, to change
+/// or take off there. `kind` is `Fire`, `Smoke` or `Explosion`. It burns from the thing as it is on frame 1. `height` is how
+/// often the thing's largest side the flames go up. Small things suit it: a log, a bowl of coals. For a wide fire use some of
+/// them. `detail` is how many cells fit along the thing, and `burst` is the force of an explosion, whose thing is gone after.
+@derive(std.Json) pub struct Fire { pub name: str = "", pub of: str = "", pub kind: str = "Fire", pub height: f32 = 4.0, pub wild: f32 = 0.9, pub smoke: f32 = 1.0, pub burst: f32 = 6.0, pub detail: f32 = 10.0, pub seed: u32 = 1 }
+
+/// A lamp. `kind` is `POINT`, `SUN`, `SPOT` or `AREA`. `power` is in watts, and a sun's in watts for a square metre. It
+/// shines from `at` towards `aim`. `wide` is how large it is: metres, or degrees for a sun. `cone` is a spot's, in degrees.
+@derive(std.Json) pub struct Lamp { pub name: str = "", pub kind: str = "AREA", pub at: V = V {}, pub aim: V = V {}, pub power: f32 = 100.0, pub wide: f32 = 1.0, pub cone: f32 = 45.0, pub color: V = V { x: 1.0, y: 1.0, z: 1.0 } }
+
+/// Where the camera is at a frame, what it looks at, and its lens in millimetres. One shot stands still.
+@derive(Copy, std.Json) pub struct Shot { pub frame: f32 = 1.0, pub at: V = V { x: 0.0, y: -8.0, z: 2.0 }, pub aim: V = V {}, pub lens: f32 = 50.0 }
+
+@derive(std.Json) pub struct Scene {
+    pub name: str = "Recipe"
+    pub fps: u32 = 30
+    pub frames: u32 = 120
+    /// The world's colour, which lights everything evenly.
+    pub sky: V = V { x: 0.05, y: 0.05, z: 0.06 }
+    pub stuff: Vec<Stuff> = []
+    pub things: Vec<Thing> = []
+    pub swarms: Vec<Swarm> = []
+    pub fires: Vec<Fire> = []
+    pub lamps: Vec<Lamp> = []
+    pub camera: Vec<Shot> = []
+}
+
+// ── What a hand changed in Blender, as code ────────────────────────────────
+// BloodBlender writes calls of these into a recipe. What they name may be gone by then; that is no fault.
+
+/// Puts a thing on other keys.
+pub fn Scene.keys(mut s: Scene, name: str, keys: Vec<Key>, ease: str) { for i in 0..s.things.len() { if s.things[i].name == name { s.things[i].keys = keys.clone(); s.things[i].ease = ease.clone() } } }
+/// Gives a thing another material.
+pub fn Scene.wears(mut s: Scene, name: str, stuff: str) { for i in 0..s.things.len() { if s.things[i].name == name { s.things[i].stuff = stuff.clone() } } }
+/// Takes a thing, a swarm, a fire or a lamp out.
+pub fn Scene.drop(mut s: Scene, name: str) {
+    let (things, swarms, lamps): (Vec<Thing>, Vec<Swarm>, Vec<Lamp>) = ([], [], [])
+    for t in s.things { if t.name != name { things.push(t.clone()) } }
+    for t in s.swarms { if t.name != name { swarms.push(t.clone()) } }
+    for t in s.lamps { if t.name != name { lamps.push(t.clone()) } }
+    let fires: Vec<Fire> = []
+    for t in s.fires { if t.name != name && t.of != name { fires.push(t.clone()) } }
+    s.fires = move fires
+    s.things = move things
+    s.swarms = move swarms
+    s.lamps = move lamps
+}
+/// Puts one in the place of what has its name, or adds it.
+pub fn Scene.thing(mut s: Scene, move t: Thing) { for i in 0..s.things.len() { if s.things[i].name == t.name { s.things[i] = move t; return } }; s.things.push(move t) }
+pub fn Scene.material(mut s: Scene, move t: Stuff) { for i in 0..s.stuff.len() { if s.stuff[i].name == t.name { s.stuff[i] = move t; return } }; s.stuff.push(move t) }
+pub fn Scene.lamp(mut s: Scene, move t: Lamp) { for i in 0..s.lamps.len() { if s.lamps[i].name == t.name { s.lamps[i] = move t; return } }; s.lamps.push(move t) }
+pub fn Scene.shots(mut s: Scene, move shots: Vec<Shot>) { s.camera = move shots }
+
+// ── What Blender asks of a scene ───────────────────────────────────────────
+
+pub const MOST_FRAMES: u32 = 20000
+pub const MOST_THINGS: u64 = 20000
+pub const MOST_PARTICLES: u32 = 20000
+pub const MOST_NUMBERS: u64 = 6000000
+pub const MOST_FIRES: u64 = 8
+
+/// Every limit there is, for the one who writes a recipe. `faults` holds to the same numbers.
+pub fn limits() -> str {
+    "LIMITS: a scene beyond one of these is refused, with the reason.
+- Names: 1 to 60 letters, and no two alike among things, swarms, fires and lamps together; materials have their own.
+- frames 1 to $MOST_FRAMES, fps 1 to 240, things up to $MOST_THINGS, particles in a swarm up to $MOST_PARTICLES, fires up to $MOST_FIRES, camera lens 1 to 5000 mm.
+- All numbers together (3 for each place and 2 more for each ember on each step, 9 for a key, 3 for a corner): $MOST_NUMBERS. 20000 particles fit for 100 frames, 1000 embers for 1200.
+- Keys and camera shots go up in frames, never two on one. No number is beyond a million, and none comes from dividing by nothing.
+- A material, parent or fire names what is in the same scene. Nothing is its own parent.
+- bevel is for cubes, 0 to 1. Corners and faces are for shape mesh, 3 corners or more to a face. A swarm cannot be of meshes.
+- Each step of a swarm has as many places as the first, and there are no more steps than frames. With glowing, every step has a size (0 or more) and a heat (0 to 1) for each.
+- A fire: one for each thing; height 1 to 12, wild 0 to 2, smoke 0 to 4, burst 1 to 9, detail 5 to 30. It starts on frame 1, from a closed shape, and does not follow one that moves. Each takes some seconds to work out, once.
+- The code: no index past the end of a list, no number that outgrows its kind (use wrapping_mul for random numbers, or kit.chance), one gigabyte of memory, and two minutes with the fires."
+}
+
+priv fn fine(x: f32) -> bool { x > -1000000.0 && x < 1000000.0 }
+priv fn V.fine(a: V) -> bool { fine(a.x) && fine(a.y) && fine(a.z) }
+
+pub const SHAPES: [str; 7] = ["cube", "ball", "cone", "tube", "ring", "plane", "mesh"]
+
+priv fn named(name: str, what: str, mut seen: Map<str, u64>, mut out: Vec<str>) {
+    if name == "" { out.push("A $what has no name."); return }
+    // Blender cuts longer ones, and two would become one.
+    if name.len() > 60 { out.push("$what \"$name\": a name has at most 60 letters.") }
+    if seen.contains(name) { out.push("Two things are called \"$name\". Blender gives each its own name, so count them: \"$name 1\", \"$name 2\".") }
+    seen.insert(name.clone(), 1)
+}
+
+priv fn keyed(keys: Vec<Key>, who: str, mut out: Vec<str>) {
+    if keys.len() == 0 { out.push("$who has no key, so it is nowhere.") }
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if !k.at.fine() || !k.turn.fine() || !k.size.fine() || !fine(k.frame) { out.push("$who: key $i has a number that is none, or is beyond a million."); return }
+        if i > 0 && k.frame <= keys[i - 1].frame { out.push("$who: its keys must go up in frames, and key $i is at ${k.frame} after ${keys[i - 1].frame}."); return }
+    }
+}
+
+/// Everything about a scene that Blender would refuse or change, in words for the one who wrote it. At most 20.
+pub fn Scene.faults(s: Scene) -> Vec<str> {
+    let out: Vec<str> = []
+    let (names, stuffs): (Map<str, u64>, Map<str, u64>) = (Map.new(), Map.new())
+    if s.name == "" || s.name.len() > 60 { out.push("The scene needs a name of 1 to 60 letters.") }
+    if s.frames == 0u32 || s.frames > MOST_FRAMES { out.push("frames must be 1 to $MOST_FRAMES, not ${s.frames}.") }
+    if s.fps == 0u32 || s.fps > 240u32 { out.push("fps must be 1 to 240, not ${s.fps}.") }
+    if s.things.len() == 0 && s.swarms.len() == 0 { out.push("There is nothing in the scene. Push things or swarms.") }
+    if s.things.len() > MOST_THINGS { out.push("${s.things.len()} things are too many for Blender to edit well. $MOST_THINGS is the most; use a swarm for more.") }
+    for m in s.stuff {
+        named(m.name, "material", mut stuffs, mut out)
+        if !m.color.fine() || !fine(m.metal) || !fine(m.rough) || !fine(m.clear) || !fine(m.glow) { out.push("Material \"${m.name}\" has a number that is none.") }
+    }
+    let numbers: u64 = 0
+    for t in s.things {
+        if out.len() > 20 { break }
+        named(t.name, "thing", mut names, mut out)
+        if !SHAPES.to_vec().contains(t.shape) { out.push("\"${t.name}\": there is no shape ${t.shape}. There are ${std.text.join(SHAPES.to_vec(), ", ")}.") }
+        if t.stuff != "" && !stuffs.contains(t.stuff) { out.push("\"${t.name}\" wears \"${t.stuff}\", which is not in stuff.") }
+        if t.ease != "BEZIER" && t.ease != "LINEAR" && t.ease != "CONSTANT" { out.push("\"${t.name}\": ease is BEZIER, LINEAR or CONSTANT, not ${t.ease}.") }
+        if t.bevel != 0.0 && (t.shape != "cube" || t.bevel < 0.0 || t.bevel > 1.0) { out.push("\"${t.name}\": bevel is for cubes, from 0 to 1.") }
+        keyed(t.keys, "\"${t.name}\"", mut out)
+        numbers += t.corners.len() * 3 + t.keys.len() * 9
+        if t.shape == "mesh" {
+            if t.faces.len() == 0 || t.corners.len() < 3 { out.push("\"${t.name}\" is a mesh without corners or faces.") }
+            for p in t.corners { if !p.fine() { out.push("\"${t.name}\" has a corner that is nowhere."); break } }
+            for f in t.faces {
+                let bad = f.len() < 3
+                for i in f { if i.to_u64() >= t.corners.len() { bad = true } }
+                if bad { out.push("\"${t.name}\" has a face with fewer than 3 corners, or with one that is not there."); break }
+            }
+        } else if t.corners.len() + t.faces.len() > 0 { out.push("\"${t.name}\" has corners of its own, so its shape must be mesh.") }
+    }
+    for t in s.things {
+        if t.parent == "" || out.len() > 20 { continue }
+        // Up to the top, which a ring of parents never reaches.
+        let (at, steps): (str, u64) = (t.parent.clone(), 0)
+        while at != "" && steps < 64 {
+            let next: Option<str> = .None
+            for q in s.things { if q.name == at { next = .Some(q.parent.clone()) } }
+            steps += 1
+            if next is .Some(n) { at = n.clone() } else { out.push("\"${t.name}\" has the parent \"$at\", which is not a thing here."); at = "" }
+        }
+        if steps == 64 { out.push("\"${t.name}\" is its own parent in the end.") }
+    }
+    for w in s.swarms {
+        named(w.name, "swarm", mut names, mut out)
+        let one = w.count.to_u64() * 3
+        if !SHAPES.to_vec().contains(w.shape) || w.shape == "mesh" { out.push("Swarm \"${w.name}\": there is no shape ${w.shape} for it.") }
+        if w.stuff != "" && !stuffs.contains(w.stuff) { out.push("Swarm \"${w.name}\" wears \"${w.stuff}\", which is not in stuff.") }
+        if one == 0 || w.paths.len() == 0 || w.paths.len() % one != 0 { out.push("Swarm \"${w.name}\": each step needs as many places as the first.") }
+        else if w.paths.len() / one > s.frames.to_u64() { out.push("Swarm \"${w.name}\" has ${w.paths.len() / one} steps for ${s.frames} frames.") }
+        if w.sizes.len() + w.heats.len() > 0 && (w.sizes.len() * 3 != w.paths.len() || w.heats.len() * 3 != w.paths.len()) { out.push("Swarm \"${w.name}\": embers need a size and a heat for each place. Use glowing for every step, not step.") }
+        for x in w.sizes { if !(x >= 0.0 && x < 1000.0) { out.push("Swarm \"${w.name}\" has a size below 0, or one that is no number."); break } }
+        for x in w.heats { if !(x >= 0.0 && x <= 1.0) { out.push("Swarm \"${w.name}\" has a heat that is not from 0 to 1."); break } }
+        if !(w.streak >= 0.0 && w.streak <= 2.0) || !(w.glow >= 0.0 && w.glow < 100000.0) { out.push("Swarm \"${w.name}\": streak is from 0 to 2, and glow from 0 up.") }
+        if w.count > MOST_PARTICLES { out.push("Swarm \"${w.name}\": $MOST_PARTICLES is the most.") }
+        for x in w.paths { if !fine(x) { out.push("Swarm \"${w.name}\" has a place that is no number."); break } }
+        numbers += w.paths.len() + w.sizes.len() + w.heats.len()
+    }
+    if numbers > MOST_NUMBERS { out.push("The scene has $numbers numbers. $MOST_NUMBERS is the most; use fewer particles, frames or corners.") }
+    if s.fires.len() > MOST_FIRES { out.push("$MOST_FIRES fires are the most, not ${s.fires.len()}.") }
+    for f in s.fires {
+        named(f.name, "fire", mut names, mut out)
+        let found = false
+        for t in s.things { if t.name == f.of { found = true } }
+        if !found { out.push("Fire \"${f.name}\" burns on \"${f.of}\", which is not a thing here.") }
+        for g in s.fires { if g.of == f.of && g.name != f.name { out.push("Two fires burn on \"${f.of}\". Blender has one for each thing."); break } }
+        if f.kind != "Fire" && f.kind != "Smoke" && f.kind != "Explosion" { out.push("Fire \"${f.name}\": kind is Fire, Smoke or Explosion, not ${f.kind}.") }
+        // The reach of the sliders in Blender.
+        if !(f.height >= 1.0 && f.height <= 12.0) || !(f.wild >= 0.0 && f.wild <= 2.0) || !(f.smoke >= 0.0 && f.smoke <= 4.0) || !(f.burst >= 1.0 && f.burst <= 9.0) || !(f.detail >= 5.0 && f.detail <= 30.0) { out.push("Fire \"${f.name}\": height is from 1 to 12, wild from 0 to 2, smoke from 0 to 4, burst from 1 to 9 and detail from 5 to 30.") }
+    }
+    for l in s.lamps {
+        named(l.name, "lamp", mut names, mut out)
+        if l.kind != "POINT" && l.kind != "SUN" && l.kind != "SPOT" && l.kind != "AREA" { out.push("Lamp \"${l.name}\": kind is POINT, SUN, SPOT or AREA, not ${l.kind}.") }
+        if !l.at.fine() || !l.aim.fine() || !fine(l.power) || !(l.power >= 0.0) || l.at.sub(l.aim).length() < 0.0001 { out.push("Lamp \"${l.name}\" needs a power from 0 up, and an aim away from where it is.") }
+    }
+    for i in 0..s.camera.len() {
+        let c = s.camera[i]
+        if !c.at.fine() || !c.aim.fine() || c.at.sub(c.aim).length() < 0.0001 || !(c.lens >= 1.0 && c.lens <= 5000.0) { out.push("Camera shot $i needs an aim away from where it is, and a lens of 1 to 5000 mm.") }
+        if i > 0 && c.frame <= s.camera[i - 1].frame { out.push("Camera shot $i must come after the one before it.") }
+    }
+    if out.len() > 20 { out.truncate(20) }
+    out
+}

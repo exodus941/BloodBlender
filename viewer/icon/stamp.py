@@ -17,6 +17,12 @@ for name in [*sorted(p.name for p in addon.glob('*.py') if p.name != '__init__.p
     data = (addon / name).read_bytes()
     parts += struct.pack('<I', len(name)) + name.encode() + struct.pack('<I', len(data)) + data
 if not k.UpdateResourceW(h, 10, 100, 1033, parts, len(parts)): sys.exit(f'add-on: {ctypes.get_last_error()}')
+# The kit that recipes are built with, packed the same way.
+home, kit = pathlib.Path(__file__).resolve().parents[2], b''
+for name, path in (('kit/kit.blood', 'kit/kit.blood'), ('kit/package.blood', 'kit/package.blood'), ('host/host.blood', 'studio/host.blood')):
+    data = (home / path).read_bytes().replace(b'\r\n', b'\n')
+    kit += struct.pack('<I', len(name)) + name.encode() + struct.pack('<I', len(data)) + data
+if not k.UpdateResourceW(h, 10, 102, 1033, kit, len(kit)): sys.exit(f'kit: {ctypes.get_last_error()}')
 smooth = pathlib.Path(sys.argv[2]).read_bytes()
 if not k.UpdateResourceW(h, 10, 101, 1033, smooth, len(smooth)): sys.exit(f'smoothing: {ctypes.get_last_error()}')
 group = struct.pack('<HHH', 0, 1, n)

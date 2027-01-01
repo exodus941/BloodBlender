@@ -93,7 +93,7 @@ pub enum Msg {
     Frame, Do(Job), Open(Drawer), Bar, Play, Seek(f32)
     AddCamera, AddLight(u64), SetLamp(u64, f32), Studio, Focus(bool), SeatLens(f32), Side(u64, u32), Shape(u32), Set(u64, f32), Hands(bool)
     Tool(u32), Master(u32), Back, Again, Escape, Hush(u64)
-    Ask(Ask), Tab(u64), Stock(u64), Film(f32), Filmed(bool), Kind(u64), Tune(u64, f32), Sound(bool), Listen(u64), Silence, Smooth(bool), Night, Skied(u64, f32), Day, Sim(u64), Simmed(u64, f32), Unsim, Hold(u64), Shake(f32), Retake, LetGo, Lead(Lead)
+    Ask(Ask), Tab(u64), Stock(u64), Film(f32), Filmed(bool), Kind(u64), Tune(u64, f32), Sound(bool), Listen(u64), Silence, Send, Smooth(bool), Night, Skied(u64, f32), Day, Sim(u64), Simmed(u64, f32), Unsim, Hold(u64), Shake(f32), Retake, LetGo, Lead(Lead)
 }
 
 /// Everything the window draws from.
@@ -117,6 +117,10 @@ pub struct Look {
     pub empty: bool = true
     /// A packaged scene has no Blender and no drawer.
     pub alone: bool = false
+    /// A recipe plays here, without Blender; one waits to go there; and the button for it was pressed.
+    pub own: bool = false
+    pub sendable: bool = false
+    pub sends: bool = false
     pub drawer: Drawer = .Shut
     /// The settings on show: a place in `TABS`.
     pub tab: u64 = 0
@@ -409,7 +413,7 @@ pub fn draw(s: Look, mut v: ui.View<Msg>) {
     let t = ui.Theme.dark()
     let root = v.style(ui.Style { bg: .Some(t.bg), clip_children: true })
     v.col("root", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
-        if s.frames > 1 && s.alone { v.key(ui.KeyIn.Space, ui.Mods {}, Msg.Play) }
+        if s.frames > 1 && (s.alone || s.own) { v.key(ui.KeyIn.Space, ui.Mods {}, Msg.Play) }
         if s.connected && !s.alone {
             v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.Escape)
             // G, R and S, and Ctrl Z with and without Shift, as in Blender.
@@ -422,7 +426,7 @@ pub fn draw(s: Look, mut v: ui.View<Msg>) {
             stage(s, mut v)
             if !s.alone && !(s.drawer is .Shut) { drawer(s, mut v) }
         }
-        if s.alone && s.bar { play_bar(s, mut v) }
+        if s.alone && s.bar || s.own { play_bar(s, mut v) }
         if !s.alone { bridge_bar(s, mut v) }
     }
 }
@@ -612,6 +616,7 @@ priv fn top_bar(s: Look, mut v: ui.View<Msg>) {
             small(mut v, "back", "Undo", ICON_ARROW_BACK_UP, Msg.Back)
             small(mut v, "again", "Redo", ICON_ARROW_FORWARD_UP, Msg.Again)
         }
+        if s.sendable { press(mut v, "send", "Send to Blender", ICON_ARROW_RIGHT, false, .Hug, Msg.Send) }
         if s.ready != "" { press(mut v, "restart", "Restart to update", ICON_REFRESH, false, .Hug, Msg.Ask(.Restart)) }
         press(mut v, "settings", "Settings", ICON_ADJUSTMENTS_HORIZONTAL, false, .Hug, Msg.Open(if s.drawer is .Settings { .Shut } else { .Settings }))
         press(mut v, "export", "Export", ICON_FILE_EXPORT, true, .Hug, Msg.Open(if s.drawer is .Export { .Shut } else { .Export }))
@@ -1386,6 +1391,7 @@ pub fn on(mut s: Look, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
         .Quality(i) => s.knobs.quality = i
         .Enlarge(i) => s.knobs.enlarge = i
         .Smooth(on) => s.knobs.smooth = on
+        .Send => s.sends = true
         .Codec(i) => s.knobs.codec = i
         .Size(i) => s.knobs.size = i
         .Care(i) => s.knobs.care = i

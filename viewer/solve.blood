@@ -164,7 +164,7 @@ priv fn inside_of(m: bloodshot.Mesh3D, gap: f32, seed: u32) -> Vec<bloodshot.V3>
             }
         }
     }
-    let dice = seed * 2654435761u32 | 1u32
+    let dice = seed.wrapping_mul(2654435761u32) | 1u32
     for k in 0..nz { for i in 0..nx {
         let ys = meets[k * nx + i].clone()
         // A few crossings at most, so the simplest sort does.
@@ -550,6 +550,7 @@ priv fn cube(size: f32, z: f32) -> (Vec<f32>, Vec<u32>) {
 
 test "the inside of a cube is filled, and nothing outside" {
     let (v, i) = cube(1.0, 0.5)
+    for seed in [1u32, 2, 77777, 4294967295] { let n = inside_of(mesh_of(v, i), 0.1, seed).len(); assert n > 900 && n < 1100 }
     let ps = inside_of(mesh_of(v, i), 0.1, 1u32)
     assert ps.len() > 900 && ps.len() < 1100
     for p in ps { assert p.x.abs() < 0.53 && p.z.abs() < 0.53 && p.y > -0.03 && p.y < 1.03 }

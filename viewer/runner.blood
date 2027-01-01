@@ -660,7 +660,7 @@ pub fn Program.run(move p: Program, patience: u64) -> Vec<u8> fails { Halt } {
                     if p.asks[i] == "proc_exit" {
                         if word_of(pile[first]) == 0 { return move said }
                         let why = std.text.from_utf8_slice(moaned.view_of()) catch { _ => "" }
-                        fail Halt.Trap { why: if why == "" { "it gave up, and did not say why. It may have run out of memory" } else { why.trim() } }
+                        fail Halt.Trap { why: if why == "" { "it gave up without a word. An index past the end of a list does that, or too much memory" } else { why.trim() } }
                     }
                     if p.asks[i] == "fd_write" && takes == 4 {
                         let (at, count) = (pile[first + 1], pile[first + 2])

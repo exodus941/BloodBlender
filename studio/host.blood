@@ -1,0 +1,16 @@
+/// The trusted part round a recipe: asks it for its scene, lets what a hand changed have the last word, and writes both
+/// down. The recipe is called before there is anything it could be given, so one that needs files, the web or another
+/// program does not build.
+namespace host
+
+pub fn main() -> u8 {
+    let scene = recipe.make()
+    let first = std.json.encode(scene)
+    let last = if HAND { recipe.by_hand(mut scene); std.json.encode(scene) } else { "" }
+    provide { std.sys.Host } {
+        std.sys.Stdio.write_out(std.bytes.of_str(first)) catch { _ => return 1u8 }
+        std.sys.Stdio.write_out(std.bytes.of_str("\n")) catch { _ => return 1u8 }
+        std.sys.Stdio.write_out(std.bytes.of_str(last)) catch { _ => return 1u8 }
+        0u8
+    }
+}

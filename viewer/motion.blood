@@ -25,6 +25,8 @@ priv fn Bend.size(b: Bend, frames: u64) -> u64 { if b.loose { 24 + frames * (b.c
     priv lights: Vec<str> = []
     /// Nothing moves from the first frame to the last.
     priv still: bool = false
+    /// At the very end there is a byte for each object on each frame: its `step`.
+    priv steps: bool = false
 }
 
 pub struct Motion {
@@ -54,6 +56,7 @@ pub fn read_motion(b: [u8]) -> Motion fails { Bad } {
         if x.verts > 10000000 || x.corners > 60000000 { fail Bad.TooLong }
         size += x.size(h.frames)
     }
+    if h.steps { size += padded(h.frames * h.objects.len()) }
     if size != b.len { fail Bad.CutShort }
     let marks: Vec<Mark> = []
     for m in h.marks { marks.push(Mark { name: m.name.clone(), frame: m.frame }) }
@@ -96,6 +99,7 @@ pub fn Stage.pose(mut s: Stage, time: f32) {
         let m: Vec<f32> = Vec.with_capacity(12)
         for n in 0..12u64 { m.push(s.motion.mid(start + k * 48 + n * 4, objects * 48, part)) }
         s.scene.objects[i].matrix = move m
+        if s.motion.heading.steps { s.scene.objects[i].step = s.motion.raw[s.motion.raw.len() - padded(s.motion.frames * objects) + f * objects + k].to_u32() }
     }
     let glows = s.motion.from + s.motion.frames * objects * 48 + f * s.motion.heading.materials.len() * 12
     let glow = s.motion.heading.materials.len() * 12

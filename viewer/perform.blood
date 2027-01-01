@@ -1,0 +1,476 @@
+/// A recipe's scene as the window draws it: the messages that Blender would have sent for it, its timeline included. The
+/// shapes, the order of turns and the way from key to key are Blender's.
+namespace bloodblender
+
+/// Three rows of four.
+@derive(Copy) priv struct Grid { priv m: [f32; 12] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0] }
+
+priv fn Grid.times(a: Grid, b: Grid) -> Grid {
+    let out = Grid {}
+    for r in 0..3u64 { for c in 0..4u64 {
+        out.m[r * 4 + c] = a.m[r * 4] * b.m[c] + a.m[r * 4 + 1] * b.m[4 + c] + a.m[r * 4 + 2] * b.m[8 + c] + if c == 3 { a.m[r * 4 + 3] } else { 0.0 }
+    } }
+    out
+}
+priv fn Grid.list(g: Grid) -> Vec<f32> { let v: Vec<f32> = Vec.with_capacity(12); for x in g.m { v.push(x) }; v }
+
+/// Turned about X, then Y, then Z, as Blender's XYZ.
+priv fn placed(at: kit.V, turn: kit.V, size: kit.V) -> Grid {
+    let d: f32 = 0.017453292
+    let (sx, cx) = (std.f32.sin(turn.x * d), std.f32.cos(turn.x * d))
+    let (sy, cy) = (std.f32.sin(turn.y * d), std.f32.cos(turn.y * d))
+    let (sz, cz) = (std.f32.sin(turn.z * d), std.f32.cos(turn.z * d))
+    Grid { m: [
+        cz * cy * size.x, (cz * sy * sx - sz * cx) * size.y, (cz * sy * cx + sz * sx) * size.z, at.x,
+        sz * cy * size.x, (sz * sy * sx + cz * cx) * size.y, (sz * sy * cx - cz * sx) * size.z, at.y,
+        -sy * size.x, cy * sx * size.y, cy * cx * size.z, at.z,
+    ] }
+}
+
+/// From `at`, looking along -Z to `aim`, with Y as far up as it goes.
+pub fn towards(at: kit.V, aim: kit.V) -> [f32; 12] {
+    let back = at.sub(aim)
+    let z = back.mul(1.0 / most(back.length(), 0.000001))
+    let up = if z.x.abs() + z.y.abs() < 0.00001 { kit.v(0.0, 1.0, 0.0) } else { kit.v(0.0, 0.0, 1.0) }
+    let x = crossed(up, z)
+    let x = x.mul(1.0 / most(x.length(), 0.000001))
+    let y = crossed(z, x)
+    [x.x, y.x, z.x, at.x, x.y, y.y, z.y, at.y, x.z, y.z, z.z, at.z]
+}
+priv fn crossed(a: kit.V, b: kit.V) -> kit.V { kit.v(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x) }
+
+// ── From key to key ────────────────────────────────────────────────────────
+
+/// One number over time, with Blender's handles that are its default: automatic, and clamped so that nothing overshoots.
+priv struct Ease { priv x: Vec<f32> = [], priv y: Vec<f32> = [], priv before: Vec<(f32, f32)> = [], priv after: Vec<(f32, f32)> = [], priv ease: u32 = 0 }
+
+priv fn eased(x: Vec<f32>, y: Vec<f32>, ease: str) -> Ease {
+    let c = Ease { x: x.clone(), y: y.clone(), ease: if ease == "LINEAR" { 1 } else if ease == "CONSTANT" { 2 } else { 0 } }
+    let n = x.len()
+    if c.ease != 0u32 { return c }
+    for i in 0..n {
+        let (px, py) = if i > 0 { (x[i - 1], y[i - 1]) } else if n > 1 { (2.0 * x[0] - x[1], 2.0 * y[0] - y[1]) } else { (x[0] - 1.0, y[0]) }
+        let (qx, qy) = if i + 1 < n { (x[i + 1], y[i + 1]) } else if n > 1 { (2.0 * x[i] - x[i - 1], 2.0 * y[i] - y[i - 1]) } else { (x[0] + 1.0, y[0]) }
+        let (a, b) = (most(x[i] - px, 0.0001), most(qx - x[i], 0.0001))
+        let slope = (qy - y[i]) / b + (y[i] - py) / a
+        let (la, lb) = (least(a, 5.0 * b) / 5.1228, least(b, 5.0 * a) / 5.1228)
+        let (left, right) = (y[i] - slope * la, y[i] + slope * lb)
+        if i == 0 || i + 1 == n || (py <= y[i] && qy <= y[i]) || (py >= y[i] && qy >= y[i]) {
+            left = y[i]
+            right = y[i]
+        } else {
+            // Neither handle passes the key beside it, and both stay in one line.
+            let up = qy > py
+            if (up && left < py) || (!up && left > py) { left = py; right = y[i] + (y[i] - py) / la * lb }
+            if (up && right > qy) || (!up && right < qy) { right = qy; let l = y[i] - (qy - y[i]) / lb * la; if (up && l > left) || (!up && l < left) { left = l } }
+        }
+        c.before.push((x[i] - 2.0 * la, left))
+        c.after.push((x[i] + 2.0 * lb, right))
+    }
+    c
+}
+
+priv fn Ease.at(c: Ease, t: f32) -> f32 {
+    let n = c.x.len()
+    if n == 0 { return 0.0 }
+    if t <= c.x[0] { return c.y[0] }
+    if t >= c.x[n - 1] { return c.y[n - 1] }
+    let i: u64 = 0
+    while c.x[i + 1] <= t { i += 1 }
+    let (x0, x3, y0, y3) = (c.x[i], c.x[i + 1], c.y[i], c.y[i + 1])
+    if c.ease == 2u32 { return y0 }
+    if c.ease == 1u32 { return y0 + (y3 - y0) * (t - x0) / (x3 - x0) }
+    let ((x1, y1), (x2, y2)) = (c.after[i], c.before[i + 1])
+    let (lo, hi): (f32, f32) = (0.0, 1.0)
+    for _ in 0..24u64 {
+        let k = (lo + hi) * 0.5
+        if bezier(x0, x1, x2, x3, k) < t { lo = k } else { hi = k }
+    }
+    bezier(y0, y1, y2, y3, (lo + hi) * 0.5)
+}
+priv fn bezier(a: f32, b: f32, c: f32, d: f32, k: f32) -> f32 { let j = 1.0 - k; a * j * j * j + 3.0 * b * j * j * k + 3.0 * c * j * k * k + d * k * k * k }
+
+/// The nine numbers of a thing over time.
+priv struct Path { priv curves: Vec<Ease> = [], priv still: bool = true }
+
+priv fn path(keys: Vec<kit.Key>, ease: str) -> Path {
+    let p = Path { still: keys.len() < 2 }
+    let x: Vec<f32> = []
+    for k in keys { x.push(k.frame) }
+    for n in 0..9u64 {
+        let y: Vec<f32> = []
+        for k in keys { let v = if n < 3 { k.at } else if n < 6 { k.turn } else { k.size }; y.push(if n % 3 == 0 { v.x } else if n % 3 == 1 { v.y } else { v.z }) }
+        p.curves.push(eased(x, y, ease))
+    }
+    p
+}
+priv fn Path.grid(p: Path, t: f32) -> Grid {
+    let n: [f32; 9] = [0.0; 9]
+    for i in 0..9u64 { n[i] = p.curves[i].at(t) }
+    placed(kit.v(n[0], n[1], n[2]), kit.v(n[3], n[4], n[5]), kit.v(n[6], n[7], n[8]))
+}
+
+// ── Shapes ─────────────────────────────────────────────────────────────────
+
+priv struct Solid3 { priv corners: Vec<f32> = [] }
+priv fn Solid3.corner(mut s: Solid3, p: kit.V, n: kit.V, u: f32, v: f32) { for x in [p.x, p.y, p.z, n.x, n.y, n.z, u, v] { s.corners.push(x) } }
+priv fn outward(a: kit.V) -> kit.V { a.mul(1.0 / most(a.length(), 0.0000001)) }
+
+/// A sheet of `nu` by `nv` patches, bent by `at`, which gives a place and a way out for two numbers from 0 to 1.
+priv fn Solid3.sheet(mut s: Solid3, nu: u64, nv: u64, at: |f32, f32| -> (kit.V, kit.V)) {
+    for i in 0..nu { for j in 0..nv {
+        let (u0, u1, v0, v1) = (i.to_f32() / nu.to_f32(), (i + 1).to_f32() / nu.to_f32(), j.to_f32() / nv.to_f32(), (j + 1).to_f32() / nv.to_f32())
+        let (a, b, c, d) = (at(u0, v0), at(u1, v0), at(u1, v1), at(u0, v1))
+        // A side that has shrunk to a point makes no second triangle.
+        if a.0.sub(b.0).length() > 0.000001 { s.corner(a.0, a.1, u0, v0); s.corner(b.0, b.1, u1, v0); s.corner(c.0, c.1, u1, v1) }
+        if c.0.sub(d.0).length() > 0.000001 { s.corner(a.0, a.1, u0, v0); s.corner(c.0, c.1, u1, v1); s.corner(d.0, d.1, u0, v1) }
+    } }
+}
+
+priv fn round_of(u: f32) -> (f32, f32) { (std.f32.cos(u * 6.2831855), std.f32.sin(u * 6.2831855)) }
+
+/// A lid of a tube or a cone: `up` is 1 or -1, and its height.
+priv fn Solid3.lid(mut s: Solid3, z: f32) {
+    let n = kit.v(0.0, 0.0, z)
+    for i in 0..48u64 {
+        let ((x0, y0), (x1, y1)) = (round_of(i.to_f32() / 48.0), round_of((i + 1).to_f32() / 48.0))
+        let (a, b) = if z > 0.0 { (kit.v(x0, y0, z), kit.v(x1, y1, z)) } else { (kit.v(x1, y1, z), kit.v(x0, y0, z)) }
+        s.corner(kit.v(0.0, 0.0, z), n, 0.5, 0.5)
+        s.corner(a, n, a.x * 0.5 + 0.5, a.y * 0.5 + 0.5)
+        s.corner(b, n, b.x * 0.5 + 0.5, b.y * 0.5 + 0.5)
+    }
+}
+
+/// A place on a cube's side, drawn in to where its rounded edge is, and the way out there.
+priv fn bent(p: kit.V, side: kit.V, r: f32) -> (kit.V, kit.V) {
+    if r <= 0.0 { return (p, side) }
+    let k = 1.0 - r
+    let inner = kit.v(least(most(p.x, -k), k), least(most(p.y, -k), k), least(most(p.z, -k), k))
+    let n = outward(p.sub(inner))
+    (inner.add(n.mul(r)), n)
+}
+
+/// A cube with edges rounded by `r`: each side a grid whose outer lines bend round.
+priv fn Solid3.block(mut s: Solid3, r: f32) {
+    let lines: Vec<f32> = if r <= 0.0 { [-1.0, 1.0] } else { [] }
+    if r > 0.0 {
+        // Even steps round each edge.
+        for i in 0..5u64 { lines.push(-1.0 + r * (1.0 - std.f32.tan((4 - i).to_f32() * 0.19634955))) }
+        for i in 0..5u64 { lines.push(-lines[4 - i]) }
+    }
+    for f in 0..6u64 {
+        let g: f32 = if f % 2 == 0 { 1.0 } else { -1.0 }
+        let n = if f < 2 { kit.v(g, 0.0, 0.0) } else if f < 4 { kit.v(0.0, g, 0.0) } else { kit.v(0.0, 0.0, g) }
+        let a = if f < 2 { kit.v(0.0, g, 0.0) } else if f < 4 { kit.v(-g, 0.0, 0.0) } else { kit.v(g, 0.0, 0.0) }
+        let b = crossed(n, a)
+        for i in 0..lines.len() - 1 { for j in 0..lines.len() - 1 {
+            if r > 0.0 && (lines[i + 1] - lines[i] < 0.000001 || lines[j + 1] - lines[j] < 0.000001) { continue }
+            let q: Vec<(kit.V, kit.V, f32, f32)> = []
+            for (x, y) in [(lines[i], lines[j]), (lines[i + 1], lines[j]), (lines[i + 1], lines[j + 1]), (lines[i], lines[j + 1])] {
+                let (p, m) = bent(n.add(a.mul(x)).add(b.mul(y)), n, r)
+                q.push((p, m, x * 0.5 + 0.5, y * 0.5 + 0.5))
+            }
+            for k in [0u64, 1, 2, 0, 2, 3] { s.corner(q[k].0, q[k].1, q[k].2, q[k].3) }
+        } }
+    }
+}
+
+priv fn shape_of(shape: str, bevel: f32, fine: bool) -> Solid3 {
+    let s = Solid3 {}
+    match shape {
+        "cube" => s.block(least(bevel, 0.999))
+        "plane" => for (x, y) in [(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] { s.corner(kit.v(x, y, 0.0), kit.v(0.0, 0.0, 1.0), x * 0.5 + 0.5, y * 0.5 + 0.5) }
+        "tube" => {
+            s.sheet(48, 1) { u, v => let (x, y) = round_of(u); (kit.v(x, y, v * 2.0 - 1.0), kit.v(x, y, 0.0)) }
+            s.lid(1.0)
+            s.lid(-1.0)
+        }
+        "cone" => {
+            s.sheet(48, 1) { u, v => let (x, y) = round_of(u); (kit.v(x * (1.0 - v), y * (1.0 - v), v * 2.0 - 1.0), outward(kit.v(x * 2.0, y * 2.0, 1.0))) }
+            s.lid(-1.0)
+        }
+        "ring" => s.sheet(48, 16) { u, v => let ((x, y), (c, d)) = (round_of(u), round_of(v)); (kit.v(x * (1.0 + 0.25 * c), y * (1.0 + 0.25 * c), 0.25 * d), kit.v(x * c, y * c, d)) }
+        _ => s.sheet(if fine { 32 } else { 12 }, if fine { 16 } else { 6 }) { u, v =>
+            let (x, y) = round_of(u)
+            let (c, d) = (std.f32.cos((v - 0.5) * 3.1415927), std.f32.sin((v - 0.5) * 3.1415927))
+            (kit.v(x * c, y * c, d), kit.v(x * c, y * c, d))
+        }
+    }
+    s
+}
+
+/// A mesh of its own, its faces cut into triangles from their first corner.
+priv fn own_shape(t: kit.Thing) -> Solid3 {
+    let s = Solid3 {}
+    let out: Vec<kit.V> = Vec.filled(t.corners.len(), kit.V {})
+    let flats: Vec<kit.V> = []
+    for f in t.faces {
+        // Newell's way, right for bent faces too.
+        let n = kit.V {}
+        for i in 0..f.len() {
+            let (a, b) = (t.corners[f[i].to_u64()], t.corners[f[(i + 1) % f.len()].to_u64()])
+            n = n.add(kit.v((a.y - b.y) * (a.z + b.z), (a.z - b.z) * (a.x + b.x), (a.x - b.x) * (a.y + b.y)))
+        }
+        for i in f { out[i.to_u64()] = out[i.to_u64()].add(n) }
+        flats.push(outward(n))
+    }
+    for k in 0..t.faces.len() {
+        let f = t.faces[k]
+        for i in 1..f.len() - 1 { for j in [0u64, i, i + 1] { let c = f[j].to_u64(); s.corner(t.corners[c], if t.smooth { outward(out[c]) } else { flats[k] }, 0.0, 0.0) } }
+    }
+    s
+}
+
+// ── The messages ───────────────────────────────────────────────────────────
+
+priv fn named_bytes(name: str) -> std.bytes.Bytes { let b = std.bytes.Bytes.with_capacity(64); put_u32(mut b, name.len().to_u32()); b.push_str(name); b }
+priv fn put_f(mut b: std.bytes.Bytes, x: f32) { b.push_u32_le(std.f32.to_bits(x)) }
+
+/// How a timeline's heading begins; `motion.blood` reads it.
+@derive(std.Json) priv struct Title { priv fps: f32, priv first: u32, priv frames: u64, priv objects: Vec<str>, priv materials: Vec<str>, priv cameras: Vec<str>, priv active: Vec<i64>, priv lights: Vec<str>, priv still: bool, priv steps: bool }
+
+/// A thing's shape in the world on frame 1, its corners joined.
+pub fn world_shape(r: kit.Scene, which: u64) -> (Vec<f32>, Vec<u32>) {
+    let t = r.things[which]
+    let g = path(t.keys, t.ease).grid(1.0)
+    let up = t.parent.clone()
+    for _ in 0..64 {
+        if up == "" { break }
+        for q in r.things { if q.name == up { g = path(q.keys, q.ease).grid(1.0).times(g); up = q.parent.clone(); break } }
+    }
+    let s = if t.shape == "mesh" { own_shape(t) } else { shape_of(t.shape, t.bevel, false) }
+    let (verts, tris): (Vec<f32>, Vec<u32>) = ([], [])
+    for i in 0..s.corners.len() / 8 {
+        let p = [s.corners[i * 8], s.corners[i * 8 + 1], s.corners[i * 8 + 2]]
+        let q: [f32; 3] = [0.0; 3]
+        for k in 0..3u64 { q[k] = g.m[k * 4] * p[0] + g.m[k * 4 + 1] * p[1] + g.m[k * 4 + 2] * p[2] + g.m[k * 4 + 3] }
+        let at = verts.len() / 3
+        for j in 0..verts.len() / 3 { if (verts[j * 3] - q[0]).abs() + (verts[j * 3 + 1] - q[1]).abs() + (verts[j * 3 + 2] - q[2]).abs() < 0.00001 { at = j; break } }
+        if at == verts.len() / 3 { for x in q { verts.push(x) } }
+        tris.push(at.to_u32())
+    }
+    (move verts, move tris)
+}
+
+priv fn swarm_at(w: kit.Swarm, step: u64, i: u64) -> kit.V { let k = (step * w.count.to_u64() + i) * 3; kit.v(w.paths[k], w.paths[k + 1], w.paths[k + 2]) }
+
+/// An ember on a step: as large as it is then, and drawn out along the way it came.
+priv fn ember_grid(w: kit.Swarm, step: u64, i: u64) -> Grid {
+    let n = w.count.to_u64()
+    let (p, hot) = (swarm_at(w, step, i), w.sizes.len() > 0)
+    let size = most(w.size * if hot { w.sizes[step * n + i] } else { 1.0 }, 0.000001)
+    // One that was not there before came from nowhere.
+    let came = step > 0 && w.streak > 0.0 && (!hot || w.sizes[(step - 1) * n + i] > 0.0) && size > 0.00001
+    let way = if came { p.sub(swarm_at(w, step - 1, i)).mul(w.streak) } else { kit.V {} }
+    let long = way.length()
+    if long < size * 0.05 { return Grid { m: [size, 0.0, 0.0, p.x, 0.0, size, 0.0, p.y, 0.0, 0.0, size, p.z] } }
+    let x = way.mul(1.0 / long)
+    let side = if x.z.abs() < 0.9 { kit.v(0.0, 0.0, 1.0) } else { kit.v(1.0, 0.0, 0.0) }
+    let y = outward(crossed(side, x))
+    let z = crossed(x, y)
+    let (a, c) = (size + long * 0.5, p.sub(way.mul(0.5)))
+    Grid { m: [x.x * a, y.x * size, z.x * size, c.x, x.y * a, y.y * size, z.y * size, c.y, x.z * a, y.z * size, z.z * size, c.z] }
+}
+
+/// Puts a recipe's scene on the stage, in the place of what was there. It has no `faults`.
+pub fn Stage.perform(mut s: Stage, r: kit.Scene) fails { Bad } {
+    s.take(HELLO, std.bytes.of_str(std.json.encode(Hello { app: "Recipe", file: r.name.clone() })))?
+    let scene = Scene { name: r.name.clone(), world: World { color: [r.sky.x, r.sky.y, r.sky.z] }, active: "Camera", output: [1920u32, 1080], size: [1920u32, 1080, 100] }
+    // Material 0 is for what wears none.
+    scene.materials.push(Material {})
+    for m in r.stuff {
+        scene.materials.push(Material { name: m.name.clone(), color: [m.color.x, m.color.y, m.color.z], metallic: m.metal, roughness: m.rough, transmission: m.clear, emission: [m.color.x * m.glow, m.color.y * m.glow, m.color.z * m.glow] })
+    }
+    let wears: Map<str, u32> = Map.new()
+    for i in 0..r.stuff.len() { wears.insert(r.stuff[i].name.clone(), (i + 1).to_u32()) }
+    // Each step that embers cool down in is a material of its own.
+    let ladders: Vec<Vec<u32>> = []
+    for w in r.swarms {
+        let own: Vec<u32> = []
+        if w.heats.len() > 0 { for k in 0..COOLING {
+            let e = ember(k, w.glow)
+            own.push(scene.materials.len().to_u32())
+            scene.materials.push(Material { name: "${w.name} ${k + 1}", color: [0.03, 0.025, 0.022], roughness: 0.9, emission: [e[0], e[1], e[2]] })
+        } } else { own.push(wears.lookup(w.stuff) ?? 0u32) }
+        ladders.push(move own)
+    }
+    let sent: Map<str, u64> = Map.new()
+    let gone: Map<str, u64> = Map.new()
+    for f in r.fires { if f.kind == "Explosion" { gone.insert(f.of.clone(), 1) } }
+    let (paths, tops): (Vec<Path>, Map<str, u64>) = ([], Map.new())
+    for i in 0..r.things.len() {
+        let t = r.things[i]
+        let mesh = if t.shape == "mesh" { "kit mesh ${t.name}" } else { "kit ${t.shape} ${t.bevel}" }
+        if !sent.contains(mesh) { s.take(MESH, mesh_bytes(mesh, if t.shape == "mesh" { own_shape(t) } else { shape_of(t.shape, t.bevel, true) }).view_of())?; sent.insert(mesh.clone(), 1) }
+        scene.objects.push(Thing { name: t.name.clone(), mesh, materials: [wears.lookup(t.stuff) ?? 0u32], matrix: Grid {}.list(), free: false })
+        paths.push(path(t.keys, t.ease))
+        tops.insert(t.name.clone(), i)
+    }
+    for j in 0..r.swarms.len() {
+        let w = r.swarms[j]
+        let mesh = "kit grain ${w.shape}"
+        if !sent.contains(mesh) { s.take(MESH, mesh_bytes(mesh, shape_of(w.shape, 0.0, false)).view_of())?; sent.insert(mesh.clone(), 1) }
+        for i in 0..w.count.to_u64() { scene.objects.push(Thing { name: "${w.name} $i", mesh: mesh.clone(), materials: ladders[j].clone(), matrix: Grid {}.list(), free: false }) }
+    }
+    for l in r.lamps {
+        let m: Vec<f32> = []
+        for x in towards(l.at, l.aim) { m.push(x) }
+        let sun = l.kind == "SUN"
+        scene.lights.push(Light { name: l.name.clone(), kind: l.kind.clone(), matrix: move m, color: [l.color.x, l.color.y, l.color.z], power: l.power, radius: if sun { l.wide * 0.008726646 } else { l.wide * 0.5 }
+            wide: if l.kind == "AREA" { l.wide } else { 0.0 }, tall: if l.kind == "AREA" { l.wide } else { 0.0 }, cone: if l.kind == "SPOT" { l.cone * 0.017453292 } else { 0.0 }, blend: 0.15 })
+    }
+    let shots: Vec<kit.Shot> = if r.camera.len() > 0 { r.camera.clone() } else { [seeing(r)] }
+    scene.cameras.push(Eye { name: "Camera", matrix: Grid {}.list(), fov: 2.0 * std.f32.atan(18.0 / shots[0].lens), lens: shots[0].lens, high: 0.5625, wide: 1.7777778 })
+    // The camera's keys are places and turns in Blender too, so it is turned the same between them.
+    let (spots, lenses): (Vec<kit.Key>, (Vec<f32>, Vec<f32>)) = ([], ([], []))
+    for c in shots { spots.push(kit.Key { frame: c.frame, at: c.at, turn: turned_to(c.at, c.aim, if spots.len() > 0 { spots[spots.len() - 1].turn.z } else { 0.0 }) }); lenses.0.push(c.frame); lenses.1.push(c.lens) }
+    let (eye, zoom) = (path(spots, "BEZIER"), eased(lenses.0, lenses.1, "BEZIER"))
+    // ── The timeline ──
+    let frames = r.frames.to_u64()
+    let still = spots.len() < 2 && r.swarms.len() == 0 && r.fires.len() == 0
+    for p in paths { if !p.still { still = false } }
+    let (names, mats, lamps): (Vec<str>, Vec<str>, Vec<str>) = ([], [], [])
+    for o in scene.objects { names.push(o.name.clone()) }
+    for l in scene.lights { lamps.push(l.name.clone()) }
+    let title = std.json.encode(Title { fps: r.fps.to_f32(), first: 1, frames, objects: move names, materials: move mats, cameras: ["Camera"], active: Vec.filled(frames, 0), lights: move lamps, still, steps: true })
+    let b = named_bytes(title)
+    for f in 1..frames + 1 {
+        let t = f.to_f32()
+        let here: Vec<Grid> = Vec.with_capacity(paths.len())
+        for p in paths { here.push(p.grid(t)) }
+        for i in 0..r.things.len() {
+            let g = here[i]
+            let up = r.things[i].parent.clone()
+            while up != "" { let k = tops.lookup(up) ?? i; g = here[k].times(g); up = r.things[k].parent.clone() }
+            // An explosion leaves nothing of what it was.
+            if gone.contains(r.things[i].name) { for k in 0..3u64 { for c in 0..3u64 { g.m[k * 4 + c] = g.m[k * 4 + c] * 0.000001 } } }
+            for x in g.m { put_f(mut b, x) }
+        }
+        for w in r.swarms {
+            let steps = w.paths.len() / (w.count.to_u64() * 3)
+            for i in 0..w.count.to_u64() { for x in ember_grid(w, least_u64(f - 1, steps - 1), i).m { put_f(mut b, x) } }
+        }
+    }
+    for f in 1..frames + 1 {
+        let (g, lens) = (eye.grid(f.to_f32()), zoom.at(f.to_f32()))
+        for x in g.m { put_f(mut b, x) }
+        for x in [2.0 * std.f32.atan(18.0 / lens), 5.0, 0.0, lens] { put_f(mut b, x) }
+        for l in scene.lights { for x in l.matrix { put_f(mut b, x) }; for x in [l.power, l.color[0], l.color[1], l.color[2]] { put_f(mut b, x) } }
+    }
+    let cooled: Vec<u8> = Vec.with_capacity(frames * scene.objects.len() + 4)
+    for f in 0..frames {
+        for _ in r.things { cooled.push(0u8) }
+        for w in r.swarms {
+            let n = w.count.to_u64()
+            let step = least_u64(f, w.paths.len() / (n * 3) - 1)
+            for i in 0..n { cooled.push(if w.heats.len() > 0 { (w.heats[step * n + i] * (COOLING - 1).to_f32() + 0.5).to_u8() } else { 0u8 }) }
+        }
+    }
+    while cooled.len() % 4 != 0 { cooled.push(0u8) }
+    b.push_bytes(cooled.view_of())
+    s.take(SCENE, std.bytes.of_str(std.json.encode(scene)))?
+    s.take(MOTION, b.view_of())?
+    s.pose(0.0)
+}
+
+priv fn mesh_bytes(name: str, shape: Solid3) -> std.bytes.Bytes {
+    let n = shape.corners.len() / 24
+    let b = named_bytes(name)
+    put_u32(mut b, n.to_u32())
+    for _ in 0..n { put_u32(mut b, 0u32) }
+    for x in shape.corners { put_f(mut b, x) }
+    b
+}
+
+/// The turn of a camera in degrees: X up from straight down, and Z round. `was` keeps it from going the long way.
+pub fn turned_to(at: kit.V, aim: kit.V, was: f32) -> kit.V {
+    let d = aim.sub(at)
+    let flat = std.f32.sqrt(d.x * d.x + d.y * d.y)
+    let z = if flat < 0.00001 { was } else { std.f32.atan2(-d.x, d.y) * 57.29578 }
+    while z - was > 180.0 { z -= 360.0 }
+    while z - was < -180.0 { z += 360.0 }
+    kit.v(90.0 + std.f32.atan2(d.z, flat) * 57.29578, 0.0, z)
+}
+
+priv fn take_in(mut lo: kit.V, mut hi: kit.V, p: kit.V, far: f32) {
+    lo = kit.v(least(lo.x, p.x - far), least(lo.y, p.y - far), least(lo.z, p.z - far))
+    hi = kit.v(most(hi.x, p.x + far), most(hi.y, p.y + far), most(hi.z, p.z + far))
+}
+
+/// A shot that sees everything, for a recipe without a camera.
+pub fn seeing(r: kit.Scene) -> kit.Shot {
+    let (lo, hi) = (kit.v(1.0e9, 1.0e9, 1.0e9), kit.v(-1.0e9, -1.0e9, -1.0e9))
+    for t in r.things { if t.parent != "" || t.shape == "plane" { continue }; for k in t.keys { take_in(mut lo, mut hi, k.at, most(k.size.x.abs(), most(k.size.y.abs(), k.size.z.abs()))) } }
+    for w in r.swarms { for i in 0..w.paths.len() / 3 { take_in(mut lo, mut hi, kit.v(w.paths[i * 3], w.paths[i * 3 + 1], w.paths[i * 3 + 2]), w.size) } }
+    if lo.x > hi.x { return kit.Shot {} }
+    let middle = lo.add(hi).mul(0.5)
+    let far = most(hi.sub(lo).length() * 1.15, 0.5)
+    kit.Shot { at: middle.add(kit.v(far * 0.35, -far * 0.9, far * 0.35)), aim: middle }
+}
+
+/// The flames of the recipe on the stage, which the cook left as messages.
+pub fn Stage.burns(mut s: Stage, tape: [u8]) fails { Bad } {
+    s.take(MISTS, [0u8, 0, 0, 0])?
+    s.mists = []
+    s.fogs += 1
+    let at: u64 = 0
+    while at < tape.len {
+        let .Some((kind, size)) = waiting(tape[at..tape.len])? else { break }
+        s.take(kind, tape[at + HEAD..at + HEAD + size])?
+        at += HEAD + size
+    }
+    s.looks += 1
+    s.pose(0.0)
+}
+
+test "from key to key it starts and ends slowly, and never passes a key" {
+    let c = eased([1.0, 11.0, 21.0, 31.0], [0.0, 10.0, 10.0, 30.0], "BEZIER")
+    assert c.at(0.0) == 0.0 && c.at(1.0) == 0.0 && (c.at(11.0) - 10.0).abs() < 0.001 && c.at(40.0) == 30.0
+    assert c.at(2.0) < 0.5 && (c.at(16.0) - 10.0).abs() < 0.001
+    for i in 0..300u64 { let y = c.at(1.0 + i.to_f32() * 0.1); assert y > -0.001 && y < 30.001 }
+    let l = eased([1.0, 11.0], [0.0, 10.0], "LINEAR")
+    assert (l.at(6.0) - 5.0).abs() < 0.001 && eased([1.0, 11.0], [0.0, 10.0], "CONSTANT").at(10.9) == 0.0
+}
+
+test "turns go about X, then Y, then Z, and a child follows its parent" {
+    let g = placed(kit.v(1.0, 2.0, 3.0), kit.v(90.0, 0.0, 90.0), kit.v(1.0, 2.0, 1.0))
+    // Y of the thing first goes up, and stays up as it turns about Z.
+    assert (g.m[1]).abs() < 0.0001 && (g.m[5]).abs() < 0.0001 && (g.m[9] - 2.0).abs() < 0.0001 && g.m[3] == 1.0
+    let child = g.times(placed(kit.v(0.0, 1.0, 0.0), kit.V {}, kit.v(1.0, 1.0, 1.0)))
+    assert (child.m[11] - 5.0).abs() < 0.0001 && (child.m[3] - 1.0).abs() < 0.0001
+}
+
+test "shapes are closed, face outwards, and have Blender's size" {
+    for (shape, bevel) in [("cube", 0.0f32), ("cube", 0.2), ("ball", 0.0), ("cone", 0.0), ("tube", 0.0), ("ring", 0.0)] {
+        let s = shape_of(shape, bevel, true)
+        let (volume, far): (f32, f32) = (0.0, 0.0)
+        for i in 0..s.corners.len() / 24 {
+            let p: Vec<kit.V> = []
+            let n = kit.V {}
+            for k in 0..3u64 { let a = i * 24 + k * 8; p.push(kit.v(s.corners[a], s.corners[a + 1], s.corners[a + 2])); n = n.add(kit.v(s.corners[a + 3], s.corners[a + 4], s.corners[a + 5])); far = most(far, s.corners[a].abs()) }
+            let out = crossed(p[1].sub(p[0]), p[2].sub(p[0]))
+            assert out.dot(n) > 0.0
+            volume += p[0].dot(crossed(p[1], p[2])) / 6.0
+        }
+        let want: f32 = match shape { "cube" => if bevel > 0.0 { 7.6 } else { 8.0 }, "ball" => 4.14, "cone" => 2.09, "tube" => 6.27, _ => 1.22 }
+        assert (volume - want).abs() < want * 0.03 && (far - if shape == "ring" { 1.25 } else { 1.0 }).abs() < 0.001
+    }
+}
+
+test "a recipe plays on the stage" {
+    let r = kit.Scene { name: "Two", frames: 20 }
+    r.stuff.push(kit.Stuff { name: "Lit", color: kit.v(1.0, 0.5, 0.0), glow: 2.0 })
+    r.things.push(kit.Thing { name: "A", keys: [kit.Key {}, kit.Key { frame: 20.0, at: kit.v(4.0, 0.0, 0.0) }], ease: "LINEAR" })
+    r.things.push(kit.Thing { name: "B", shape: "ball", stuff: "Lit", parent: "A", keys: [kit.Key { at: kit.v(0.0, 0.0, 2.0) }] })
+    let w = kit.Swarm { name: "Dust" }
+    for i in 0..20u64 { w.step([kit.v(i.to_f32(), 0.0, 0.0), kit.v(0.0, i.to_f32(), 0.0)]) }
+    r.swarms.push(move w)
+    r.lamps.push(kit.Lamp { name: "Key", at: kit.v(0.0, 0.0, 5.0) })
+    assert r.faults().len() == 0
+    let s = Stage {}
+    let done = try { s.perform(r)? }
+    assert done is .Ok(_) && s.scene.objects.len() == 4 && s.motion.frames == 20 && s.scene.cameras.len() == 1
+    s.pose(19.0)
+    assert (s.scene.objects[1].matrix[3] - 4.0).abs() < 0.001 && (s.scene.objects[1].matrix[11] - 2.0).abs() < 0.001 && (s.scene.objects[3].matrix[7] - 19.0).abs() < 0.001
+    assert s.scene.materials[1].emission[0] == 2.0 && s.scene.objects[1].materials[0] == 1u32
+}

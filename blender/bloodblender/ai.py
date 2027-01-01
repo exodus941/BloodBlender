@@ -626,7 +626,7 @@ Walking is 1.2 to 1.5 m/s, a jog 2.5, a run 4 to 5. Eyes on a shoulder are about
                            kg={"type": "number"}, rough={"type": "boolean", "description": "A loose, urgent hand."}, ease={"type": "number"}, mm={"type": "number"}, arm={"description": "Where a crane or jib stands."},
                            lenses={"type": "string", "enum": ["Classic", "Fast", "Vintage", "Large", "Scope", "Sixteen", "Zoom"]}, take_off={"type": "boolean", "description": "Goes back to the marks instead."},
                            over_hand_edits={"type": "boolean", "description": "Only if the person asked to change what they had set by hand."})},
-    {"name": "simulate", "description": "Makes a mesh behave like something, for the whole timeline, on everything solid in the scene. It stays editable in Blender, and calling it again changes it. Prefer it to setting up physics by hand: the numbers are measured. Give things their place, size and floor first; units are real. Kinds, and the numbers each takes with [start, least, most]:\n" + "\n".join(f"{k}: {v[0].lower()}. " + ", ".join(f"{i} {[*s[1:]]} {s[0].lower()}" for i, s in v[1].items()) for k, v in sims.KINDS.items()),
+    {"name": "simulate", "description": "Makes a mesh behave like something, for the whole timeline, on everything solid in the scene. It stays editable in Blender, and calling it again changes it. Prefer it to setting up physics by hand: the numbers are measured. Give things their place, size and floor first; units are real. Kinds, and the numbers each takes with [start, least, most] (one beyond is held to the end of its range, and the answer says so; the mesh is closed, has faces and a size, and is no result of another simulation; one is worked out at a time):\n" + "\n".join(f"{k}: {v[0].lower()}. " + ", ".join(f"{i} {[*s[1:]]} {s[0].lower()}" for i, s in v[1].items()) for k, v in sims.KINDS.items()),
      "inputSchema": schema(["object"], object=TEXT, kind={"type": "string", "enum": list(sims.KINDS)}, numbers={"type": "object", "additionalProperties": {"type": "number"}}, remove={"type": "boolean", "description": "Takes it off instead."})},
     {"name": "night_sky", "description": "Gives the scene a night: a world with a moon, stars and clouds all round, and a sun lamp called Moonlight that shines from the moon. Calling it again changes only the numbers you give. Without any, the moon stands where the camera in use sees it, so place the camera first. Numbers: " + "; ".join(f"{i}: {s[0]}, {s[2]:g} to {s[3]:g}, usually {s[1]:g}" for i, s in night.NUMBERS.items()) + ". turn counts like a compass, 0 along +Y and 90 along +X. A night is dark: dim other lights rather than brighten it.",
      "inputSchema": schema(numbers={"type": "object", "additionalProperties": {"type": "number"}}, remove={"type": "boolean", "description": "Brings back the world from before instead."},
@@ -845,7 +845,7 @@ class Desk:
         return said("Done.")
 
     def simulate(self, job, a):
-        s, o = bpy.context.scene, get(a["object"])
+        s, o, held = bpy.context.scene, get(a["object"]), []
         try:
             if a.get("remove"):
                 sims.stop()
@@ -853,15 +853,19 @@ class Desk:
                     raise Wrong(f"{o.name} has no simulation.")
                 there = True
             else:
-                there = sims.make(s, o, a["kind"], **a.get("numbers", {}))
+                asked = a.get("numbers", {})
+                there = sims.make(s, o, a["kind"], **asked)
+                # A number that was pulled back into its range is no secret.
+                kept = sims.numbers(a["kind"], asked)
+                held = [f"{i} is {kept[i]:g}, not {float(v):g}: it goes from {sims.KINDS[a['kind']][1][i][2]:g} to {sims.KINDS[a['kind']][1][i][3]:g}." for i, v in asked.items() if kept[i] != float(v)]
         except sims.NoSim as e:
             raise Wrong(str(e)) from None
         self.show(f"takes the simulation off {o.name}" if a.get("remove") else f"turns {o.name} into {a['kind'].lower()}")
         if not there:
-            return said("The program works it out now, which can take a minute. read_scene shows it under the object as simulation, with now while it is not done. Set up nothing it depends on meanwhile.")
+            return said("The program works it out now, which can take a minute. read_scene shows it under the object as simulation, with now while it is not done. Set up nothing it depends on meanwhile. " + " ".join(held))
         bpy.ops.ed.undo_push(message=f"{job['who']}: {o.name}, {'no simulation' if a.get('remove') else a['kind']}")
         self.last, self.deep = self.base.hand.steps, 1
-        return said("Done. Play from the first frame to see it move.")
+        return said("Done. Play from the first frame to see it move. " + " ".join(held))
 
     def back_out(self, good):
         """Takes back what a change did before it failed. The change before it, if it was `good`, can still be undone."""

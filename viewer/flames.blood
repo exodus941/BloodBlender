@@ -1,0 +1,240 @@
+/// Fire, smoke and explosions of a recipe, and its embers. The solver and its numbers are those of Simulate in Blender, and
+/// so is the look: the same result goes to both, and only the window's own heading for it is made here.
+namespace bloodblender
+
+/// How many steps an ember cools down in. Each is a material.
+pub const COOLING: u64 = 24
+
+/// The colour of something that burns, as in the materials that Simulate makes.
+priv fn burning(h: f32, stops: [(f32, [f32; 3]); 3]) -> [f32; 3] {
+    if h <= stops[0].0 { return stops[0].1 }
+    for i in 1..3u64 {
+        let ((a, p), (b, q)) = (stops[i - 1], stops[i])
+        if h <= b { let k = (h - a) / (b - a); return [kit.mix(p[0], q[0], k), kit.mix(p[1], q[1], k), kit.mix(p[2], q[2], k)] }
+    }
+    stops[2].1
+}
+priv const FLAME: [(f32, [f32; 3]); 3] = [(0.05, [0.5, 0.02, 0.0]), (0.4, [1.0, 0.22, 0.02]), (0.9, [1.0, 0.75, 0.3])]
+priv const BALL: [(f32, [f32; 3]); 3] = [(0.1, [0.25, 0.008, 0.0]), (0.45, [1.0, 0.14, 0.01]), (1.0, [1.0, 0.55, 0.16])]
+
+/// What an ember gives off at a step from 0, which is ash, to `COOLING` - 1.
+pub fn ember(step: u64, glow: f32) -> [f32; 3] {
+    let h = step.to_f32() / (COOLING - 1).to_f32()
+    let (c, much) = (burning(h, FLAME), glow * h * h * std.f32.sqrt(h))
+    [c[0] * much, c[1] * much, c[2] * much]
+}
+
+priv fn eased_in(t: f32) -> f32 { let q = most(least(t, 1.0), 0.0); q * q * (3.0 - 2.0 * q) }
+
+// ── The order ──────────────────────────────────────────────────────────────
+
+/// What the solver is asked for: `Simulate`'s own numbers for a fire on that thing. `share` is how many cells it may have.
+pub fn fire_order(r: kit.Scene, f: kit.Fire, share: f32) -> SolveOrder {
+    let (verts, tris): (Vec<f32>, Vec<u32>) = ([], [])
+    for i in 0..r.things.len() { if r.things[i].name == f.of { let (v, t) = world_shape(r, i); verts = move v; tris = move t } }
+    let (lo, hi): ([f32; 3], [f32; 3]) = ([1.0e30; 3], [-1.0e30; 3])
+    for i in 0..verts.len() { lo[i % 3] = least(lo[i % 3], verts[i]); hi[i % 3] = most(hi[i % 3], verts[i]) }
+    let size = most(most(hi[0] - lo[0], most(hi[1] - lo[1], hi[2] - lo[2])), 0.0001)
+    let boom = f.kind == "Explosion"
+    let tall = size * if boom { 8.0 } else { f.height }
+    let side = size * 0.6 + tall * if boom { 0.65 } else { 0.35 }
+    // The ground is the highest plane under it that is wider than it.
+    let floor = lo[2] - 2.0 * size
+    for t in r.things {
+        if t.shape != "plane" || t.parent != "" || t.keys.len() == 0 { continue }
+        let k = t.keys[0]
+        if k.at.z <= lo[2] + 0.001 && k.at.z > floor && k.size.x.abs() > size && k.size.y.abs() > size { floor = k.at.z }
+    }
+    let low: Vec<f32> = [lo[0] - side, lo[1] - side, most(floor, lo[2] - side)]
+    let high: Vec<f32> = [hi[0] + side, hi[1] + side, hi[2] + tall * if boom { 1.4 } else { 1.7 }]
+    let room = (high[0] - low[0]) * (high[1] - low[1]) * (high[2] - low[2])
+    let cell = most(size / f.detail, std.f32.pow(room / share, 1.0 / 3.0))
+    SolveOrder {
+        what: if f.kind == "Smoke" { "smoke" } else { "fire" }, fps: r.fps.to_f32(), frames: r.frames, verts, tris, low, high, cell, seed: f.seed
+        height: tall, rise: 0.8 * std.f32.sqrt(size * 2.0), wild: if boom { 1.2 } else { f.wild }, smoke: f.smoke, burst: if boom { f.burst } else { 0.0 }, lasts: if boom { 0.25 } else { 0.0 }
+    }
+}
+
+// ── What comes back ────────────────────────────────────────────────────────
+
+priv fn block_at(i: u64, m: [u64; 3], corner: [f32; 3], wide: f32) -> [f32; 3] {
+    [corner[0] + ((i % m[0]).to_f32() + 0.5) * wide, corner[1] + ((i / m[0] % m[1]).to_f32() + 0.5) * wide, corner[2] + ((i / (m[0] * m[1])).to_f32() + 0.5) * wide]
+}
+
+/// The lamp that stands for all the flames: middle, reach, and the light that gets out of the smoke, as in `mist.py`.
+priv fn flame_lamp(cells: [u8], n: [u64; 3], corner: [f32; 3], cell: f32, thick: f32, glow: [f32]) -> Vec<f32> {
+    let none: Vec<f32> = Vec.filled(7, 0.0f32)
+    let all = n[0] * n[1] * n[2]
+    let s = most_u64((std.f32.pow(all.to_f32() / 60000.0, 1.0 / 3.0) + 0.5).to_u64(), 1)
+    if n[0] < s || n[1] < s || n[2] < s { s = 1 }
+    let m = [n[0] / s, n[1] / s, n[2] / s]
+    let count = m[0] * m[1] * m[2]
+    let (light, stops): (Vec<f32>, Vec<f32>) = (Vec.filled(count * 3, 0.0f32), Vec.filled(count, 0.0f32))
+    let table: Vec<f32> = Vec.with_capacity(768)
+    for i in 0..256u64 {
+        let h = i.to_f32() / 255.0 * 31.0
+        let j = least_u64(h.to_u64(), 30)
+        for k in 0..3u64 { table.push(if i == 0 { 0.0 } else { kit.mix(glow[j * 3 + k], glow[j * 3 + 3 + k], h - j.to_f32()) }) }
+    }
+    let each = 1.0 / (s * s * s).to_f32()
+    for z in 0..m[2] * s { for y in 0..m[1] * s { for x in 0..m[0] * s {
+        let (c, at) = ((x + n[0] * (y + n[1] * z)) * 2, x / s + m[0] * (y / s + m[1] * (z / s)))
+        stops[at] += cells[c].to_f32() / 255.0 * thick * cell * s.to_f32() * each
+        let h = cells[c + 1].to_u64() * 3
+        if h > 0 { for k in 0..3u64 { light[at * 3 + k] += table[h + k] * each } }
+    } } }
+    // The way out, six ways, counts what stands before each cell.
+    let out: Vec<f32> = Vec.filled(count, 0.0f32)
+    let step = [1u64, m[0], m[0] * m[1]]
+    for a in 0..3u64 {
+        let (b, c) = ((a + 1) % 3, (a + 2) % 3)
+        for i in 0..m[b] { for j in 0..m[c] {
+            let from = i * step[b] + j * step[c]
+            let whole: f32 = 0.0
+            for k in 0..m[a] { whole += stops[from + k * step[a]] }
+            let up: f32 = 0.0
+            for k in 0..m[a] {
+                let at = from + k * step[a]
+                let half = stops[at] * 0.5
+                up += stops[at]
+                out[at] += (std.f32.exp(half - up) + std.f32.exp(up - whole - half)) / 6.0
+            }
+        } }
+    }
+    let (sum, total, middle): (f32, [f32; 3], [f32; 3]) = (0.0, [0.0; 3], [0.0; 3])
+    for i in 0..count {
+        let p = block_at(i, m, corner, cell * s.to_f32())
+        for k in 0..3u64 { light[i * 3 + k] *= out[i]; total[k] += light[i * 3 + k] }
+        let w = light[i * 3] + light[i * 3 + 1] + light[i * 3 + 2]
+        sum += w
+        for k in 0..3u64 { middle[k] += p[k] * w }
+    }
+    if sum <= 0.0 { return none }
+    for k in 0..3u64 { middle[k] /= sum }
+    let far: f32 = 0.0
+    for i in 0..count {
+        let p = block_at(i, m, corner, cell * s.to_f32())
+        let w = (light[i * 3] + light[i * 3 + 1] + light[i * 3 + 2]) / sum
+        for k in 0..3u64 { far += w * (p[k] - middle[k]) * (p[k] - middle[k]) }
+    }
+    let big = cell * s.to_f32()
+    [middle[0], middle[1], middle[2], most(std.f32.sqrt(far) * 0.7, cell), total[0] * big * big * big, total[1] * big * big * big, total[2] * big * big * big]
+}
+
+/// The solver's answer as the window's smoke, a message for each frame that has any.
+pub fn fire_tape(f: kit.Fire, fps: f32, raw: [u8], mut out: std.bytes.Bytes) {
+    if raw.len < 32 { return }
+    let (count, nx, ny, nz) = (u32_at(raw, 0).to_u64(), u32_at(raw, 4).to_u64(), u32_at(raw, 8).to_u64(), u32_at(raw, 12).to_u64())
+    let (lx, ly, lz, cell) = (f32.from_bits(u32_at(raw, 16)), f32.from_bits(u32_at(raw, 20)), f32.from_bits(u32_at(raw, 24)), f32.from_bits(u32_at(raw, 28)))
+    if raw.len < 32 + count * nx * ny * nz * 4 { return }
+    let boom = f.kind == "Explosion"
+    let (thick, grey): (f32, f32) = (18.0, if f.kind == "Smoke" { 0.6 } else { 0.2 })
+    let glow: Vec<f32> = []
+    for i in 0..32u64 {
+        let h = i.to_f32() / 31.0
+        let c = if boom { burning(h, BALL) } else { burning(h, FLAME) }
+        let much = if f.kind == "Smoke" { 0.0 } else if boom { 45.0 * std.f32.pow(h, 2.5) } else { 15.0 * h }
+        for x in c { glow.push(x * much) }
+    }
+    // The room it was worked out in must not show as a flat cut, as in `take_gas`.
+    let (sides, heights): (Vec<f32>, Vec<f32>) = ([], [])
+    for z in 0..nz { for x in 0..nx {
+        let (a, b) = (((x.to_f32() + 0.5) / nx.to_f32() * 2.0 - 1.0).abs(), ((z.to_f32() + 0.5) / nz.to_f32() * 2.0 - 1.0).abs())
+        sides.push(eased_in((0.98 - std.f32.sqrt(std.f32.sqrt(a * a * a * a + b * b * b * b))) / 0.25))
+    } }
+    for y in 0..ny { heights.push(eased_in((0.98 - (y.to_f32() + 0.5) / ny.to_f32()) / 0.5)) }
+    for j in 0..count {
+        let thin = if boom { std.f32.exp(0.0 - most(j.to_f32() / fps - 0.6, 0.0) / 0.9) } else { 1.0 }
+        let from = 32 + j * nx * ny * nz * 4
+        // X, then Y, then Z up. The solver counts its third axis from the back.
+        let (made, lo, hi): (Vec<u8>, [u64; 3], [u64; 3]) = (Vec.filled(nx * ny * nz * 2, 0u8), [nx, nz, ny], [0u64; 3])
+        for z in 0..nz { for y in 0..ny { for x in 0..nx {
+            let at = from + (x + nx * (y + ny * z)) * 4
+            if raw[at] == 0u8 && raw[at + 1] == 0u8 { continue }
+            let keep = sides[z * nx + x] * heights[y] * thin
+            let (a, b) = (raw[at].to_f32() * keep - 15.3 * (1.0 - keep), raw[at + 1].to_f32() * keep - 15.3 * (1.0 - keep))
+            if a < 1.5 && b < 1.5 { continue }
+            let back = nz - 1 - z
+            let to = (x + nx * (back + nz * y)) * 2
+            made[to] = (most(a, 0.0) + 0.5).to_u8()
+            made[to + 1] = (most(b, 0.0) + 0.5).to_u8()
+            let p = [x, back, y]
+            for k in 0..3u64 { lo[k] = least_u64(lo[k], p[k]); hi[k] = most_u64(hi[k], p[k]) }
+        } } }
+        if lo[0] > hi[0] { continue }
+        // Only the part with something in it, and one cell round that.
+        let full = [nx, nz, ny]
+        for k in 0..3u64 { lo[k] = if lo[k] > 0 { lo[k] - 1 } else { 0 }; hi[k] = least_u64(hi[k] + 1, full[k] - 1) }
+        let n = [hi[0] - lo[0] + 1, hi[1] - lo[1] + 1, hi[2] - lo[2] + 1]
+        let part: Vec<u8> = Vec.with_capacity(n[0] * n[1] * n[2] * 2)
+        for z in lo[2]..hi[2] + 1 { for y in lo[1]..hi[1] + 1 {
+            let row = (lo[0] + nx * (y + nz * z)) * 2
+            for x in row..row + n[0] * 2 { part.push(made[x]) }
+        } }
+        let corner = [lx + lo[0].to_f32() * cell, 0.0 - (lz + nz.to_f32() * cell) + lo[1].to_f32() * cell, ly + lo[2].to_f32() * cell]
+        let cloud = Cloud {
+            matrix: [n[0].to_f32() * cell, 0.0, 0.0, corner[0], 0.0, n[1].to_f32() * cell, 0.0, corner[1], 0.0, 0.0, n[2].to_f32() * cell, corner[2]]
+            size: [n[0].to_u32(), n[1].to_u32(), n[2].to_u32()], cell, thick, color: [grey, grey, grey], glow: glow.clone()
+            lamp: flame_lamp(part, n, corner, cell, thick, glow)
+        }
+        let (name, head) = ("v:${f.name}", std.json.encode(cloud))
+        let b = std.bytes.Bytes.with_capacity(part.len() + head.len() + 64)
+        put_u32(mut b, j.to_u32())
+        put_u32(mut b, name.len().to_u32())
+        b.push_str(name)
+        put_u32(mut b, head.len().to_u32())
+        b.push_str(head)
+        b.push_bytes(part)
+        out.push_bytes(message(MISTS, b.view_of()).view_of())
+    }
+}
+
+/// Works out every fire in a scene that is not there yet: `fire 0.bin` and on, and `air.bin` with what the window draws.
+pub fn burn_all(folder: str, r: kit.Scene) -> Option<str> needs { Card, std.Unsafe, std.sys.Host } {
+    let air = std.bytes.Bytes.with_capacity(1024)
+    let share = least(400000000.0 / (2.0 * r.frames.to_f32() * most(r.fires.len().to_f32(), 1.0)), 1500000.0)
+    for i in 0..r.fires.len() {
+        let f = r.fires[i]
+        let (ask, answer) = ("$folder\\fire $i.json", "$folder\\fire $i.bin")
+        let order = std.json.encode(fire_order(r, f, share))
+        // The same order has the same answer.
+        if (std.sys.Fs.read_text(ask) catch { _ => "" }) != order || !here(answer) {
+            let _ = try { std.sys.Fs.remove(answer)? }
+            if (try { std.sys.Fs.write(ask, std.bytes.of_str(order))? }) is .Err(_) { return .Some("The fire could not be written down.") }
+            if solve(ask, answer) is .Some(why) { return .Some("Fire \"${f.name}\": $why") }
+        }
+        let raw = std.sys.Fs.read(answer) catch { _ => return .Some("Fire \"${f.name}\" did not come out right.") }
+        fire_tape(f, r.fps.to_f32(), raw, mut air)
+    }
+    if (try { std.sys.Fs.write("$folder\\air.bin", air.view_of().to_vec())? }) is .Err(_) { return .Some("The flames could not be written down.") }
+    .None
+}
+
+test "an ember cools from white hot to ash" {
+    assert ember(0, 20.0) == [0.0f32, 0.0, 0.0]
+    let (hot, dull) = (ember(COOLING - 1, 20.0), ember(6, 20.0))
+    assert hot[0] == 20.0 && hot[1] > 10.0 && dull[0] < 2.0 && dull[1] < dull[0] * 0.3
+}
+
+test "a fire is asked for as Simulate asks, and its answer lies where it burnt" {
+    let r = kit.Scene { frames: 2u32, things: [kit.Thing { name: "Floor", shape: "plane", keys: [kit.Key { size: kit.v(9.0, 9.0, 1.0) }] }, kit.Thing { name: "Log", keys: [kit.Key { at: kit.v(3.0, 1.0, 0.5), size: kit.v(0.5, 0.5, 0.5) }] }] }
+    let f = kit.Fire { name: "F", of: "Log" }
+    let o = fire_order(r, f, 1000000.0)
+    // A cube of 1 m: 4 m tall, 2 m to each side, from the floor up.
+    assert (o.height - 4.0).abs() < 0.001 && (o.low[0] - 0.5).abs() < 0.001 && o.low[2].abs() < 0.001 && (o.high[2] - 7.8).abs() < 0.001 && (o.cell - 0.1).abs() < 0.001
+    // One hot cell, in the middle of 16.
+    let raw = std.bytes.Bytes.with_capacity(40000)
+    for n in [1u32, 16, 16, 16] { put_u32(mut raw, n) }
+    for x in [2.0f32, 0.0, -3.0, 0.1] { put_u32(mut raw, x.to_bits()) }
+    for z in 0..16u64 { for y in 0..16u64 { for x in 0..16u64 { put_u32(mut raw, if x == 8 && y == 4 && z == 5 { 0x0000ff80u32 } else { 0u32 }) } } }
+    let out = std.bytes.Bytes.with_capacity(1000)
+    fire_tape(f, 30.0, raw.view_of(), mut out)
+    let s = Stage {}
+    let b = out.view_of()
+    s.take(MISTS, b[12..b.len])?
+    s.air(0)
+    assert s.mists.len() == 1 && s.mists[0].cloud.size == [3u32, 3, 3] && s.mists[0].burns()
+    let l = s.mists[0].cloud.lamp.clone()
+    // X 2.85, Y from the back 3 - 0.55, Z 0.45.
+    assert (l[0] - 2.85).abs() < 0.01 && (l[1] - 2.45).abs() < 0.01 && (l[2] - 0.45).abs() < 0.01 && l[4] > l[5]
+}

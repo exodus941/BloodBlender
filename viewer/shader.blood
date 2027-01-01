@@ -133,7 +133,7 @@ fn corner(i: u32) -> vec3f { return vec3f(corners[i], corners[i + 1u], corners[i
 // How solid a surface is where a ray met it, by its number and its picture. Anything is there from `bar` up. So what is
 // half see-through is half as bright too, and what is behind it is not bent, as in Blender.
 var<private> bar: f32 = 0.5;
-fn material_of(x: RayIntersection) -> u32 { let first = things[x.instance_custom_data].first; return palette[first.z + slots[first.y + x.primitive_index]]; }
+fn material_of(x: RayIntersection) -> u32 { let first = things[x.instance_custom_data].first; return palette[first.z + first.w + slots[first.y + x.primitive_index]]; }
 // Its place in its pictures.
 fn spot_of(x: RayIntersection) -> vec2f {
     let i = (things[x.instance_custom_data].first.x + x.primitive_index * 3u) * 8u; let b = x.barycentrics;
@@ -142,7 +142,7 @@ fn spot_of(x: RayIntersection) -> vec2f {
 fn glow_by_picture(layer: f32, uv: vec2f, glow: vec3f) -> vec3f { return linear(picture(layer, uv).rgb) * max(max(glow.r, glow.g), max(glow.b, 1.0)); }
 fn there(x: RayIntersection) -> f32 {
     let first = things[x.instance_custom_data].first;
-    let m = palette[first.z + slots[first.y + x.primitive_index]]; let layer = materials[m].more.z; let solid = materials[m].body.z;
+    let m = palette[first.z + first.w + slots[first.y + x.primitive_index]]; let layer = materials[m].more.z; let solid = materials[m].body.z;
     if (layer < 0.0) { return solid; }
     return picture(layer, spot_of(x)).a * solid;
 }
@@ -183,7 +183,7 @@ fn look(o: vec3f, d: vec3f) -> Hit {
     if (!(dot(h.n, h.n) > 0.5)) { h.n = h.face; }
     let ua = vec2f(corners[i + 6u], corners[i + 7u]); let ub = vec2f(corners[i + 14u], corners[i + 15u]); let uc = vec2f(corners[i + 22u], corners[i + 23u]);
     let uv = ua * w.x + ub * w.y + uc * w.z;
-    let m = palette[first.z + slots[first.y + x.primitive_index]];
+    let m = palette[first.z + first.w + slots[first.y + x.primitive_index]];
     h.paint = m;
     let color = materials[m].color; let glow = materials[m].glow; let body = materials[m].body; let maps = materials[m].maps; let more = materials[m].more;
     h.color = color.rgb; h.metal = color.w; h.glow = glow.rgb; h.rough = glow.w;
@@ -282,7 +282,7 @@ fn open_way(o: vec3f, d: vec3f, far: f32, smoky: bool) -> vec3f {
         let x = rayQueryGetCommittedIntersection(&q);
         if (x.kind == RAY_QUERY_INTERSECTION_NONE) { return pass_; }
         let first = things[x.instance_custom_data].first;
-        let m = palette[first.z + slots[first.y + x.primitive_index]];
+        let m = palette[first.z + first.w + slots[first.y + x.primitive_index]];
         let hole = 1.0 - there(x);
         let clear = max(materials[m].body.y * (1.0 - materials[m].color.w), hole);
         if (clear < 0.01) { return vec3f(0.0); }
@@ -455,8 +455,9 @@ fn trace(@builtin(global_invocation_id) id: vec3u) {
     var sum = vec3f(0.0); var gentle = vec3f(0.0); var one: Hit; let spp = i32(F.opts.y);
     for (var s = 0; s < spp; s++) {
         seed = vec4u(id.x, id.y, u32(F.size.z), u32(s));
-        // Each path starts one light further on than the last, from a place of the pixel's own.
-        go = (id.x * 7u + id.y * 13u) + u32(F.size.z) * u32(F.opts.y) + u32(s);
+        // Each path starts one light further on than the last, from a place of the pixel's own. Those places are spread evenly over
+        // neighbours for any number of lights: a plain step such as 7 gives whole rows the same lamp when there are 7.
+        go = (((id.x * 3242174889u + id.y * 2447445414u) >> 16u) * u32(F.opts.z) >> 16u) + u32(F.size.z) * u32(F.opts.y) + u32(s);
         var r = dice();
         // The first ray goes through the middle of the pixel, so that what a pixel shows does not jump about.
         let first = s == 0 && F.size.w == 0.0;

@@ -1,0 +1,135 @@
+/// From an AI's code to a scene: Blood builds it for WebAssembly, `runner.blood` runs it, and the kit looks whether
+/// Blender would take it. All of it happens in a copy of this program out of sight, `BloodBlender --cook FOLDER`, which
+/// finds the code in `recipe/recipe.blood` there and leaves `first.json` and `last.json`, or `why.txt`.
+///
+/// The code is given no permission at all, and WebAssembly has nothing to ask for but to write down its answer.
+namespace bloodblender
+
+/// Where the part begins that this program writes: what a hand changed in Blender.
+pub const BY_HAND: str = "// ---- What a hand changed in Blender. BloodBlender writes this part, and it has the last word. ----"
+
+/// Code without that part.
+pub fn without_hand(code: str) -> str {
+    let at = code.find(BY_HAND) catch { _ => return code.clone() }
+    "${code[0..at].trim()}\n"
+}
+
+/// A whole recipe: the code of an AI, and the calls that stand for what a hand changed.
+pub fn whole_recipe(code: str, hand: str) -> str {
+    let own = without_hand(code)
+    let start = if own.trim().starts_with("namespace recipe") { "" } else { "namespace recipe\n" }
+    let body = if hand == "" { "pub fn by_hand(mut _s: kit.Scene) {}" } else { "pub fn by_hand(mut s: kit.Scene) {\n$hand}" }
+    "$start${own.trim()}\n\n$BY_HAND\n$body\n"
+}
+
+priv const WORKSPACE: str = "Workspace { members: [\"kit\", \"recipe\", \"host\"] }\n"
+priv const RECIPE_PACKAGE: str = "Package { name: \"recipe\", version: \"0.1.0\", caps: [], deps: [Dep { name: \"kit\", caps: [] }] }\n"
+priv const HOST_PACKAGE: str = "Package { name: \"host\", version: \"0.1.0\", entry: \"host.main\", deps: [Dep { name: \"kit\", caps: [] }, Dep { name: \"recipe\", caps: [] }] }\n"
+
+/// The kit and the host, which this program carries, or finds in `BLOODBLENDER_STUDIO` while it is being made.
+pub fn studio_files() -> Vec<(str, Vec<u8>)> needs { Around, std.sys.Host } {
+    let from = std.sys.Env.var("BLOODBLENDER_STUDIO") ?? ""
+    if from == "" { return unpacked(carried_as(102)) }
+    let out: Vec<(str, Vec<u8>)> = []
+    for (name, path) in [("kit/kit.blood", "kit/kit.blood"), ("kit/package.blood", "kit/package.blood"), ("host/host.blood", "studio/host.blood")] {
+        out.push((name.clone(), std.sys.Fs.read("$from/$path") catch { _ => continue }))
+    }
+    out
+}
+
+/// What the kit offers, for an AI to read.
+pub fn kit_text() -> str needs { Around, std.sys.Host } {
+    for (name, bytes) in studio_files() { if name == "kit/kit.blood" { return std.text.from_utf8_slice(bytes) catch { _ => "" } } }
+    ""
+}
+
+/// Where Blood and the two programs that it needs are: our own, or those on this computer.
+pub struct Tools { pub blood: str, pub clang: str = "", pub folder: str = "" }
+
+pub fn tools_folder() -> str needs { std.sys.Host } { "${std.sys.Env.var("LOCALAPPDATA") ?? "."}\\BloodBlender\\tools-$TOOLS" }
+
+pub fn tools() -> Option<Tools> needs { Programs, std.sys.Host } {
+    let own = tools_folder()
+    if here("$own\\bin\\blood.exe") && here("$own\\whole.txt") { return .Some(Tools { blood: "$own\\bin\\blood.exe", clang: "$own\\bin\\clang.exe", folder: "$own\\bin" }) }
+    if find_program("blood.exe") is .Some(at) { return .Some(Tools { blood: at }) }
+    .None
+}
+
+/// Makes ready the folder that a recipe is built in. Only what is different is written, so that Blood knows the rest again.
+priv fn lay_out(folder: str, hand: bool) -> bool needs { Around, std.sys.Host } {
+    let files = studio_files()
+    if files.len() < 3 { return false }
+    files.push(("workspace.blood", std.bytes.of_str(WORKSPACE)))
+    files.push(("recipe/package.blood", std.bytes.of_str(RECIPE_PACKAGE)))
+    files.push(("host/package.blood", std.bytes.of_str(HOST_PACKAGE)))
+    files.push(("host/hand.blood", std.bytes.of_str("namespace host\n\npub const HAND: bool = $hand\n")))
+    for (name, bytes) in files {
+        let path = "$folder/$name"
+        if (std.sys.Fs.read(path) catch { _ => [] }) == bytes { continue }
+        if name.contains("/") { let _ = try { std.sys.Fs.make_dir_all("$folder/${name.split("/")[0]}")? } }
+        if (try { std.sys.Fs.write(path, bytes)? }) is .Err(_) { return false }
+    }
+    true
+}
+
+/// Blood's own words about code, without what only its makers need. The first ones matter most.
+priv fn complaints(said: str) -> str {
+    let out: str = ""
+    for line in said.lines() {
+        if out.len() > 3500 { out.push("(and more)\n"); break }
+        if line.trim() == "" || line.starts_with("query-v2") || line.starts_with("note: store") { continue }
+        out.push(line.replace("\\", "/"))
+        out.push("\n")
+    }
+    if out == "" { "Blood could not build it, and did not say why." } else { out.trim() }
+}
+
+/// Builds and runs the recipe in `folder`. The answer is why there is no scene, if so.
+priv fn cooked(folder: str) -> Option<str> needs { Around, Card, std.Unsafe, Programs, std.sys.Host } {
+    let code = std.sys.Fs.read_text("$folder/recipe/recipe.blood") catch { _ => return .Some("There is no recipe.") }
+    if !lay_out(folder, !code.contains("pub fn by_hand(mut _s: kit.Scene) {}")) { return .Some("The folder for recipes could not be written: $folder") }
+    let .Some(t) = tools() else { return .Some("Blood is not there yet, so no code can be built.") }
+    let wasm = "$folder/recipe.wasm"
+    let _ = try { std.sys.Fs.remove(wasm)? }
+    let c = std.sys.command(t.blood)
+    for a in ["build", "host.main", "--target", "wasm32-wasip1", "--no-color", "-o", "recipe.wasm"] { std.sys.arg(mut c, a) }
+    std.sys.in_dir(mut c, folder)
+    std.sys.timeout(mut c, 90000000000)
+    // Without SIMD, which the runner does not know.
+    let around: Vec<str> = ["BLOOD_CPU=none"]
+    for name in ["SYSTEMROOT", "TEMP", "TMP", "LOCALAPPDATA", "USERPROFILE", "APPDATA", "NUMBER_OF_PROCESSORS"] { if std.sys.Env.var(name) is .Some(x) { around.push("$name=$x") } }
+    if t.clang != "" { around.push("BLOOD_CC=${t.clang}") }
+    around.push("PATH=${if t.folder != "" { "${t.folder};" } else { "" }}${std.sys.Env.var("PATH") ?? ""}")
+    c.env = .Some(around)
+    let _ = std.sys.Process.run(c) catch {
+        std.sys.Nonzero { output } => return .Some(complaints("${output.stderr}\n${output.stdout}"))
+        std.sys.IoError { .. } => return .Some("Blood could not be started, or took longer than 90 seconds.")
+    }
+    let program = Program.read(std.sys.Fs.read(wasm) catch { _ => return .Some("Blood built nothing.") }) catch { h => return .Some(h.words()) }
+    let said = (move program).run(600000000) catch { h => return .Some(h.words()) }
+    let text = std.text.from_utf8(said) catch { _ => return .Some("The recipe answered with something that is no text.") }
+    let cut = text.find("\n") catch { _ => return .Some("The recipe stopped in the middle of its answer.") }
+    let first = text[0..cut].clone()
+    let last = if cut + 1 < text.len() { text[cut + 1..text.len()].clone() } else { first.clone() }
+    let scene = std.json.decode<kit.Scene>(last) catch { _ => return .Some("The scene has a number that is none: something was divided by nothing, or grew without end.") }
+    let faults = scene.faults()
+    if faults.len() > 0 { return .Some("Blender would not take this scene:\n- ${std.text.join(faults, "\n- ")}") }
+    if burn_all(folder, scene) is .Some(why) { return .Some(why) }
+    if (try { std.sys.Fs.write("$folder/first.json", std.bytes.of_str(first))?; std.sys.Fs.write("$folder/last.json", std.bytes.of_str(last))? }) is .Err(_) { return .Some("The scene could not be written to disk.") }
+    .None
+}
+
+/// `BloodBlender --cook FOLDER`.
+pub fn cook(folder: str) -> u8 needs { Around, Card, std.Unsafe, Programs, std.sys.Host } {
+    let why = cooked(folder)
+    let _ = try { std.sys.Fs.write("$folder/why.txt", std.bytes.of_str(if why is .Some(w) { w.clone() } else { "" }))? }
+    if why is .Some(_) { 1u8 } else { 0u8 }
+}
+
+test "a recipe keeps its code, and its part by hand is always ours" {
+    let a = whole_recipe("pub fn make() -> kit.Scene { kit.Scene {} }", "    s.drop(\"Ball\")\n")
+    assert a.starts_with("namespace recipe\npub fn make()") && a.contains("s.drop(\"Ball\")") && a.contains("mut s: kit.Scene")
+    // Sent back with the part in it, it does not come twice; and an empty one is no work.
+    let b = whole_recipe(a, "")
+    assert !b.contains("s.drop") && b.contains("mut _s: kit.Scene") && without_hand(b) == without_hand(a)
+}

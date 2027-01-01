@@ -1,0 +1,2 @@
+/// What a recipe may build with. It needs nothing of the computer.
+Package { name: "kit", version: "0.1.0", caps: [] }

@@ -1,0 +1,105 @@
+/// What the window knows of recipes: the code that is played now, what a hand changed in Blender, and the one that is
+/// being cooked. `cook.blood` does the work in a copy of this program, so the window never waits.
+namespace bloodblender
+
+pub struct Kitchen {
+    /// The code of the AI, the calls that stand for changes by hand, and what came of both.
+    pub code: str = ""
+    pub hand: str = ""
+    pub name: str = ""
+    pub first: str = ""
+    pub last: str = ""
+    /// The scene is not in Blender yet.
+    pub waits: bool = false
+    /// The copy at work, when it began, what it cooks, and who asked for it.
+    priv helper: u64 = 0
+    priv begun: u64 = 0
+    priv trial: str = ""
+    priv trial_hand: str = ""
+    priv asker: u64 = 0
+    /// Who wants to see the picture, at which frame, and since when.
+    pub seer: Option<(u64, u32, u64)> = .None
+}
+
+pub fn studio_folder() -> str needs { std.sys.Host } { "${state_folder()}\\studio" }
+
+/// What an AI is told when its code is played.
+priv fn told(s: kit.Scene, linked: bool) -> str {
+    let parts: Vec<str> = ["${s.things.len()} things"]
+    if s.swarms.len() > 0 { let n: u64 = 0; for w in s.swarms { n += w.count.to_u64() }; parts.push("${s.swarms.len()} swarms of $n particles") }
+    if s.fires.len() > 0 { parts.push("${s.fires.len()} fires") }
+    parts.push("${s.lamps.len()} lamps")
+    "\"${s.name}\" plays now: ${std.text.join(parts, ", ")}, ${s.frames} frames at ${s.fps} a second. ${if linked { "It is on its way to Blender." } else { "It is only here until Blender is linked." }}${if s.camera.len() == 0 { " It has no camera, so one that sees everything stands in." } else { "" }} Look at it with see."
+}
+
+/// Takes what an AI asked for. What needs no work is answered here.
+pub fn Kitchen.take(mut k: Kitchen, mut door: Door, to: u64, wish: Wish, now: u64) needs { OwnFile, Programs, std.sys.Host } {
+    match wish {
+        .Read => door.reply(to, if k.code == "" { "There is no code yet. Call kit, then make." } else { "${whole_recipe(k.code, k.hand)}\n// The scene is ${if k.waits { "only in BloodBlender" } else { "in Blender" }}." }, false)
+        .See { frame } => k.seer = .Some((to, frame, now))
+        .Make { code, over } => k.begin(mut door, to, code, if over { "" } else { k.hand.clone() }, now)
+        .Change { edits, over } => {
+            if k.code == "" { door.reply(to, "There is no code yet. Call make first.", true); return }
+            let code = k.code.clone()
+            for (old, new) in edits {
+                let n = code.split(old).len() - 1
+                if old == "" || n != 1 { door.reply(to, "This text is in the code ${if old == "" { 0 } else { n }} times, and must be there once: $old", true); return }
+                code = code.replace(old, new)
+            }
+            k.begin(mut door, to, code, if over { "" } else { k.hand.clone() }, now)
+        }
+    }
+}
+
+priv fn Kitchen.begin(mut k: Kitchen, mut door: Door, to: u64, code: str, hand: str, now: u64) needs { OwnFile, Programs, std.sys.Host } {
+    if k.helper != 0 { door.reply(to, "The code before is still being built. Try again in a moment.", true); return }
+    let folder = studio_folder()
+    // What the last one left must not pass for an answer, should this one break off.
+    for name in ["why.txt", "last.json", "first.json"] { let _ = try { std.sys.Fs.remove("$folder\\$name")? } }
+    let wrote = try { std.sys.Fs.make_dir_all("$folder\\recipe")?; std.sys.Fs.write("$folder\\recipe\\recipe.blood", std.bytes.of_str(whole_recipe(code, hand)))? }
+    if wrote is .Ok(_) { k.helper = start_quiet("\"${own_path()}\" --cook \"$folder\"") }
+    if k.helper == 0 { door.reply(to, "BloodBlender could not start to build it.", true); return }
+    k.begun = now
+    k.trial = without_hand(code)
+    k.trial_hand = hand.clone()
+    k.asker = to
+}
+
+/// Whether something is being built.
+pub fn Kitchen.busy(k: Kitchen) -> bool { k.helper != 0 }
+
+/// Looks whether the one at work is done. The answer is the scene to play, if one came out.
+pub fn Kitchen.step(mut k: Kitchen, mut door: Door, linked: bool, now: u64) -> Option<kit.Scene> needs { Programs, std.sys.Host } {
+    if k.helper == 0 { return .None }
+    let working = Programs.wait(k.helper, 0u32) == 258u32
+    if working && now - k.begun < 120000000000 { return .None }
+    if working { let _ = Programs.stop(k.helper, 1u32) }
+    let _ = Programs.close(k.helper)
+    k.helper = 0
+    let folder = studio_folder()
+    let why = if working { "It took longer than two minutes, so it was stopped." } else { std.sys.Fs.read_text("$folder\\why.txt") catch { _ => "The build ended without a word." } }
+    if why != "" { door.reply(k.asker, why, true); return .None }
+    let (first, last) = (std.sys.Fs.read_text("$folder\\first.json") catch { _ => "" }, std.sys.Fs.read_text("$folder\\last.json") catch { _ => "" })
+    let scene = std.json.decode<kit.Scene>(last) catch { _ => { door.reply(k.asker, "The scene could not be read back.", true); return .None } }
+    k.code = k.trial.clone()
+    k.hand = k.trial_hand.clone()
+    k.first = move first
+    k.last = move last
+    k.name = scene.name.clone()
+    k.waits = true
+    door.reply(k.asker, told(scene, linked), false)
+    .Some(move scene)
+}
+
+/// The message that takes a recipe to Blender: its name, its code, and the scene without and with what a hand changed.
+@derive(std.Json) priv struct Parcel { priv name: str, priv code: str, priv hand: str }
+pub fn Kitchen.parcel(k: Kitchen) -> Vec<u8> {
+    let head = std.json.encode(Parcel { name: k.name.clone(), code: whole_recipe(k.code, k.hand), hand: k.hand.clone() })
+    let b = std.bytes.Bytes.with_capacity(head.len() + k.first.len() + k.last.len() + 8)
+    put_u32(mut b, head.len().to_u32())
+    put_u32(mut b, k.first.len().to_u32())
+    b.push_str(head)
+    b.push_str(k.first)
+    b.push_str(k.last)
+    b.view_of().to_vec()
+}

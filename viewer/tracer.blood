@@ -518,7 +518,7 @@ priv fn Tracer.place(mut t: Tracer, d: bgpu.Device, s: Stage, l: Lighting, mut e
         let o = s.scene.objects[i]
         let .Some(m) = s.mesh(o.mesh) else { continue }
         if o.matrix.len() != 12 || m >= t.built.len() || t.built[m].count == 0 { continue }
-        for x in [(starts[m] * 3).to_u32(), starts[m].to_u32(), palette.len().to_u32(), 0u32] { things.push(x); heads.push(x) }
+        for x in [(starts[m] * 3).to_u32(), starts[m].to_u32(), palette.len().to_u32(), if o.materials.len() > 1 { o.step } else { 0u32 }] { things.push(x); heads.push(x) }
         models.push(t.built[m].blas)
         for x in normal_rows(o.matrix) { things.push(x.to_bits()) }
         // A slot past the end of the list would read the next object's materials.
@@ -570,7 +570,8 @@ priv fn Tracer.shift_things(mut t: Tracer, d: bgpu.Device, s: Stage, l: Lighting
     let instances: Vec<Option<bgpu.TlasInstance>> = Vec.with_capacity(n)
     for i in 0..n {
         let o = t.parts[0].objects[i]
-        for k in 0..4u64 { things.push_u32_le(t.heads[i * 4 + k]) }
+        for k in 0..3u64 { things.push_u32_le(t.heads[i * 4 + k]) }
+        things.push_u32_le(if s.scene.objects[o].materials.len() > 1 { s.scene.objects[o].step } else { 0u32 })
         for x in normal_rows(s.scene.objects[o].matrix) { things.push_u32_le(x.to_bits()) }
         let at: [f32; 12] = [0.0; 12]
         for k in 0..12u64 {
