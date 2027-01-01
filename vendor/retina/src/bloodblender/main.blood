@@ -1,0 +1,319 @@
+/// Retina as the light of BloodBlender's window. A program of its own: the window lets no library in that Microsoft did not
+/// sign, and a scene that takes a second to load must not hold it up.
+///
+///     retina NAME SHADERS PARENT
+///
+/// NAME names a piece of shared memory and two events, which the window made. Both sides know the order of what lies in there:
+/// here it is in `Mesa`, there in `viewer/retina.blood`. All numbers are 32 bits.
+namespace bloodblender
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let args = std.os.args()
+    if args.len() != 3 { std.sys.Stdio.eprintln("This program belongs to BloodBlender, which starts it by itself."); return 2 }
+    let parent = std.num.parse_u64(args[2]) catch { _ => return 2 }
+    provide { std.Unsafe, std.tasks.PoolTasks } { provide { motor.nativo.Win, motor.nativo.Llama } { motor.sirve_ventana(args[0], args[1], parent) } }
+}
+
+namespace motor
+
+priv const VERSION: u32 = 1
+/// Words of the table that both sides write on.
+priv const M_VERSION: u64 = 0
+priv const M_STOP: u64 = 1
+/// Which scene is wanted, and how many bytes its memory has.
+priv const M_SCENE: u64 = 2
+priv const M_SCENE_SIZE: u64 = 3
+/// Which memory the light goes into, and its size in bytes.
+priv const M_LIGHT: u64 = 4
+priv const M_LIGHT_SIZE: u64 = 5
+priv const M_WIDE: u64 = 6
+priv const M_HIGH: u64 = 7
+priv const M_EACH: u64 = 8
+priv const M_BOUNCES: u64 = 9
+priv const M_HASTE: u64 = 10
+priv const M_SEED: u64 = 11
+/// 1 to draw, 0 to take the scene in only.
+priv const M_DRAW: u64 = 12
+/// 1 for three whole numbers a pixel, 0 for all three in one.
+priv const M_WHOLE: u64 = 13
+/// What comes back: the scene that is in, what went wrong (0 nothing, 1 the card, 2 the scene has to be taken in again),
+/// three times in milliseconds, and words.
+priv const M_IN: u64 = 32
+priv const M_TROUBLE: u64 = 33
+priv const M_TIMES: u64 = 34
+priv const M_WORDS: u64 = 40
+priv const TABLE: u64 = 4096
+
+priv struct Fuente { base: u64, uso: u64 = 0, tam: u64 }
+priv fn Fuente.u(mut f: Fuente) -> u32 needs { std.Unsafe } { assert f.uso + 4 <= f.tam; let x = motor.nativo.lee_u32(f.base + f.uso); f.uso += 4; x }
+priv fn Fuente.f(mut f: Fuente) -> f32 needs { std.Unsafe } { std.f32.from_bits(f.u()) }
+priv fn Fuente.v(mut f: Fuente) -> math.Vec3 needs { std.Unsafe } { let (x, y, z) = (f.f(), f.f(), f.f()); math.Vec3.new(x, y, z) }
+priv fn Fuente.fs(mut f: Fuente, n: u64) -> Vec<f32> needs { motor.nativo.Win } {
+    assert f.uso + n * 4 <= f.tam
+    let v: Vec<f32> = Vec.filled(n, 0.0)
+    if n > 0 { let _ = motor.nativo.Win.trae_f32(mut v, f.base + f.uso, n * 4) }
+    f.uso += n * 4
+    v
+}
+priv fn Fuente.us(mut f: Fuente, n: u64) -> Vec<u32> needs { motor.nativo.Win } {
+    assert f.uso + n * 4 <= f.tam
+    let v: Vec<u32> = Vec.filled(n, 0)
+    if n > 0 { let _ = motor.nativo.Win.trae_u32(mut v, f.base + f.uso, n * 4) }
+    f.uso += n * 4
+    v
+}
+
+/// The scene that is in, and what it takes to change it.
+priv struct Escenario {
+    e: Escena
+    r: Vec<Render> = []
+    /// Where the part that changes with every picture begins.
+    desde: u64 = 0
+    tam_nieblas: u64 = 0
+    nieblas: Vec<motor.gpu.Bufer> = []
+    subidor: Vec<Subidor> = []
+    lectura: Vec<motor.gpu.Bufer> = []
+}
+
+priv struct Mesa { base: u64, kernel: u64, mapa: u64, ve: u64, suelta: u64 }
+
+priv fn Mesa.pon(m: Mesa, k: u64, x: u32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u32>(m.base + k * 4).write(x) }
+priv fn Mesa.lee(m: Mesa, k: u64) -> u32 needs { std.Unsafe } { motor.nativo.lee_u32(m.base + k * 4) }
+priv fn Mesa.palabras(m: Mesa, s: str) needs { motor.nativo.Win } {
+    let b: [u8] = s
+    let n = std.num.min(b.len(), 400)
+    let _ = motor.nativo.Win.rellena(m.base + M_WORDS * 4, 0, 408)
+    let _ = motor.nativo.Win.copia_u8(m.base + M_WORDS * 4, b[0..n], n)
+}
+/// Opens a piece of shared memory by its name. The answer is where it is, or 0.
+priv fn Mesa.abre(m: Mesa, nombre: str) -> u64 needs { motor.nativo.Win, motor.nativo.Llama } {
+    let z = motor.nativo.Zona.nueva(512)
+    defer z.cierra()
+    // `FILE_MAP_ALL_ACCESS`. The handle may go at once: the view keeps the memory.
+    let asa = motor.nativo.Llama.r3(m.mapa, 0xF001F, 0, z.texto(nombre))
+    if asa == 0 { return 0 }
+    let donde = motor.nativo.Llama.r5(m.ve, asa, 0xF001F, 0, 0, 0)
+    let _ = motor.nativo.Win.cierra(asa)
+    donde
+}
+
+priv fn material_ventana(d: [f32], n: u64) -> Option<Material> {
+    let m = material_c(d, n)?
+    // Embers: they shine, but each is too small and there are too many to be looked for as lamps.
+    if d[C_MATERIAL_THIN] == 2.0 { m.fino = false; m.adorno = true }
+    .Some(m)
+}
+
+/// Takes the scene in, all but the card's part.
+priv fn lee_escenario(mut f: Fuente) -> Option<Escenario> needs { std.Unsafe, motor.nativo.Win } {
+    let cab = f.us(16)
+    let (nm, ni, pw, ph) = (cab[0].to_u64(), cab[1].to_u64(), cab[2], cab[3])
+    let (malla_n, no, nl) = (cab[4].to_u64(), cab[5].to_u64(), cab[6].to_u64())
+    let e = Escena.nueva()
+    let fichas = f.fs(nm * C_MATERIAL_FLOATS)
+    for _ in 0..ni {
+        let (w, h) = (f.u(), f.u())
+        let px = f.us(w.to_u64() * h.to_u64())
+        let b: Vec<u8> = Vec.with_capacity(px.len() * 4)
+        for x in px { b.push((x & 255).to_u8()); b.push(((x >> 8) & 255).to_u8()); b.push(((x >> 16) & 255).to_u8()); b.push((x >> 24).to_u8()) }
+        let _ = e.imagen(image.Image { w, h, pixels: b })
+    }
+    for i in 0..nm {
+        let m = material_ventana(fichas[i * C_MATERIAL_FLOATS..(i + 1) * C_MATERIAL_FLOATS], ni) ?? return .None
+        let _ = e.material(m)
+    }
+    if pw > 0 { e.panorama = Panorama { ancho: pw, alto: ph, pixeles: f.us(pw.to_u64() * ph.to_u64()) } }
+    for _ in 0..malla_n {
+        let (nv, marcas) = (f.u().to_u64(), f.u())
+        let m = Malla.vacia()
+        m.vertices = f.fs(nv * 8)
+        m.indices = [i.to_u32() for i in 0..nv]
+        if (marcas & 2) != 0 { m.mats = f.us(nv / 3) }
+        // A mesh that bends: Retina puts every corner anew for each picture, from the ones it has at that time.
+        if (marcas & 1) != 0 { m.n_formas = 1; m.formas = Vec.filled(nv, 0) }
+        let _ = e.malla(m)
+    }
+    for _ in 0..no {
+        let malla = f.u().to_u64()
+        let material = f.u()
+        if malla >= e.mallas.len() || material.to_u64() >= nm { return .None }
+        let i = e.objeto(malla, material, math.Transform.IDENTITY)
+        if e.mallas[malla].n_formas > 0 { e.objetos[i].pesos_formas = [0.0] }
+    }
+    for _ in 0..nl { e.lamparas.push(Lampara { tipo: .Punto, luz: math.Vec3.ZERO, radio: 0.01, sin_mis: cab[7] != 0 }) }
+    e.cielo.luz_sol = math.Vec3.ZERO
+    .Some(Escenario { e, desde: f.uso, tam_nieblas: cab[8].to_u64() })
+}
+
+/// What is different in this picture. False if the scene has to be taken in again.
+priv fn lee_imagen(mut s: Escenario, mut f: Fuente) -> bool needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama, std.sys.Fs } fails { motor.gpu.Error } {
+    f.uso = s.desde
+    let (ojo, mira) = (f.v(), f.v())
+    let (fov, lente, foco, dx, dy, cerca) = (f.f(), f.f(), f.f(), f.f(), f.f(), f.f())
+    let giro = f.f()
+    s.e.camara = Camara { ojo, mira, giro, fov, lente, foco, desvio_x: dx, desvio_y: dy, cerca, ..s.e.camara }
+    s.e.cielo.cenit = f.v()
+    s.e.cielo.horizonte = f.v()
+    s.e.cielo.suelo = f.v()
+    s.e.cielo.sol = f.v()
+    s.e.cielo.luz_sol = f.v()
+    s.e.cielo.radio_sol = f.f()
+    let doblan = f.u().to_u64()
+    let bytes_nieblas = f.u().to_u64()
+    let adapta = false
+    for i in 0..s.e.materiales.len() {
+        let m = material_ventana(f.fs(C_MATERIAL_FLOATS).view_of(), s.e.imagenes.len()) ?? return false
+        if s.r.len() > 0 { match cabe(s.r[0].r.opciones, m) { .Ya => {}, .Adaptando => { adapta = true }, .No => { return false } } }
+        s.e.materiales[i] = m
+    }
+    for i in 0..s.e.objetos.len() {
+        s.e.objetos[i].t = transform_c(f.fs(12).view_of()) ?? return false
+        s.e.objetos[i].material = f.u()
+        // 1 if it is there at all, and 2 more if the window draws it itself where the camera sees it.
+        let como = f.u()
+        s.e.objetos[i].visible = como != 0
+        s.e.objetos[i].en_camara = como != 3
+    }
+    for i in 0..s.e.lamparas.len() {
+        let (tipo, marcas) = (f.u(), f.u())
+        let l = lampara_c(tipo, f.fs(C_LAMP_FLOATS).view_of()) ?? return false
+        l.sin_mis = (marcas & 1) != 0
+        s.e.lamparas[i] = l
+    }
+    if s.r.len() == 0 { return true }
+    if adapta { s.r[0].adapta(s.e)? }
+    let aqui = f.uso
+    if s.nieblas.len() > 0 && bytes_nieblas > 0 { let _ = motor.nativo.Win.copia(s.nieblas[0].mapa, f.base + aqui, std.num.min(bytes_nieblas, s.tam_nieblas)) }
+    s.r[0].nieblas = if s.nieblas.len() > 0 && bytes_nieblas > 0 { s.nieblas[0].dir } else { 0 }
+    f.uso = aqui + s.tam_nieblas
+    for _ in 0..doblan {
+        let m = f.u().to_u64()
+        if m >= s.e.mallas.len() { return false }
+        let n = s.e.mallas[m].vertices.len()
+        let datos = f.us(n)
+        if s.subidor.len() == 0 { s.subidor.push(subidor_nuevo(mut s.r[0].g, n * 4)?) }
+        let tr = s.r[0].mallas[m].vertices
+        subidor_sube_u32_en(mut s.subidor[0], mut s.r[0].g, tr.bufer, tr.inicio, datos.view_of())?
+        if s.r[0].mallas[m].mats_en is .Some(caras) {
+            let por_cara = f.us(n / 24)
+            subidor_sube_u32_en(mut s.subidor[0], mut s.r[0].g, caras.bufer, caras.inicio, por_cara.view_of())?
+        }
+    }
+    if s.subidor.len() > 0 { subidor_vacia(mut s.subidor[0], mut s.r[0].g)? }
+    true
+}
+
+priv fn cierra_escenario(mut s: Escenario) needs { motor.nativo.Win, motor.nativo.Llama } {
+    let r = s.r.pop() catch { std.NotFound { .. } => return }
+    s.nieblas = []
+    s.subidor = []
+    s.lectura = []
+    (move r).cierra()
+}
+
+priv fn abre_escenario(mut s: Escenario, m: Mesa, sombras: str) needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama, std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { motor.gpu.Error } {
+    cierra_escenario(mut s)
+    let a = Ajustes {
+        ancho: m.lee(M_WIDE), alto: m.lee(M_HIGH), trozos: 1, muestras: m.lee(M_EACH), rebotes: m.lee(M_BOUNCES), prisa: 2
+        exacto: true, obturador: 0.0, sin_revelar: true, estabiliza: 0, cache: 0
+    }
+    let spv = Shaders.lee_para(sombras, s.e.luces_blender()) catch { _ => fail motor.gpu.Error { donde: "the shaders are not there", codigo: 0 } }
+    s.r.push(Render.nuevo(a, s.e, spv)?)
+    s.lectura.push(s.r[0].g.bufer(a.ancho.to_u64() * a.alto.to_u64() * 12, .Lectura)?)
+    if s.tam_nieblas > 0 { s.nieblas.push(s.r[0].g.bufer(s.tam_nieblas, .Subida)?) }
+}
+
+/// One picture's light, straight into the shared memory.
+priv fn da_luz(mut s: Escenario, m: Mesa, luz: u64) needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama } fails { motor.gpu.Error } {
+    s.r[0].a.muestras = m.lee(M_EACH)
+    s.r[0].a.rebotes = m.lee(M_BOUNCES)
+    s.r[0].a.veloz = m.lee(M_HASTE) != 0
+    let w = s.r[0].fotograma(mut s.e, m.lee(M_SEED), { s, mut x => {} })?
+    let t0 = std.perf.now_ns()
+    let n = s.r[0].a.ancho.to_u64() * s.r[0].a.alto.to_u64() * 12
+    if m.lee(M_WHOLE) == 0 {
+        // For a window: a third of the bytes, straight from where the card put them.
+        empaqueta(mut s.r[0], m.lee(M_SEED))?
+        let _ = motor.nativo.Win.copia(luz, s.r[0].salida.mapa, n / 3)
+        let ms = [w.trazado, w.limpieza, ms_desde(t0)]
+        for i in 0..3u64 { m.pon(M_TIMES + i, std.f32.to_bits(ms[i])) }
+        return
+    }
+    s.r[0].g.empieza()?
+    let (planos, lectura) = (s.r[0].planos, s.lectura[0])
+    s.r[0].g.copia_desde(planos, 3 * n, lectura, n)
+    s.r[0].g.barrera_lectura()
+    s.r[0].g.lanza()?
+    let _ = s.r[0].g.espera()?
+    let _ = motor.nativo.Win.copia(luz, s.lectura[0].mapa, n)
+    let ms = [w.trazado, w.limpieza, ms_desde(t0)]
+    for i in 0..3u64 { m.pon(M_TIMES + i, std.f32.to_bits(ms[i])) }
+}
+
+pub fn sirve_ventana(nombre: str, sombras: str, padre: u64) -> u8 needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama, std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
+    let k = motor.nativo.Win.carga_dll(c"kernel32.dll")
+    let m = Mesa { base: 0, kernel: k, mapa: motor.nativo.Win.busca(k, c"OpenFileMappingA"), ve: motor.nativo.Win.busca(k, c"MapViewOfFile"), suelta: motor.nativo.Win.busca(k, c"UnmapViewOfFile") }
+    m.base = m.abre(nombre)
+    if m.base == 0 { return 3 }
+    let z = motor.nativo.Zona.nueva(1024)
+    defer z.cierra()
+    let abre_suceso = motor.nativo.Win.busca(k, c"OpenEventA")
+    // `EVENT_ALL_ACCESS`; and for the window's process `SYNCHRONIZE`, to hear when it ends.
+    let pide = motor.nativo.Llama.r3(abre_suceso, 0x1F0003, 0, z.texto("$nombre-go"))
+    let hecho = motor.nativo.Llama.r3(abre_suceso, 0x1F0003, 0, z.texto("$nombre-done"))
+    let ventana = motor.nativo.Llama.r3(motor.nativo.Win.busca(k, c"OpenProcess"), 0x100000, 0, padre)
+    if pide == 0 || hecho == 0 || ventana == 0 { return 4 }
+    let avisa = motor.nativo.Win.busca(k, c"SetEvent")
+    let espera = motor.nativo.Win.busca(k, c"WaitForMultipleObjects")
+    let dos = z.alinea(8)
+    z.u64(pide)
+    z.u64(ventana)
+    m.pon(M_VERSION, VERSION)
+    let s: Vec<Escenario> = []
+    let (escena, dentro, luz, cual): (u64, u32, u64, u32) = (0, 0, 0, 0)
+    loop {
+        if motor.nativo.Llama.a4(espera, 2, dos, 0, 0xFFFF_FFFF) != 0 || m.lee(M_STOP) != 0 { break }
+        m.pon(M_TROUBLE, 0)
+        try {
+            if m.lee(M_LIGHT) != cual {
+                if luz != 0 { let _ = motor.nativo.Llama.a1(m.suelta, luz) }
+                cual = m.lee(M_LIGHT)
+                luz = m.abre("$nombre-light-$cual")
+                if luz == 0 { fail motor.gpu.Error { donde: "the memory for the light is not there", codigo: 0 } }
+            }
+            let quiere = m.lee(M_SCENE)
+            let tam = m.lee(M_SCENE_SIZE).to_u64() * 4
+            let otra = s.len() > 0 && s[0].r.len() > 0 && (s[0].r[0].a.ancho != m.lee(M_WIDE) || s[0].r[0].a.alto != m.lee(M_HIGH))
+            if quiere != dentro || otra {
+                if quiere != dentro {
+                    if s.len() > 0 { cierra_escenario(mut s[0]) }
+                    s = []
+                    if escena != 0 { let _ = motor.nativo.Llama.a1(m.suelta, escena) }
+                    dentro = 0
+                    escena = m.abre("$nombre-scene-$quiere")
+                    if escena == 0 { fail motor.gpu.Error { donde: "the memory with the scene is not there", codigo: 0 } }
+                    let f = Fuente { base: escena, tam }
+                    s.push(lee_escenario(mut f) ?? fail motor.gpu.Error { donde: "the scene has a number that is none", codigo: 0 })
+                }
+                let f = Fuente { base: escena, tam }
+                let _ = lee_imagen(mut s[0], mut f)?
+                abre_escenario(mut s[0], m, sombras)?
+                dentro = quiere
+            }
+            if m.lee(M_DRAW) != 0 {
+                let f = Fuente { base: escena, tam }
+                if lee_imagen(mut s[0], mut f)? { da_luz(mut s[0], m, luz)? } else { dentro = 0; m.pon(M_TROUBLE, 2) }
+            }
+        } catch { motor.gpu.Error { donde, codigo } => {
+            m.palabras("$donde ($codigo)")
+            m.pon(M_TROUBLE, 1)
+            dentro = 0
+            if s.len() > 0 { cierra_escenario(mut s[0]) }
+            s = []
+        } }
+        m.pon(M_IN, dentro)
+        let _ = motor.nativo.Llama.a1(avisa, hecho)
+    }
+    if s.len() > 0 { cierra_escenario(mut s[0]) }
+    0
+}

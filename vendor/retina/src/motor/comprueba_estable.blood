@@ -1,0 +1,578 @@
+// Control numérico del estabilizador sobre un panel y un cielo emisores, sin iluminación
+// indirecta. La cámara y los extremos del panel se mueven en píxeles enteros.
+//   ./c.ps1 motor.comprueba_estable.main
+//   ./gpu.ps1 './salida/motor.comprueba_estable.exe'
+namespace motor.comprueba_estable
+
+priv fn v3(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+
+priv fn cuadro(lado: f32, z: f32) -> motor.Malla {
+    let m = motor.Malla.vacia()
+    for i in 0..4 {
+        let u = (i % 2).to_f32()
+        let v = (i / 2).to_f32()
+        motor.formas.vertice(mut m, v3((u - 0.5) * lado, (v - 0.5) * lado, z), math.Vec3.Z, u, v)
+    }
+    m.indices = [0, 1, 2, 2, 1, 3]
+    m.huesos = [0, 1, 0, 1]
+    m.pesos = [255, 255, 255, 255]
+    m
+}
+
+priv fn escena(ancho: u32, alto: u32) -> motor.Escena {
+    let e = motor.Escena.nueva()
+    let rojo = e.material(motor.Material { base: math.Vec3.ZERO, emision: v3(1.0, 0.1, 0.05), ior: 1.0, adorno: true })
+    let panel = e.malla(cuadro(96.0 / alto.to_f32(), 2.0))
+    let _ = e.objeto(panel, rojo, math.Transform.IDENTITY)
+    e.revelado = motor.Revelado { resplandor: 0.0, vineta: 0.0, grano: 0.0 }
+    pose(0.0, mut e, ancho, alto)
+    e
+}
+
+priv fn pose(s: f32, mut e: motor.Escena, ancho: u32, alto: u32) {
+    assert s >= 0.0
+    let n = (s * 24.0 + 0.5).to_u32()
+    // La primera toma termina en F11. El mismo cambio de luz entre F27
+    // y F28, sin cortar, sí debe participar en la mezcla.
+    let toma: u32 = if n < 12 { 1 } else if n < 22 { 2 } else { 3 }
+    // A dos unidades de la cámara caben cuatro de alto con un campo de 90 grados.
+    let pixel = 4.0 / alto.to_f32()
+    let x = if n < 10 { n.to_f32() * (2.0 * pixel) } else { 0.0 }
+    e.camara = motor.Camara { ojo: v3(x, 0.0, 4.0), mira: v3(x, 0.0, 0.0), fov: 90.0, toma }
+    let luz: f32 = if n < 12 || (n >= 22 && n < 28) { 0.45 } else { 0.54 }
+    // Un cielo emisor uniforme no tiene paralaje. Así el limpiador no desplaza
+    // su propio borde de pantalla al trasladar la cámara sobre una pared.
+    let c = math.Vec3.splat(luz)
+    e.cielo = motor.Cielo { cenit: c, horizonte: c, suelo: c }
+    let a = x + (9.0 * n.to_f32() + 3.0 - 0.5 * ancho.to_f32()) * pixel
+    let b = a + (n % 3).to_f32() * pixel
+    let y = (alto % 2).to_f32() * 0.5 * pixel
+    e.objetos[0].huesos = [math.Transform.from_translation(v3(a, y, 0.0)), math.Transform.from_translation(v3(b, y, 0.0))]
+    e.objetos[0].visible = n < 10 && n != 4
+}
+
+// Cuántos canales de cada mil se apartan más de un nivel
+priv fn fuera(a: [u8], b: [u8]) -> f32 {
+    let n: u32 = 0
+    for i in 0..a.len() { if std.num.max(a[i], b[i]) - std.num.min(a[i], b[i]) > 1 { n += 1 } }
+    1000.0 * n.to_f32() / a.len().to_f32()
+}
+
+priv fn mide(a: [u8], b: [u8]) -> (u32, f32) {
+    assert a.len() == b.len()
+    let mayor: u32 = 0
+    let suma: u32 = 0
+    for i in 0..a.len() {
+        let d = (std.num.max(a[i], b[i]) - std.num.min(a[i], b[i])).to_u32()
+        mayor = std.num.max(mayor, d)
+        suma += d
+    }
+    (mayor, suma.to_f32() * 4.0 / (3.0 * a.len().to_f32()))
+}
+
+priv fn traza(mut r: motor.Render, mut e: motor.Escena, n: u32)
+needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama } fails { motor.gpu.Error } {
+    let ancho = r.a.ancho
+    let alto = r.a.alto
+    let _ = r.fotograma(mut e, n, { s, mut x => pose(s, mut x, ancho, alto) })?
+}
+
+priv fn prueba(ancho: u32, alto: u32, previos: u32) -> u8
+needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError, motor.gpu.Error } {
+    std.sys.Stdio.write_out("Resolución ${ancho}×$alto, $previos vecinos antes de limpiar, validación de Vulkan activa\n")?
+    let e = escena(ancho, alto)
+    let spv = motor.Shaders.lee("shaders")?
+    let a = motor.Ajustes { ancho, alto, trozos: 1, muestras: 8, rebotes: 0, obturador: 0.0, semilla_fija: true, validar: true }
+    let sin = motor.Render.nuevo(a, e, spv)?
+    defer sin.cierra()
+    let con = motor.Render.nuevo(motor.Ajustes { estabiliza: 3 - previos, previos, ..a }, e, spv)?
+    defer con.cierra()
+    let mal: u8 = 0
+    // Primero F7 suelto, luego se vacían los siete huecos al ir a F28.
+    traza(mut con, mut e, 7)?
+    let solo = con.imagen.clone()
+    traza(mut sin, mut e, 28)?
+    traza(mut con, mut e, 28)?
+    let (_, se_mezcla) = mide(sin.imagen.view_of(), con.imagen.view_of())
+    let control = se_mezcla > 1.0
+    if !control { mal += 1 }
+    std.sys.Stdio.write_out("${if control { "bien" } else { "MAL" }} salto de luz sin corte, cambio medio $se_mezcla\n")?
+    for n in [0u32, 1, 3, 4, 5, 6, 7, 8, 11, 12] {
+        traza(mut sin, mut e, n)?
+        traza(mut con, mut e, n)?
+        let (maximo, medio) = mide(sin.imagen.view_of(), con.imagen.view_of())
+        let sueltos = fuera(sin.imagen.view_of(), con.imagen.view_of())
+        // La luz y el color se guardan con nueve bits por canal: al volver, algún píxel suelto cae dos niveles más allá
+        let bien = maximo <= 1 || (maximo == 2 && sueltos < 1.0)
+        if !bien { mal += 1 }
+        std.sys.Stdio.write_out("${if bien { "bien" } else { "MAL" }} F$n entre R=0 y R=3, máximo $maximo y media $medio sobre 255; ${sueltos} de cada mil se apartan más de uno\n")?
+        if n == 7 {
+            let (resto, _) = mide(solo.view_of(), con.imagen.view_of())
+            if resto != 0 { mal += 1 }
+            std.sys.Stdio.write_out("${if resto == 0 { "bien" } else { "MAL" }} fotograma suelto y en serie, máximo $resto\n")?
+        }
+    }
+    mal
+}
+
+// El borde izquierdo del panel pasa justo por la mitad de la imagen en F5. El panel
+// avanza un píxel por fotograma. Por la lente llega luz a ambos lados de su silueta.
+priv fn ante_lente(s: f32, mut e: motor.Escena) {
+    let x = 2.0 + ((s * 24.0 + 0.5).to_u32().to_f32() - 5.0) / 24.0
+    let t = math.Transform.from_translation(v3(x, 0.0, 0.0))
+    e.objetos[0].huesos = [t, t]
+}
+
+priv fn columna(d: [u8], x: u64, ancho: u64 = 192, y0: u64 = 16, y1: u64 = 80) -> f32 {
+    let suma: u32 = 0
+    for y in y0..y1 { suma += d[4 * (ancho * y + x)].to_u32() }
+    suma.to_f32() / (y1 - y0).to_f32()
+}
+
+// La arista falsa puede aparecer dos o tres columnas antes de la silueta geométrica.
+// En el centro cambia poco incluso si se endurece uno de los lados.
+priv fn pendiente_mayor(d: [u8], desde: u64 = 87, hasta: u64 = 105) -> f32 {
+    let a = columna(d, desde)
+    let salto = 0.0f32
+    for x in desde + 1..hasta {
+        let b = columna(d, x)
+        salto = std.num.max(salto, std.f32.abs(b - a))
+        a = b
+    }
+    salto
+}
+
+priv fn panel_blanco() -> motor.Escena {
+    let e = motor.Escena.nueva()
+    let panel = e.malla(cuadro(4.0, 2.0))
+    let luz = e.material(motor.Material { base: math.Vec3.ZERO, emision: math.Vec3.splat(0.65), adorno: true })
+    let _ = e.objeto(panel, luz, math.Transform.IDENTITY)
+    let cielo = math.Vec3.splat(0.24)
+    e.cielo = motor.Cielo { cenit: cielo, horizonte: cielo, suelo: cielo }
+    e.revelado = motor.Revelado { resplandor: 0.0, vineta: 0.0, grano: 0.0 }
+    e
+}
+
+priv fn prueba_lente(spv: motor.Shaders) -> u8
+needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError, motor.gpu.Error } {
+    let e = panel_blanco()
+    e.camara = motor.Camara { ojo: v3(0.0, 0.0, 4.0), mira: math.Vec3.ZERO, fov: 90.0, foco: 4.0, lente: 0.5 }
+    ante_lente(0.0, mut e)
+    let a = motor.Ajustes { ancho: 192, alto: 96, trozos: 1, muestras: 128, rebotes: 0, obturador: 0.0, semilla_fija: true, validar: true }
+    let sin = motor.Render.nuevo(a, e, spv)?
+    defer sin.cierra()
+    let con = motor.Render.nuevo(motor.Ajustes { estabiliza: 3, ..a }, e, spv)?
+    defer con.cierra()
+    let _ = sin.fotograma(mut e, 5, { s, mut x => ante_lente(s, mut x) })?
+    let _ = con.fotograma(mut e, 5, { s, mut x => ante_lente(s, mut x) })?
+    let d0 = sin.imagen.view_of()
+    let d3 = con.imagen.view_of()
+    let salto = columna(d0, 110) - columna(d0, 82)
+    let a0 = pendiente_mayor(d0)
+    let a3 = pendiente_mayor(d3)
+    let bien = salto > 20.0 && a0 < 0.20 * salto && a3 >= 0.5 * a0 && a3 <= a0 + 2.0
+    std.sys.Stdio.write_out("${if bien { "bien" } else { "MAL" }} lente, contraste total $salto, salto máximo R0 $a0 y R3 $a3 sobre 255\n")?
+    if bien { 0 } else { 1 }
+}
+
+// El mismo recorrido en pantalla, una vez moviendo el panel y otra moviendo la cámara.
+// En F5 el borde pasa por las columnas 84, 92, 100 y 108. En la postura central
+// el rayo ve el fondo en 92 y el panel en 108. Ambos saltos deben desaparecer.
+priv fn avanza(s: f32, mut e: motor.Escena, camara: bool) {
+    let x = (24.0 * s - 5.25) * (64.0 / 24.0)
+    let ojo = if camara { -x } else { 0.0 }
+    e.camara = motor.Camara { ojo: v3(ojo, 0.0, 4.0), mira: v3(ojo, 0.0, 0.0), fov: 90.0 }
+    let t = math.Transform.from_translation(v3(if camara { 2.0f32 } else { 2.0 + x }, 0.0, 0.0))
+    e.objetos[0].huesos = [t, t]
+}
+
+// Una raya vertical de un píxel en el fondo, en la franja que el panel tapa
+// durante parte del obturador. Medimos su contraste respecto a los dos lados.
+priv fn contraste_raya(d: [u8]) -> f32 {
+    let suma = 0.0f32
+    for y in 5..11 {
+        let k = 4 * (192 * y + 89)
+        suma += d[k].to_f32() - 0.5 * (d[k - 4].to_f32() + d[k + 4].to_f32())
+    }
+    suma / 6.0
+}
+
+priv fn prueba_paso(spv: motor.Shaders) -> u8
+needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError, motor.gpu.Error } {
+    let mal: u8 = 0
+    for camara in [false, true] {
+        let e = panel_blanco()
+        if !camara {
+            let raya = e.malla(motor.formas.caja(v3(1.0 / 12.0, 1.0, 0.001), 0.0, 1))
+            let luz = e.material(motor.Material { base: math.Vec3.ZERO, emision: math.Vec3.splat(1.8), adorno: true })
+            let _ = e.objeto(raya, luz, math.Transform.from_translation(v3(-6.5 / 12.0, 40.0 / 12.0, 0.0)))
+        }
+        avanza(0.0, mut e, camara)
+        let a = motor.Ajustes { ancho: 192, alto: 96, trozos: 4, muestras: 8, rebotes: 0, obturador: 0.5, semilla_fija: true, validar: true }
+        let sin = motor.Render.nuevo(a, e, spv)?
+        defer sin.cierra()
+        let con = motor.Render.nuevo(motor.Ajustes { estabiliza: 1, previos: 0, ..a }, e, spv)?
+        defer con.cierra()
+        let _ = sin.fotograma(mut e, 5, { s, mut x => avanza(s, mut x, camara) })?
+        let _ = con.fotograma(mut e, 5, { s, mut x => avanza(s, mut x, camara) })?
+        let antes = pendiente_mayor(sin.imagen.view_of(), 102, 113)
+        let luego = pendiente_mayor(con.imagen.view_of(), 102, 113)
+        let fuera = pendiente_mayor(sin.imagen.view_of(), 87, 97)
+        let junto = pendiente_mayor(con.imagen.view_of(), 87, 97)
+        let bien = if camara { std.f32.abs(antes - luego) < 1.0 && std.f32.abs(fuera - junto) < 1.0 }
+            else { antes > 3.0 && luego < antes * 0.7 && fuera > 3.0 && junto < fuera * 0.7 }
+        if !bien { mal += 1 }
+        std.sys.Stdio.write_out("${if bien { "bien" } else { "MAL" }} salto al mover ${if camara { "la cámara" } else { "el panel" }}, dentro de $antes a $luego y fuera de $fuera a $junto sobre 255\n")?
+        if !camara {
+            let a0 = contraste_raya(sin.imagen.view_of())
+            let a1 = contraste_raya(con.imagen.view_of())
+            let nitida = a0 > 20.0 && std.f32.abs(a1 - a0) < a0 * 0.15
+            if !nitida { mal += 1 }
+            std.sys.Stdio.write_out("${if nitida { "bien" } else { "MAL" }} contraste de la raya del fondo, de $a0 a $a1 sobre 255\n")?
+        }
+    }
+    mal
+}
+
+// Un mechón cruza el encuadre a 96 píxeles por fotograma. Con ocho posturas
+// y el obturador abierto medio fotograma los saltos quedan separados seis píxeles.
+priv fn traslada_mechon(s: f32, mut e: motor.Escena) {
+    e.objetos[0].t = math.Transform.from_translation(v3(4.0 * (24.0 * s - 5.25), 0.0, 0.0))
+}
+
+priv fn prueba_mechon(spv: motor.Shaders) -> u8
+needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError, motor.gpu.Error } {
+    let e = motor.Escena.nueva()
+    let fondo = math.Vec3.splat(0.65)
+    e.cielo = motor.Cielo { cenit: fondo, horizonte: fondo, suelo: fondo }
+    e.revelado = motor.Revelado { resplandor: 0.0, vineta: 0.0, grano: 0.0 }
+    e.camara = motor.Camara { ojo: v3(0.0, 0.0, 4.0), mira: math.Vec3.ZERO, fov: 90.0 }
+    let m = motor.Malla.vacia()
+    for i in 0..96 {
+        let x = (i.to_f32() + 0.5) * 0.032
+        let _ = m.hebra([v3(x, -2.0, 2.0), v3(x, 2.0, 2.0)], 0.019, 0.019)
+    }
+    let id = e.malla(m)
+    let fibra = e.pelo(motor.Pelo { melanina: 0.96 })
+    let _ = e.objeto(id, fibra, math.Transform.IDENTITY)
+    let a = motor.Ajustes { ancho: 192, alto: 96, detalle: 2, estabiliza: 1, previos: 0, trozos: 8, muestras: 4, rebotes: 0, obturador: 0.5, semilla_fija: true, validar: true }
+    let sin = motor.Render.nuevo(motor.Ajustes { entrelazar: false, ..a }, e, spv)?
+    defer sin.cierra()
+    let con = motor.Render.nuevo(a, e, spv)?
+    defer con.cierra()
+    let _ = sin.fotograma(mut e, 5, traslada_mechon)?
+    let _ = con.fotograma(mut e, 5, traslada_mechon)?
+    let antes = pendiente_mayor(sin.imagen.view_of(), 79, 114)
+    let luego = pendiente_mayor(con.imagen.view_of(), 79, 114)
+    let bien = antes > 3.0 && luego < antes * 0.7
+    std.sys.Stdio.write_out("${if bien { "bien" } else { "MAL" }} salto de las hebras, de $antes a $luego sobre 255\n")?
+    // El panorama vacío sirve de contador. Al parar, hasta las llamadas a pose deben coincidir.
+    e.objetos[0].t = math.Transform.IDENTITY
+    e.panorama.desplazamiento = 0.0
+    let _ = sin.fotograma(mut e, 8, { _, mut x => { x.panorama.desplazamiento += 1.0 } })?
+    let normal = e.panorama.desplazamiento
+    e.panorama.desplazamiento = 0.0
+    let _ = con.fotograma(mut e, 8, { _, mut x => { x.panorama.desplazamiento += 1.0 } })?
+    let auto = e.panorama.desplazamiento
+    let (tope, _) = mide(sin.imagen.view_of(), con.imagen.view_of())
+    let quieto = normal == auto && tope == 0
+    std.sys.Stdio.write_out("${if quieto { "bien" } else { "MAL" }} hebras quietas, $normal y $auto posturas, cambio máximo $tope sobre 255\n")?
+    // El borde izquierdo del mechón pasa de x=24 a x=96. La franja hasta
+    // x=64 ya solo ve cielo, incluso con el desenfoque y el obturador abierto.
+    e.camara.lente = 0.18
+    e.camara.foco = 1.0
+    let _ = con.fotograma(mut e, 11, { s, mut x =>
+        x.objetos[0].t = math.Transform.from_translation(v3(3.0 * (24.0 * s - 11.25), 0.0, 0.0))
+    })?
+    let d = con.imagen.view_of()
+    let cielo = columna(d, 1)
+    let resto = 0.0f32
+    for x in 3..64 { resto = std.f32.max(resto, std.f32.abs(columna(d, x) - cielo)) }
+    let despejado = resto < 1.0
+    std.sys.Stdio.write_out("${if despejado { "bien" } else { "MAL" }} fondo que descubre el mechón, resto máximo $resto sobre 255\n")?
+    if bien && quieto && despejado { 0 } else { 1 }
+}
+
+// Arriba corre un mechón y abajo un panel de rayas a otra velocidad.
+// Repartir los instantes del panel cambiaría el dibujo entre subpíxeles.
+priv fn mueve_rayas(t: f32, mut e: motor.Escena) {
+    let u = 24.0 * t - 3.25
+    e.objetos[0].t = math.Transform.from_translation(v3(5.4 * u, 0.0, 0.0))
+    for i in 1..e.objetos.len() {
+        let x = (i.to_f32() - 9.0) * 0.16 + 1.1 * u
+        e.objetos[i].t = math.Transform.from_translation(v3(x, -1.1, 2.0))
+    }
+}
+
+priv fn prueba_rayas(spv: motor.Shaders, trozos: u32) -> u8
+needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError, motor.gpu.Error } {
+    let e = motor.Escena.nueva()
+    let fondo = math.Vec3.splat(0.45)
+    e.cielo = motor.Cielo { cenit: fondo, horizonte: fondo, suelo: fondo }
+    e.revelado = motor.Revelado { resplandor: 0.0, vineta: 0.0, grano: 0.0 }
+    e.camara = motor.Camara { ojo: v3(0.0, 0.0, 4.0), mira: math.Vec3.ZERO, fov: 90.0 }
+    let m = motor.Malla.vacia()
+    for i in 0..48 {
+        let x = (i.to_f32() - 24.0) * 0.016
+        let _ = m.hebra([v3(x, 1.1, 2.0), v3(x, 1.7, 2.0)], 0.008, 0.008)
+    }
+    let pelo = e.malla(move m)
+    let fibra = e.pelo(motor.Pelo { melanina: 0.96 })
+    let _ = e.objeto(pelo, fibra, math.Transform.IDENTITY)
+    let raya = e.malla(motor.formas.caja(v3(0.08, 1.1, 0.001), 0.0, 1))
+    let blanco = e.material(motor.Material { base: math.Vec3.ZERO, emision: math.Vec3.splat(2.0), adorno: true })
+    for _ in 0..17 { let _ = e.objeto(raya, blanco, math.Transform.IDENTITY) }
+    let a = motor.Ajustes { ancho: 256, alto: 144, detalle: 2, estabiliza: 1, previos: 0, trozos, muestras: 1, rebotes: 0, obturador: 0.5, semilla_fija: true, validar: true }
+    let sin = motor.Render.nuevo(motor.Ajustes { entrelazar: false, ..a }, e, spv)?
+    defer sin.cierra()
+    let con = motor.Render.nuevo(a, e, spv)?
+    defer con.cierra()
+    let _ = sin.fotograma(mut e, 3, mueve_rayas)?
+    let _ = con.fotograma(mut e, 3, mueve_rayas)?
+    let mechon = 0u32
+    let panel = 0.0f32
+    for y in 0u64..144 {
+        for x in 64u64..192 {
+            let i = 4 * (256 * y + x)
+            let d = std.f32.abs(sin.imagen[i].to_f32() - con.imagen[i].to_f32())
+            if y < 40 && d > 3.0 { mechon += 1 }
+            if y >= 96 && y < 128 { panel += d }
+        }
+    }
+    panel /= 4096.0
+    let bien = mechon > 10 && panel < 0.1
+    std.sys.Stdio.write_out("${if bien { "bien" } else { "MAL" }} pelo y rayas con $trozos trozos, $mechon píxeles cambian arriba, diferencia media en el panel $panel sobre 255\n")?
+    if bien { 0 } else { 1 }
+}
+
+// Una brizna de tres píxeles pasa por delante de un fondo quieto. Con pocos rayos su borde sale distinto en cada fila: sobre un fondo liso
+// los vecinos tienen que quitar ese ruido. Sobre rayas, lo que deja atrás tiene que verse como si no hubiera pasado nada: ni la brizna de
+// antes ni la raya que tapaba. Despacio falla si no se mira qué asoma detrás; a dos píxeles por fotograma, si no se mira cuánto se desliza.
+priv fn pasa_brizna(s: f32, mut e: motor.Escena, paso: f32) {
+    e.objetos[0].t = math.Transform.from_translation(v3((24.0 * s - 5.25) * paso / 24.0 + 0.02, 0.0, 2.0))
+}
+
+// La diferencia media de cada columna y cuánto cambia cada fila respecto a ella.
+priv fn franja(d: [u8], x: u64) -> (f32, f32) {
+    let suma = 0.0f32
+    let cuadrado = 0.0f32
+    for y in 12u64..84 {
+        let v = d[4 * (192 * y + x)].to_f32()
+        suma += v
+        cuadrado += v * v
+    }
+    let media = suma / 72.0
+    (media, std.f32.max(cuadrado / 72.0 - media * media, 0.0))
+}
+
+priv fn prueba_borde(spv: motor.Shaders, rayas: bool, detalle: u32) -> u8
+needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError, motor.gpu.Error } {
+    let mal: u8 = 0
+    let e = motor.Escena.nueva()
+    let cielo = math.Vec3.splat(0.30)
+    e.cielo = motor.Cielo { cenit: cielo, horizonte: cielo, suelo: cielo }
+    e.revelado = motor.Revelado { resplandor: 0.0, vineta: 0.0, grano: 0.0 }
+    e.camara = motor.Camara { ojo: v3(0.0, 0.0, 4.0), mira: math.Vec3.ZERO, fov: 90.0 }
+    let brizna = e.malla(motor.formas.caja(v3(0.13, 5.0, 0.001), 0.0, 1))
+    let oscura = e.material(motor.Material { base: math.Vec3.ZERO, emision: math.Vec3.splat(0.05), adorno: true })
+    let _ = e.objeto(brizna, oscura, math.Transform.IDENTITY)
+    let raya = e.malla(motor.formas.caja(v3(0.42, 9.0, 0.001), 0.0, 1))
+    let clara = e.material(motor.Material { base: math.Vec3.ZERO, emision: math.Vec3.splat(0.65), adorno: true })
+    if rayas {
+        for i in 0..17 { let _ = e.objeto(raya, clara, math.Transform.from_translation(v3((i.to_f32() - 8.0) * 0.93, 0.0, 0.0))) }
+    }
+    let a = motor.Ajustes { ancho: 192, alto: 96, trozos: 4, detalle, rebotes: 0, obturador: 0.5, validar: true }
+    let real = motor.Render.nuevo(motor.Ajustes { muestras: 64, trozos: 32, ..a }, e, spv)?
+    defer real.cierra()
+    let sin = motor.Render.nuevo(motor.Ajustes { muestras: 1, ..a }, e, spv)?
+    defer sin.cierra()
+    for paso in [0.6f32, 2.0, 7.0] {
+        // Uno nuevo cada vez: guarda los fotogramas vecinos por su número y no sabe que la brizna ahora va a otro paso
+        let con = motor.Render.nuevo(motor.Ajustes { muestras: 1, estabiliza: 3, ..a }, e, spv)?
+        defer con.cierra()
+        let _ = real.fotograma(mut e, 5, { s, mut x => pasa_brizna(s, mut x, paso) })?
+        let _ = sin.fotograma(mut e, 5, { s, mut x => pasa_brizna(s, mut x, paso) })?
+        let _ = con.fotograma(mut e, 5, { s, mut x => pasa_brizna(s, mut x, paso) })?
+        // Lo que la brizna recorre en los tres fotogramas de cada lado
+        let ancho = (paso * 3.0).to_u64() + 6
+        let rastro = 0.0f32
+        let propio = 0.0f32
+        let antes = 0.0f32
+        let luego = 0.0f32
+        for x in 96 - ancho..96 + ancho {
+            let (r, _) = franja(real.imagen.view_of(), x)
+            let (m0, v0) = franja(sin.imagen.view_of(), x)
+            let (m1, v1) = franja(con.imagen.view_of(), x)
+            propio = std.f32.max(propio, std.f32.abs(m0 - r))
+            rastro = std.f32.max(rastro, std.f32.abs(m1 - r))
+            antes += v0
+            luego += v1
+        }
+        let queda = std.f32.sqrt(luego / std.f32.max(antes, 1.0e-3))
+        // Con rayas, o más deprisa, hay pocos vecinos que valgan: basta con no estropearlo. Con `detalle` 1 se juntan menos, para no ablandar.
+        let tope = if paso > 1.0 || rayas { 1.05f32 } else if detalle >= 2 { 0.85 } else { 0.95 }
+        let bien = rastro <= propio + 1.0 && antes > 1.0 && queda < tope
+        if !bien { mal += 1 }
+        std.sys.Stdio.write_out("${if bien { "bien" } else { "MAL" }} brizna ${if rayas { "sobre rayas" } else { "sobre liso" }} a $paso píxeles por fotograma, detalle $detalle: queda el ${100.0 * queda} % del ruido del borde; se aparta de la real $propio sin vecinos y $rastro con ellos, sobre 255\n")?
+    }
+    mal
+}
+
+// Trazar al doble y reducir tiene que dar la misma imagen, con el mismo resplandor, que trazar a tamaño final. Solo pueden
+// cambiar los bordes del panel. Con vecinos se comprueba además que el tamaño de dentro no se escapa a la salida.
+priv fn prueba_detalle(spv: motor.Shaders) -> u8
+needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError, motor.gpu.Error } {
+    let mal: u8 = 0
+    for resplandor in [0.0f32, 0.3] {
+        let e = escena(256, 128)
+        e.revelado = motor.Revelado { resplandor, vineta: 0.3, grano: 0.0 }
+        let a = motor.Ajustes { ancho: 256, alto: 128, trozos: 1, muestras: 16, rebotes: 0, obturador: 0.0, semilla_fija: true, validar: true }
+        let uno = motor.Render.nuevo(a, e, spv)?
+        defer uno.cierra()
+        let _ = uno.fotograma(mut e, 7, { s, mut x => pose(s, mut x, 256, 128) })?
+        for (detalle, estabiliza) in [(2u32, 0u32), (2, 1), (3, 0)] {
+            let r = motor.Render.nuevo(motor.Ajustes { detalle, estabiliza, muestras: 4, ..a }, e, spv)?
+            defer r.cierra()
+            let _ = r.fotograma(mut e, 7, { s, mut x => pose(s, mut x, 256, 128) })?
+            let (w, h) = r.mide()
+            let cabe = w == 256 && h == 128 && r.imagen.len() == uno.imagen.len()
+            let (_, medio) = if cabe { mide(uno.imagen.view_of(), r.imagen.view_of()) } else { (255u32, 255.0f32) }
+            let bien = cabe && medio < 0.8
+            if !bien { mal += 1 }
+            std.sys.Stdio.write_out("${if bien { "bien" } else { "MAL" }} detalle $detalle, vecinos $estabiliza, resplandor $resplandor: cambio medio $medio sobre 255\n")?
+        }
+    }
+    mal
+}
+
+// Las hebras se solapan para que el cielo solo se mezcle con el pelo en los bordes.
+priv fn mechon_denso(fov: f32, lente: f32 = 0.0) -> motor.Escena {
+    let e = motor.Escena.nueva()
+    let fondo = math.Vec3.splat(0.6)
+    e.cielo = motor.Cielo { cenit: fondo, horizonte: fondo, suelo: fondo }
+    e.revelado = motor.Revelado { resplandor: 0.0, vineta: 0.0, grano: 0.0 }
+    e.camara = motor.Camara { ojo: v3(0.0, 0.0, 2.0), mira: math.Vec3.ZERO, fov, lente }
+    let m = motor.Malla.vacia()
+    for i in 0..260 {
+        let x = -0.4 + (i.to_f32() + 0.5) * 0.8 / 260.0
+        let _ = m.hebra([v3(x, -0.3, 0.0), v3(x, 0.05, 0.0), v3(x, 0.4, 0.0)], 0.007, 0.0049)
+    }
+    let fibra = e.pelo(motor.Pelo { melanina: 0.9 })
+    let _ = e.objeto(e.malla(move m), fibra, math.Transform.IDENTITY)
+    e
+}
+
+// Dos tomas de tres fotogramas útiles. El cambio de plano corta por detrás
+// y el mechón tapa el cielo por delante. En la primera, la luz ya se apagó.
+// En la segunda se enciende justo ahora. Debe verse lo mismo que en el cielo
+// que nunca queda tapado, por mucho que cambie la luz de un fotograma al otro.
+priv fn pulso(s: f32, mut e: motor.Escena) {
+    let f = s * 24.0
+    let t = if f < 8.0 { f } else { f - 7.0 }
+    e.camara.toma = if f < 1.0 { 0 } else if f < 8.0 { 1 } else { 2 }
+    let luz = if f < 2.0 || (f >= 10.0 && f < 11.0) { 1.0f32 } else { 0.0 }
+    let c = v3(0.005, 0.012, 0.024).add(v3(0.015, 0.009, 0.007).scale(luz))
+    e.cielo = motor.Cielo { cenit: c, horizonte: c, suelo: c }
+    e.objetos[0].t = math.Transform.from_translation(v3(0.96 * (t - 3.25), 0.0, 0.0))
+}
+
+priv fn prueba_pulso(spv: motor.Shaders) -> u8
+needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError, motor.gpu.Error } {
+    let e = mechon_denso(90.0, 0.075)
+    let a = motor.Ajustes { ancho: 480, alto: 200, detalle: 2, trozos: 16, muestras: 2, estabiliza: 3, entrelazar: false, validar: true }
+    let r = motor.Render.nuevo(a, e, spv)?
+    defer r.cierra()
+    let peor = 0.0f32
+    for n in [3u32, 10u32] {
+        let _ = r.fotograma(mut e, n, pulso)?
+        let cielo = columna(r.imagen.view_of(), 440, 480, 87, 111)
+        for x in 280..336 {
+            peor = std.f32.max(peor, std.f32.abs(columna(r.imagen.view_of(), x, 480, 87, 111) - cielo))
+        }
+    }
+    let bien = peor < 2.0
+    std.sys.Stdio.write_out("${if bien { "bien" } else { "MAL" }} tres muestras de cielo al apagar y encender la luz, diferencia $peor sobre 255\n")?
+    if bien { 0 } else { 1 }
+}
+
+priv fn avanza_mechon(s: f32, mut e: motor.Escena) {
+    e.objetos[0].t = math.Transform.from_translation(v3(1.28 * (24.0 * s - 3.25), 0.0, 0.0))
+}
+
+// En las diagonales opuestas de un píxel se trazan instantes distintos.
+// Contra un cielo liso, el limpiador puede convertir esa trama en una franja
+// oscura. Comparamos el perfil de luz con el de 64 instantes sin entrelazar.
+priv fn prueba_banda(spv: motor.Shaders) -> u8
+needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError, motor.gpu.Error } {
+    let e = mechon_denso(53.1301)
+    let a = motor.Ajustes { ancho: 480, alto: 200, detalle: 2, trozos: 8, muestras: 1, estabiliza: 2, validar: true }
+    let ref = motor.Render.nuevo(motor.Ajustes { trozos: 64, muestras: 2, estabiliza: 0, entrelazar: false, semilla: 77, ..a }, e, spv)?
+    defer ref.cierra()
+    let con = motor.Render.nuevo(a, e, spv)?
+    defer con.cierra()
+    let _ = ref.fotograma(mut e, 3, avanza_mechon)?
+    let _ = con.fotograma(mut e, 3, avanza_mechon)?
+    let peor = 0.0f32
+    for x in 211..269 {
+        let d = columna(ref.imagen.view_of(), x, 480, 87, 111) - columna(con.imagen.view_of(), x, 480, 87, 111)
+        peor = std.f32.max(peor, std.f32.abs(d))
+    }
+    let bien = peor < 6.0
+    std.sys.Stdio.write_out("${if bien { "bien" } else { "MAL" }} mechón contra cielo liso, mayor diferencia por columna $peor sobre 255\n")?
+    if bien { 0 } else { 1 }
+}
+
+// Una de las dieciséis. Las cuatro primeras llevan un número impar de píxeles en dos casos, que
+// deja al descubierto fallos de alineación entre planos.
+priv fn una(i: u64) -> u8
+needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError, motor.gpu.Error } {
+    if i == 0 { return prueba(128, 64, 0)? }
+    if i == 1 { return prueba(128, 64, 1)? }
+    if i == 2 { return prueba(259, 109, 0)? }
+    if i == 3 { return prueba(258, 109, 1)? }
+    let spv = motor.Shaders.lee("shaders")?
+    if i == 4 { return prueba_lente(spv)? }
+    if i == 5 { return prueba_paso(spv)? }
+    if i == 6 { return prueba_mechon(spv)? }
+    if i == 7 { return prueba_pulso(spv)? }
+    if i == 8 { return prueba_banda(spv)? }
+    if i == 9 { return prueba_rayas(spv, 8)? }
+    if i == 10 { return prueba_rayas(spv, 9)? }
+    if i == 11 { return prueba_detalle(spv)? }
+    if i == 12 { return prueba_borde(spv, false, 1)? }
+    if i == 13 { return prueba_borde(spv, true, 1)? }
+    if i == 14 { return prueba_borde(spv, false, 2)? }
+    prueba_borde(spv, true, 2)?
+}
+
+// Con dos números, `k n`, hace una de cada n empezando por la k, para repartirlas.
+priv fn pruebas() -> u8
+needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError, motor.gpu.Error } {
+    let args = std.os.args()
+    let i = 0u64
+    let salto = 1u64
+    if args.len() > 1 {
+        i = std.num.parse_u64(args[0]) catch { _ => 0 }
+        salto = std.num.parse_u64(args[1]) catch { _ => 1 }
+    }
+    let mal = 0u8
+    while i < 16 {
+        mal += una(i)?
+        i += if salto == 0 { 1 } else { salto }
+    }
+    mal
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    provide { std.Unsafe, std.tasks.PoolTasks } {
+        provide { motor.nativo.Win, motor.nativo.Llama } {
+            pruebas() catch {
+                motor.gpu.Error { donde, codigo } => {
+                    std.sys.Stdio.eprintln("$donde ($codigo)")
+                    99
+                }
+                _ => ?
+            }
+        }
+    }
+}

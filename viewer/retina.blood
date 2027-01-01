@@ -1,0 +1,584 @@
+/// The light of the picture comes from Retina by BenGFly (github.com/BenGFly/retina), where it can run: a program of its own
+/// beside this one, because no library gets into this process that Microsoft did not sign, and because a scene takes it a
+/// second to load. Both look at the same pieces of memory. `vendor/retina/src/bloodblender/main.blood` is the other side.
+///
+/// Without it, while it loads, and for a view without perspective, `trace` in `shader.blood` makes the light as before.
+namespace bloodblender
+
+pub extern service Shared {
+    fn create(file: u64, safety: u64, protect: u32, high: u32, low: u32, @ptr name: [u16]) -> u64 = "CreateFileMappingW"
+    fn view_(handle: u64, access: u32, high: u32, low: u32, bytes: u64) -> u64 = "MapViewOfFile"
+    fn let_go(at: u64) -> i32 = "UnmapViewOfFile"
+    fn event(safety: u64, manual: i32, set: i32, @ptr name: [u16]) -> u64 = "CreateEventW"
+    fn set(handle: u64) -> i32 = "SetEvent"
+    fn me() -> u32 = "GetCurrentProcessId"
+    fn put(to: u64, @ptr from: [u8], n: u64) = "RtlMoveMemory"
+    fn get(@ptr mut to: [u8], from: u64, n: u64) = "RtlMoveMemory"
+}
+
+pub bundle Beside = { Programs, Shared, std.sys.Host }
+
+priv const TABLE: u64 = 4096
+/// Numbers of one material, and words of one object and one lamp, in the part that changes with every picture.
+priv const STUFF: u64 = 28
+priv const PLACED: u64 = 14
+priv const LAMP: u64 = 22
+/// Fires stand for themselves in mirrors, so their lamps only light what is dull.
+priv const DULL_ONLY: u32 = 1
+/// Milliseconds that a window waits for the light of one picture.
+priv const PATIENCE: u32 = 250
+/// Pixels that Retina draws more on each side. Its quick clean-up gets the outermost ones wrong. `borrow` skips them.
+pub const MARGIN: u64 = 8
+
+/// A piece of shared memory.
+@derive(Copy) priv struct Piece { handle: u64 = 0, at: u64 = 0, size: u64 = 0, number: u32 = 0 }
+
+priv fn Piece.end(p: Piece) needs { Beside } {
+    if p.at != 0 { let _ = Shared.let_go(p.at) }
+    if p.handle != 0 { let _ = Programs.close(p.handle) }
+}
+
+/// How the scene is put together. As long as this stays the same, only numbers have to be sent.
+@derive(Eq) priv struct Plan {
+    /// The mesh, and its materials by slot if a triangle's depends on its slot.
+    meshes: Vec<(u64, Vec<u32>)> = []
+    /// Mesh names with what tells one version from the next, and whether they bend.
+    shapes: Vec<(str, u64, bool)> = []
+    /// For each object that Retina has: which in the scene, and its mesh in the plan.
+    objects: Vec<(u64, u64)> = []
+    /// Which of them `borrow` draws, and the materials that those wear.
+    sparks: Vec<bool> = []
+    embers: Vec<u32> = []
+    stuff: u64 = 0
+    /// Picture names and ages by material: colour and holes, glow, shine, bumps.
+    pictures: Vec<[str; 6]> = []
+    ages: Vec<(str, u64)> = []
+    sky: str = ""
+    sky_age: u64 = 0
+    lamps: u64 = 0
+    fires: bool = false
+    mists: u64 = 0
+}
+
+pub struct Retina {
+    priv process: u64 = 0
+    priv name: str = ""
+    priv table: Piece = Piece {}
+    priv go: u64 = 0
+    priv done: u64 = 0
+    priv scene: Piece = Piece {}
+    priv lit: Piece = Piece {}
+    priv plan: Plan = Plan {}
+    /// Counts of the stage when the plan was made.
+    priv seen: [u64; 4] = [0; 4]
+    /// Meshes that changed their shape once, and will again.
+    priv bends: Map<str, u64> = Map.new()
+    /// The version of each of the plan's meshes that Retina has.
+    priv sent: Vec<u64> = []
+    /// Where the part that changes begins, in words, and how many words there are for smoke and for meshes that bend.
+    priv from: u64 = 0
+    priv room: u64 = 0
+    priv bend_room: u64 = 0
+    priv smoke: Vec<u8> = []
+    priv smoke_of: u64 = 0
+    priv busy: bool = false
+    priv ready: bool = false
+    priv size: [u64; 2] = [0; 2]
+    /// What went wrong. It is not asked again after that.
+    pub trouble: str = ""
+    /// Milliseconds it took to trace, to clean, and to hand over, and how often a scene was loaded.
+    pub times: [f32; 3] = [0.0; 3]
+    pub loads: u64 = 0
+    priv light: Vec<u8> = []
+    /// The numbers that the pictures of each material have there.
+    priv maps: Vec<[u32; 4]> = []
+    /// Nanoseconds spent on writing the picture down, on waiting for it, and on fetching its light.
+    pub spent: [u64; 3] = [0; 3]
+    priv told: [u64; 2] = [0; 2]
+}
+
+pub fn retina_folder() -> str needs { std.sys.Host } { std.sys.Env.var("BLOODBLENDER_RETINA") ?? "${state_folder()}\\retina-$RETINA" }
+
+priv fn put_words(to: u64, w: Vec<u32>) needs { Beside } { if w.len() > 0 { Shared.put(to, bgpu.bytes_of(w), w.len() * 4) } }
+
+priv fn Retina.word(r: Retina, k: u64) -> u32 needs { Beside } {
+    let b: [u8; 4] = [0u8; 4]
+    Shared.get(mut b, r.table.at + k * 4, 4)
+    u32_at(b, 0)
+}
+priv fn Retina.say(r: Retina, k: u64, x: u32) needs { Beside } { put_words(r.table.at + k * 4, [x]) }
+
+priv fn Retina.piece(r: Retina, what: str, number: u32, size: u64) -> Option<Piece> needs { Beside } {
+    let name = if what == "" { r.name.clone() } else { "${r.name}-$what-$number" }
+    // `INVALID_HANDLE_VALUE`, for memory and not a file; `PAGE_READWRITE`; `FILE_MAP_ALL_ACCESS`
+    let handle = Shared.create(0xFFFF_FFFF_FFFF_FFFF, 0, 4u32, (size >> 32).to_u32(), (size & 0xFFFF_FFFF).to_u32(), std.sys.utf8_to_utf16_nul(name))
+    if handle == 0 { return .None }
+    let at = Shared.view_(handle, 0xF001Fu32, 0u32, 0u32, 0)
+    if at == 0 { let _ = Programs.close(handle); return .None }
+    .Some(Piece { handle, at, size, number })
+}
+
+/// Starts the program, if it is there. It asks for nothing until it has a scene.
+pub fn Retina.start() -> Option<Retina> needs { Beside } {
+    let folder = retina_folder()
+    if !here("$folder\\whole.txt") { return .None }
+    let me = Shared.me()
+    let r = Retina { name: "BloodBlender-$me-${std.perf.now_ns() % 1000000007}" }
+    r.table = r.piece("", 0u32, TABLE) ?? return .None
+    r.go = Shared.event(0, 0i32, 0i32, std.sys.utf8_to_utf16_nul("${r.name}-go"))
+    r.done = Shared.event(0, 0i32, 0i32, std.sys.utf8_to_utf16_nul("${r.name}-done"))
+    r.process = start_quiet("\"$folder\\retina.exe\" ${r.name} \"$folder\\shaders\" $me")
+    if r.process == 0 || r.go == 0 || r.done == 0 { r.stop(); return .None }
+    .Some(r)
+}
+
+pub fn Retina.stop(mut r: Retina) needs { Beside } {
+    if r.table.at != 0 { r.say(1, 1u32) }
+    if r.go != 0 { let _ = Shared.set(r.go); let _ = Programs.close(r.go) }
+    if r.done != 0 { let _ = Programs.close(r.done) }
+    if r.process != 0 { let _ = Programs.close(r.process) }
+    for p in [r.scene, r.lit, r.table] { p.end() }
+    r.go = 0
+    r.done = 0
+    r.process = 0
+    r.scene = Piece {}
+    r.lit = Piece {}
+    r.table = Piece {}
+    r.ready = false
+    r.busy = false
+}
+
+/// Whether what was asked for is there. Waits up to so many milliseconds.
+priv fn Retina.back(mut r: Retina, ms: u32) -> bool needs { Beside } {
+    if !r.busy { return true }
+    let waited: u32 = 0
+    loop {
+        // In short turns, to notice if the program has ended.
+        let turn = if ms - waited < 200u32 { ms - waited } else { 200u32 }
+        if Programs.wait(r.done, turn) == 0u32 { break }
+        if Programs.wait(r.process, 0u32) == 0u32 { r.busy = false; r.ready = false; r.trouble = "Retina stopped"; return false }
+        waited += turn
+        if waited >= ms { return false }
+    }
+    r.busy = false
+    if r.word(33) == 1u32 {
+        let words: Vec<u8> = Vec.filled(400, 0u8)
+        Shared.get(mut words, r.table.at + 160, 400)
+        let n: u64 = 0
+        while n < 400 && words[n] != 0u8 { n += 1 }
+        r.trouble = std.text.from_utf8(words[0..n].to_vec()) catch { _ => "Retina could not say what is wrong" }
+        r.ready = false
+        return false
+    }
+    r.ready = r.scene.number != 0u32 && r.word(32) == r.scene.number
+    for k in 0..3u64 { r.times[k] = f32.from_bits(r.word(34 + k)) }
+    true
+}
+
+priv fn Retina.ask(mut r: Retina, draw: bool) needs { Beside } {
+    r.say(12, if draw { 1u32 } else { 0u32 })
+    r.busy = true
+    let _ = Shared.set(r.go)
+}
+
+/// One of very many things that glow, such as embers. `borrow` draws them by their own glow, as the clean-up would blur them;
+/// Retina has them in mirrors, and for what they light they are no lamps: each of their triangles would be one.
+pub fn left_out(s: Stage, crowd: Map<str, u64>, o: Thing) -> bool {
+    if (crowd.lookup(o.mesh) ?? 0) <= 64 { return false }
+    for k in o.materials { if k.to_u64() < s.scene.materials.len() { let e = s.scene.materials[k.to_u64()].emission; if colour(e, 0) + colour(e, 1) + colour(e, 2) > 0.0 { return true } } }
+    false
+}
+
+/// How many things have each mesh.
+pub fn crowds(s: Stage) -> Map<str, u64> {
+    let n: Map<str, u64> = Map.new()
+    for o in s.scene.objects { n.insert(o.mesh.clone(), (n.lookup(o.mesh) ?? 0) + 1) }
+    n
+}
+
+/// The material of a triangle with this slot.
+priv fn worn(o: Thing, slot: u32) -> u32 {
+    if o.materials.len() == 0 { return 0u32 }
+    let step = if o.materials.len() > 1 { o.step } else { 0u32 }
+    o.materials[least_u64((slot + step).to_u64(), o.materials.len() - 1)]
+}
+
+priv fn Retina.planned(r: Retina, s: Stage, lights: u64) -> Plan {
+    // Fires and smoke come and go along a timeline. Room that was made for them stays, and lamps have some to spare.
+    let p = Plan { stuff: most_u64(s.scene.materials.len(), 1), lamps: most_u64((lights + 7) / 8 * 8, r.plan.lamps), fires: r.plan.fires, mists: most_u64(if s.mists.len() > 0 { 1 } else { 0 }, r.plan.mists) }
+    let crowd = crowds(s)
+    let at: Map<str, u64> = Map.new()
+    for i in 0..s.meshes.len() { at.insert(s.meshes[i].name.clone(), i) }
+    // Whether all of a mesh's triangles have one slot.
+    let (one, made): (Map<u64, bool>, Map<str, u64>) = (Map.new(), Map.new())
+    for i in 0..s.scene.objects.len() {
+        let o = s.scene.objects[i]
+        let .Some(m) = at.lookup(o.mesh) else { continue }
+        if o.matrix.len() != 12 || s.meshes[m].slots.len() == 0 { continue }
+        if one.lookup(m) is .None {
+            let same = true
+            for x in s.meshes[m].slots { if x != s.meshes[m].slots[0] { same = false; break } }
+            one.insert(m, same)
+        }
+        let by_slot = !(one.lookup(m) ?? true) && o.materials.len() > 1
+        let wear: Vec<u32> = if by_slot { o.materials.clone() } else { [] }
+        let key = if by_slot { "$m|${o.materials}" } else { "$m" }
+        let k = if made.lookup(key) is .Some(x) { x } else {
+            p.meshes.push((m, wear))
+            p.shapes.push((s.meshes[m].name.clone(), s.meshes[m].corners.len(), r.bends.contains(s.meshes[m].name)))
+            made.insert(key.clone(), p.meshes.len() - 1)
+            p.meshes.len() - 1
+        }
+        p.objects.push((i, k))
+        if left_out(s, crowd, o) { for x in o.materials { if !p.embers.contains(x) { p.embers.push(x) } }; p.sparks.push(true) } else { p.sparks.push(false) }
+    }
+    let used: Map<str, u64> = Map.new()
+    for m in s.scene.materials {
+        let six = [m.color_image.clone(), m.alpha_image.clone(), m.emission_image.clone(), m.rough_image.clone(), m.metal_image.clone(), m.normal_image.clone()]
+        for n in six { if n != "" { used.insert(n.clone(), 1) } }
+        p.pictures.push(six)
+    }
+    for q in s.pictures { if used.contains(q.name) { p.ages.push((q.name.clone(), q.age)) } }
+    let w = s.scene.world
+    if w.hdr { if s.picture(w.image) is .Some(k) { p.sky = w.image.clone(); p.sky_age = s.pictures[k].age } }
+    for m in s.mists { if m.burns() { p.fires = true } }
+    p
+}
+
+// ── The scene as Retina wants it: Y up, where Blender has Z ─────────────────
+
+priv fn y_up(mut w: Vec<u32>, x: f32, y: f32, z: f32) { w.push(x.to_bits()); w.push(z.to_bits()); w.push((0.0 - y).to_bits()) }
+
+/// A picture as four bytes a pixel in one word, from another shape to this one.
+priv fn texel(p: Picture, x: u64, y: u64, wide: u64, high: u64) -> u32 {
+    let (a, b) = (x * p.wide.to_u64() / wide, y * p.high.to_u64() / high)
+    u32_at(p.rgba, (b * p.wide.to_u64() + a) * 4)
+}
+
+/// Pictures that Retina needs in one: colour with the holes, and shine with metal. Words: width, height, pixels.
+priv fn two_in_one(s: Stage, one: str, two: str, how: (u32, u32) -> u32) -> Option<Vec<u32>> {
+    let (a, b) = (s.picture(one), s.picture(two))
+    if a is .None && b is .None { return .None }
+    let (wide, high): (u64, u64) = (1, 1)
+    for k in [a, b] { if k is .Some(i) { wide = most_u64(wide, s.pictures[i].wide.to_u64()); high = most_u64(high, s.pictures[i].high.to_u64()) } }
+    let out: Vec<u32> = Vec.with_capacity(wide * high + 2)
+    out.push(wide.to_u32())
+    out.push(high.to_u32())
+    for y in 0..high { for x in 0..wide {
+        let p = if a is .Some(i) { texel(s.pictures[i], x, y, wide, high) } else { 0xFFFF_FFFFu32 }
+        let q = if b is .Some(i) { texel(s.pictures[i], x, y, wide, high) } else { 0xFFFF_FFFFu32 }
+        out.push(how(p, q))
+    } }
+    .Some(out)
+}
+
+/// One material in Retina's order. `maps` are the numbers of its pictures, 0 for none: colour, glow, shine, bumps.
+priv fn stuff_numbers(m: Material, maps: [u32; 4], ember: bool) -> [f32; 28] {
+    let d: [f32; 28] = [0.0; 28]
+    for k in 0..3u64 {
+        d[k] = if maps[0] > 0u32 && m.color_image != "" { 1.0 } else { colour(m.color, k) }
+        d[4 + k] = if maps[1] > 0u32 { most(most(colour(m.emission, 0), colour(m.emission, 1)), most(colour(m.emission, 2), 1.0)) } else { colour(m.emission, k) }
+        d[9 + k] = 0.01
+    }
+    d[3] = if maps[2] > 0u32 && m.rough_image != "" { 1.0 } else { m.roughness }
+    d[7] = if maps[2] > 0u32 && m.metal_image != "" { 1.0 } else { m.metallic }
+    d[12] = m.transmission
+    d[13] = most(m.ior, 1.0)
+    d[14] = m.alpha
+    // Half see-through is a throw of the dice, as in Blender.
+    d[15] = if m.alpha < 1.0 || m.alpha_image != "" { 1.0 } else { 0.0 }
+    d[16] = 0.5
+    d[17] = m.coat
+    d[18] = m.coat_roughness
+    d[22] = 0.5
+    if ember { d[23] = 2.0 }
+    for k in 0..4u64 { d[24 + k] = maps[k].to_f32() }
+    d
+}
+
+priv fn set_up(mut d: [f32; 20], k: u64, a: f32, b: f32, c: f32) { d[k] = a; d[k + 1] = c; d[k + 2] = 0.0 - b }
+
+/// A lamp of `all_lights`, 20 numbers, in Retina's order: its kind, what is special about it, and 20 numbers.
+priv fn lamp_words(x: [f32]) -> Vec<u32> {
+    let kind = x[3].to_u32()
+    let (power, area) = ([x[8], x[9], x[10]], x[19])
+    let d: [f32; 20] = [0.0; 20]
+    set_up(mut d, 0, x[0], x[1], x[2])
+    set_up(mut d, 3, x[4], x[5], x[6])
+    // A rectangle counts all its watts, where the other lamps count the light they throw one way.
+    let much = if kind == 3u32 { area * PI } else { 1.0 }
+    for k in 0..3u64 { d[6 + k] = most(power[k] * much, 0.0) }
+    if kind == 3u32 {
+        set_up(mut d, 11, x[12] * 2.0, x[13] * 2.0, x[14] * 2.0)
+        set_up(mut d, 14, x[16] * 2.0, x[17] * 2.0, x[18] * 2.0)
+    } else { d[9] = most(x[7], 0.0) }
+    if kind == 2u32 { d[17] = x[11]; d[18] = most(x[15] - x[11], 0.0001); d[19] = 1.0 }
+    if kind == 4u32 { d[9] = most(x[7], 0.01) }
+    let out: Vec<u32> = [if kind == 0u32 || kind == 4u32 { 0u32 } else if kind == 1u32 { 2u32 } else if kind == 2u32 { 1u32 } else { 3u32 }, if kind == 4u32 { DULL_ONLY } else { 0u32 }]
+    for v in d { out.push(v.to_bits()) }
+    out
+}
+
+/// Smoke and fire: for each its box, its looks, and where its cells will be, which follow as they are. `faint` is what falls on it, more or less.
+priv fn smoke_words(s: Stage, faint: [f32; 3]) -> Vec<u32> {
+    let n = least_u64(s.mists.len(), 16)
+    let w: Vec<u32> = [n.to_u32(), 0u32, 0, 0]
+    let at = 4 + n * 152
+    for i in 0..n {
+        let c = s.mists[i].cloud
+        let one: [f32; 12] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+        let back = way_back(one, c.matrix)
+        for k in 0..3u64 { for x in [back[k * 4], back[k * 4 + 2], 0.0 - back[k * 4 + 1], back[k * 4 + 3]] { w.push(x.to_bits()) } }
+        for k in 0..3u64 { w.push(c.size[k]) }
+        w.push(at.to_u32())
+        at += (c.size[0] * c.size[1] * c.size[2] + 1u32).to_u64() / 2
+        for x in [c.color[0], c.color[1], c.color[2], c.thick, faint[0], faint[1], faint[2], most(c.cell, 0.00001)] { w.push(x.to_bits()) }
+        for k in 0..32u64 { for x in [c.glow[k * 3], c.glow[k * 3 + 1], c.glow[k * 3 + 2], 0.0f32] { w.push(x.to_bits()) } }
+    }
+    w
+}
+
+/// Writes a scene down in new memory, and asks for it to be loaded.
+priv fn Retina.load(mut r: Retina, s: Stage, p: Plan, fires: bool) -> bool needs { Beside } {
+    let w: Vec<u32> = []
+    let maps: Vec<[u32; 4]> = []
+    let (pictures, count): (Vec<Vec<u32>>, u32) = ([], 0u32)
+    let known: Map<str, u32> = Map.new()
+    for m in s.scene.materials {
+        let mine: [u32; 4] = [0u32; 4]
+        let wants = [(m.color_image.clone(), m.alpha_image.clone(), 0u64), (m.emission_image.clone(), "", 1), (m.rough_image.clone(), m.metal_image.clone(), 2), (m.normal_image.clone(), "", 3)]
+        for (a, b, k) in wants {
+            if a == "" && b == "" { continue }
+            let key = "$k|$a|$b"
+            if known.lookup(key) is .Some(n) { mine[k] = n; continue }
+            let both = if k == 0 { two_in_one(s, a, b, { x, y => (x & 0x00FF_FFFFu32) | (y & 0xFF00_0000u32) }) }
+                else if k == 2 { two_in_one(s, a, b, { x, y => 0xFF00_00FFu32 | (x & 0xFF00u32) | (y & 0xFF_0000u32) }) }
+                else { two_in_one(s, a, b, { x, y => x | 0xFF00_0000u32 }) }
+            if both is .Some(q) { count += 1u32; pictures.push(q); mine[k] = count; known.insert(key.clone(), count) }
+        }
+        maps.push(mine)
+    }
+    let sky: Option<u64> = if p.sky != "" { s.picture(p.sky) } else { .None }
+    let (sky_wide, sky_high) = if sky is .Some(k) { (s.pictures[k].wide, s.pictures[k].high) } else { (0u32, 0u32) }
+    r.room = 0
+    if p.mists > 0 { r.room = 4 + 16 * 152; for m in s.mists { r.room += m.cells.len() / 4 + 1 }; r.room = most_u64(r.room * 2, 500000) }
+    for x in [p.stuff.to_u32(), count, sky_wide, sky_high, p.meshes.len().to_u32(), p.objects.len().to_u32(), p.lamps.to_u32(), if fires { 1u32 } else { 0u32 }, (r.room * 4).to_u32(), 0u32, 0, 0, 0, 0, 0, 0] { w.push(x) }
+    for i in 0..p.stuff {
+        let d = if i < s.scene.materials.len() { stuff_numbers(s.scene.materials[i], maps[i], p.embers.contains(i.to_u32())) } else { stuff_numbers(Material {}, [0u32; 4], false) }
+        for x in d { w.push(x.to_bits()) }
+    }
+    for q in pictures { for x in q { w.push(x) } }
+    r.maps = move maps
+    if sky is .Some(k) {
+        // Ours begins with the lowest row, and its middle lies along X; Retina's with the highest, and along -Z.
+        let q = s.pictures[k]
+        let (wide, high) = (q.wide.to_u64(), q.high.to_u64())
+        let strength = s.scene.world.strength
+        for y in 0..high { for x in 0..wide { w.push(scaled_nine(u32_at(q.rgba, ((high - 1 - y) * wide + (x + wide * 3 / 4) % wide) * 4), strength)) } }
+    }
+    r.sent = []
+    r.bend_room = 0
+    for i in 0..p.meshes.len() {
+        let (m, wear) = (p.meshes[i].0, p.meshes[i].1.clone())
+        let q = s.meshes[m]
+        w.push((q.slots.len() * 3).to_u32())
+        w.push((if p.shapes[i].2 { 1u32 } else { 0u32 }) | (if wear.len() > 0 { 2u32 } else { 0u32 }))
+        mesh_words(q, mut w)
+        if wear.len() > 0 { for x in q.slots { w.push(wear[least_u64(x.to_u64(), wear.len() - 1)]) } }
+        r.sent.push(q.age)
+        if p.shapes[i].2 { r.bend_room += 1 + q.corners.len() + q.slots.len() }
+    }
+    for (i, k) in p.objects { w.push(k.to_u32()); w.push(thing_wears(s, i)) }
+    r.from = w.len()
+    let size = r.from + 64 + p.stuff * STUFF + p.objects.len() * PLACED + p.lamps * LAMP + r.room + r.bend_room
+    let old = r.scene
+    r.scene = r.piece("scene", old.number + 1u32, size * 4) ?? { r.trouble = "There is no memory for the scene"; return false }
+    old.end()
+    put_words(r.scene.at, w)
+    r.say(2, r.scene.number)
+    r.say(3, size.to_u32())
+    r.loads += 1
+    r.ready = false
+    true
+}
+
+priv fn thing_wears(s: Stage, i: u64) -> u32 {
+    let o = s.scene.objects[i]
+    let first = if s.mesh(o.mesh) is .Some(m) { if s.meshes[m].slots.len() > 0 { s.meshes[m].slots[0] } else { 0u32 } } else { 0u32 }
+    least_u64(worn(o, first).to_u64(), most_u64(s.scene.materials.len(), 1) - 1).to_u32()
+}
+
+/// Corners: ours have place, normal and picture one after the other, Retina's put half of the last after each of the others.
+priv fn mesh_words(q: Mesh, mut w: Vec<u32>) {
+    w.reserve(q.corners.len())
+    for v in 0..q.corners.len() / CORNER { for k in [0u64, 1, 2, 6, 3, 4, 5, 7] { w.push(q.corners[v * CORNER + k].to_bits()) } }
+}
+
+/// The same light, so much stronger.
+priv fn scaled_nine(q: u32, k: f32) -> u32 { if k == 1.0 { q } else { nine_bits(kit.v(strength(q, 0u32) * k, strength(q, 1u32) * k, strength(q, 2u32) * k)) } }
+
+/// What is different in every picture.
+priv fn Retina.write(mut r: Retina, s: Stage, shot: Shot, light: Lighting, lamps: Vec<f32>, sky: [f32; 4], ground: [f32; 3], shift: [f32; 2], high: u64) needs { Beside } {
+    let w: Vec<u32> = []
+    y_up(mut w, shot.eye[0], shot.eye[1], shot.eye[2])
+    y_up(mut w, shot.eye[0] + shot.ahead[0] * shot.focus, shot.eye[1] + shot.ahead[1] * shot.focus, shot.eye[2] + shot.ahead[2] * shot.focus)
+    let pixel = 2.0 * shot.half / high.to_f32()
+    let half = shot.half * (high + MARGIN * 2).to_f32() / high.to_f32()
+    for x in [2.0 * std.f32.atan(half) * 180.0 / PI, shot.lens, shot.focus, shot.cx + shift[0] * pixel, shot.cy - shift[1] * pixel, 0.0, rolled(shot)] { w.push(x.to_bits()) }
+    for c in [[sky[0], sky[1], sky[2]], [(sky[0] + ground[0]) * 0.5, (sky[1] + ground[1]) * 0.5, (sky[2] + ground[2]) * 0.5], ground] { for x in c { w.push(x.to_bits()) } }
+    for x in [0.0f32, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0] { w.push(x.to_bits()) }
+    // Meshes that bent since, each once for every way it is worn.
+    let bent: Vec<u64> = []
+    for i in 0..r.plan.meshes.len() { if r.plan.shapes[i].2 && s.meshes[r.plan.meshes[i].0].age != r.sent[i] { bent.push(i); r.sent[i] = s.meshes[r.plan.meshes[i].0].age } }
+    w.push(bent.len().to_u32())
+    let smoke = if s.mists.len() > 0 { smoke_words(s, [(sky[0] + ground[0]) * 0.25, (sky[1] + ground[1]) * 0.25, (sky[2] + ground[2]) * 0.25]) } else { [] }
+    // It spread further than there is room for: this picture goes without, and the scene is loaded with more.
+    let much = smoke.len()
+    for i in 0..least_u64(s.mists.len(), 16) { much += (s.mists[i].cells.len() + 3) / 4 }
+    if much > r.room { smoke = []; r.seen = [0; 4]; r.plan.mists += 1 }
+    w.push(if smoke.len() > 0 { (much * 4).to_u32() } else { 0u32 })
+    for i in 0..r.plan.stuff {
+        let d = if i < s.scene.materials.len() { stuff_numbers(s.scene.materials[i], if i < r.maps.len() { r.maps[i] } else { [0u32; 4] }, r.plan.embers.contains(i.to_u32())) } else { stuff_numbers(Material {}, [0u32; 4], false) }
+        for x in d { w.push(x.to_bits()) }
+    }
+    for at_ in 0..r.plan.objects.len() {
+        let i = r.plan.objects[at_].0
+        let m = s.scene.objects[i].matrix
+        for k in 0..4u64 { y_up(mut w, m[k], m[4 + k], m[8 + k]) }
+        w.push(thing_wears(s, i))
+        // Flattened to nothing it has no place in Retina's search.
+        w.push(if column(m, 0) * column(m, 1) * column(m, 2) <= 1.0e-15 { 0u32 } else if r.plan.sparks[at_] { 3u32 } else { 1u32 })
+    }
+    let dark: [f32; 20] = [0.0; 20]
+    for i in 0..r.plan.lamps { for x in if i * 20 < lamps.len() { lamp_words(lamps[i * 20..i * 20 + 20]) } else { lamp_words(dark) } { w.push(x) } }
+    let at = r.scene.at + r.from * 4
+    put_words(at, w)
+    let on = at + w.len() * 4
+    put_words(on, smoke)
+    if smoke.len() > 0 {
+        let to = on + smoke.len() * 4
+        for i in 0..least_u64(s.mists.len(), 16) { let b = s.mists[i].cells; if b.len() > 0 { Shared.put(to, b, b.len()) }; to += (b.len() + 3) / 4 * 4 }
+    }
+    on += r.room * 4
+    for i in bent {
+        let q: Vec<u32> = [i.to_u32()]
+        let bent_ = s.meshes[r.plan.meshes[i].0]
+        mesh_words(bent_, mut q)
+        // What each triangle wears may have changed along with it: an ember cools.
+        let wear = r.plan.meshes[i].1.clone()
+        if wear.len() > 0 { for x in bent_.slots { q.push(wear[least_u64(x.to_u64(), wear.len() - 1)]) } }
+        put_words(on, q)
+        on += q.len() * 4
+    }
+}
+
+/// How far the camera leans, in radians: Retina holds its own upright.
+priv fn rolled(s: Shot) -> f32 {
+    // Its right would be `ahead` across straight up, in Blender's directions.
+    let side = [s.ahead[1], 0.0 - s.ahead[0]]
+    let n = std.f32.sqrt(side[0] * side[0] + side[1] * side[1])
+    // Straight down or up it takes another way for the side.
+    let (x, y) = if n < 0.000001 { (if s.ahead[2] < 0.0 { -1.0f32 } else { 1.0f32 }, 0.0f32) } else { (side[0] / n, side[1] / n) }
+    // And its up, `right` across `ahead`.
+    let up = [y * s.ahead[2], 0.0 - x * s.ahead[2], x * s.ahead[1] - y * s.ahead[0]]
+    std.f32.atan2(s.right[0] * up[0] + s.right[1] * up[1] + s.right[2] * up[2], s.right[0] * x + s.right[1] * y)
+}
+
+/// Light for one picture, three numbers a pixel, or nothing if Retina is not ready for it. With `wait` it is made ready first,
+/// however long that takes; otherwise that goes on beside everything else.
+/// There are `MARGIN` pixels more on every side.
+pub fn Retina.shine(mut r: Retina, s: Stage, shot: Shot, light: Lighting, sky: [f32; 4], ground: [f32; 3], shift: [f32; 2], wide_: u64, high_: u64, each: u64, seed: u64, resting: bool, whole: bool) -> bool needs { Beside } {
+    if r.trouble != "" || r.process == 0 || shot.flat { return false }
+    let (wide, high, wait) = (wide_ + MARGIN * 2, high_ + MARGIN * 2, whole)
+    if !r.back(if wait { 180000u32 } else { 0u32 }) { return false }
+    let lamps = all_lights(s, light)
+    let t_ = std.perf.now_ns()
+    let counts: [u64; 4] = [s.shapes, s.looks, s.paints, s.mists.len() * 1000 + lamps.len()]
+    if r.seen != counts {
+        // A mesh that is another one, with as many corners, bends.
+        for i in 0..r.plan.meshes.len() {
+            let (name, size, bends) = (r.plan.shapes[i].0.clone(), r.plan.shapes[i].1, r.plan.shapes[i].2)
+            if !bends { if s.mesh(name) is .Some(m) { if s.meshes[m].age != r.sent[i] && s.meshes[m].corners.len() == size { r.bends.insert(name.clone(), 1) } } }
+        }
+        let p = r.planned(s, lamps.len() / 20)
+        if p.objects.len() == 0 { return false }
+        let same = r.scene.at != 0 && p == r.plan
+        if !same && std.sys.Env.var("BLOODBLENDER_RATES") is .Some(_) { std.sys.Stdio.eprintln("Retina loads: ${p.meshes.len()} meshes ${p.meshes == r.plan.meshes}, shapes ${p.shapes == r.plan.shapes}, ${p.objects.len()} things ${p.objects == r.plan.objects}, pictures ${p.pictures == r.plan.pictures} ${p.ages == r.plan.ages}, sky ${p.sky_age} ${r.plan.sky_age}, lamps ${p.lamps} ${r.plan.lamps}, smoke ${p.mists} ${r.plan.mists}, ${r.trouble}") }
+        r.seen = counts
+        if !same {
+            if !r.load(s, p, p.fires) { return false }
+            r.plan = move p
+        }
+    }
+    r.told[0] += std.perf.now_ns() - t_
+    let sized = [wide, high]
+    if r.lit.size != wide * high * 12 {
+        let old = r.lit
+        r.lit = r.piece("light", old.number + 1u32, wide * high * 12) ?? { r.trouble = "There is no memory for the light"; return false }
+        old.end()
+        r.say(4, r.lit.number)
+        r.say(5, (wide * high * 12).to_u32())
+    }
+    if r.size != sized {
+        r.size = sized
+        r.ready = false
+        r.say(6, wide.to_u32())
+        r.say(7, high.to_u32())
+    }
+    r.say(8, each.to_u32())
+    // While things move it is quick about cleaning. Once they rest it does that as well as it can.
+    r.say(10, if resting || whole { 0u32 } else { 1u32 })
+    r.say(13, if whole { 1u32 } else { 0u32 })
+    r.say(9, light.bounces)
+    r.say(11, (seed % 1000000007).to_u32())
+    let t0 = std.perf.now_ns()
+    r.write(s, shot, light, lamps, sky, ground, shift, high_)
+    let t1 = std.perf.now_ns()
+    r.spent[0] += t1 - t0
+    if !r.ready {
+        r.ask(false)
+        if !wait || !r.back(180000u32) || !r.ready { return false }
+    }
+    r.ask(true)
+    // The driver may have to build something new for what came into view, which can take many seconds. A window does not stand
+    // still for that: this picture gets its light as before, and Retina is heard again once it is back.
+    if !r.back(if wait { 180000u32 } else { PATIENCE }) { if wait && r.trouble == "" { r.trouble = "Retina took too long" }; return false }
+    let t2 = std.perf.now_ns()
+    r.spent[1] += t2 - t1
+    // Something turned up that it has to load the scene again for.
+    if r.word(33) == 2u32 { r.seen = [0; 4]; r.plan = Plan {}; r.ready = false; return false }
+    // Four bytes a pixel for a window, and twelve where care is taken.
+    let bytes = wide * high * if whole { 12 } else { 4 }
+    if r.light.len() != bytes { r.light = Vec.filled(bytes, 0u8) }
+    Shared.get(mut r.light, r.lit.at, bytes)
+    r.spent[2] += std.perf.now_ns() - t2
+    r.told[1] += 1
+    if r.told[1] == 60 {
+        if std.sys.Env.var("BLOODBLENDER_RATES") is .Some(_) { std.sys.Stdio.eprintln("Retina each: plan ${r.told[0] / 60000} write ${r.spent[0] / 60000} wait ${r.spent[1] / 60000} get ${r.spent[2] / 60000} us; trace ${r.times[0]} clean ${r.times[1]} hand ${r.times[2]} ms; $each a pixel, $wide by $high") }
+        r.told = [0; 2]
+        r.spent = [0; 3]
+    }
+    true
+}
+
+pub fn Retina.lit_bytes(r: Retina) -> [u8] { r.light }
+
+/// Whether it still has to load what the stage shows.
+pub fn Retina.loading(r: Retina) -> bool { r.trouble == "" && r.process != 0 && !r.ready }
+
+test "a lamp keeps its place, its way and its watts on the way to Retina" {
+    // An area lamp of 2 by 1 metres and 100 watts, 3 metres up, shining down.
+    let k: f32 = 100.0 / (2.0 * PI)
+    let w = lamp_words([1.0f32, 2.0, 3.0, 3.0, 0.0, 0.0, -1.0, 0.0, k, k, k, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 2.0])
+    let at = [f32.from_bits(w[2 + i]) for i in 0..20u64]
+    assert w[0] == 3u32 && w[1] == 0u32
+    assert at[0] == 1.0 && at[1] == 3.0 && at[2] == -2.0
+    assert at[4] == -1.0 && (at[6] - 100.0).abs() < 0.01
+    assert at[11] == 2.0 && at[16] == -1.0
+}
+
+test "a camera that stands straight does not lean for Retina, and one on its side does" {
+    assert rolled(Shot {}).abs() < 0.00001
+    let side = Shot { right: [0.0, 0.0, 1.0], up: [-1.0, 0.0, 0.0] }
+    assert (rolled(side).abs() - PI * 0.5).abs() < 0.0001
+}

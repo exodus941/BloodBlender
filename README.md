@@ -9,7 +9,7 @@ things. Change something in Blender or in the window, and it changes everywhere.
 
 ![A flower of red metal petals and copper balls between four fire bowls, playing in BloodBlender's window](docs/bloom-window.png)
 
-An AI wrote this scene as Blood code: 274 objects, 1,300 embers and four fires. It plays here with no Blender open, and becomes
+An AI wrote this scene as Blood code: 290 objects, 1,300 embers and four fires. It plays here with no Blender open, and becomes
 ordinary Blender objects as soon as one is linked.
 
 ## Why
@@ -43,6 +43,12 @@ under Settings, App, or in Blender's tab **Blood**.
 Or by hand, in Blender: Preferences, Add-ons, Install from Disk, `BloodBlender-addon.zip`. The program is inside it.
 
 The program is not signed, so Windows may warn at the first start: More info, Run anyway.
+
+### Its light
+
+The light is traced by [Retina](https://github.com/BenGFly/retina) by BenGFly, live as in exports: glass throws shadows and
+focuses light, metal mirrors flames and sparks, and the live window comes close to Cycles. BloodBlender fetches it once at its
+first start, 48 MB, and shows a simpler light until it is there. An exported EXE has it inside.
 
 ## Link an AI
 
@@ -166,7 +172,8 @@ what changed, checks it against GitHub's checksum, and renews itself and the add
   your Blender file it can use by name, once Blender is linked.
 - A scene that an AI wrote has at most 20,000 objects, 20,000 particles in a swarm and 8 fires. `kit` has all its limits.
 - Hair in the Simulate tab needs Blender 5.3 or later.
-- Tested on NVIDIA cards only so far.
+- Tested on NVIDIA cards only so far. Retina, which makes the light, needs one. On any other card, and in a view without
+  perspective, an older and simpler light stands in.
 - Sky strength, exposure and tone, under Settings, Look, belong to this window only.
 - A `.blood` file holds one pose. Videos and EXEs hold the whole animation. EXEs are silent.
 - RivaTuner's overlay is kept out, because it lost memory with every frame.
@@ -179,13 +186,16 @@ Bloodshot and Blender.
 
 ## Credits
 
-- [BloodGrip](https://github.com/IchoTolotos/bloodgrip) by **Pablo Thiermann** (MIT): all camera moves of the Grip tab. Its
-  motion comes from recordings by the TUM-VIE, comma2k19, Turbulence Dataset and Camera Shakify teams, credited in
-  `vendor/bloodgrip/docs/recordings.md`.
+- [Blood](https://github.com/anomalyco/blood) by **Anomaly** (MIT): the language, its interface kit and its compiler.
 - [Bloodshot](https://github.com/anomalyco/bloodshot) by **Anomaly** (MIT): the film looks of the Look tab, the
   instruments of the Sound tab, and the solvers and measured numbers of the Simulate tab.
 - [bgpu](https://github.com/Joseluk/bgpu) by **José García** (MIT): the way to the graphics card.
-- [Blood](https://github.com/anomalyco/blood) by **Anomaly** (MIT): the language, its interface kit and its compiler.
+- [Retina](https://github.com/BenGFly/retina) by **BenGFly** (MIT): the path tracer that makes the light, here with a quick mode
+  for live pictures and with simulated smoke in its reflections. Parts of it are after Blender's Cycles (Apache 2.0, BSD). It
+  cleans its pictures with [Open Image Denoise](https://www.openimagedenoise.org) by **Intel** (Apache 2.0).
+- [BloodGrip](https://github.com/IchoTolotos/bloodgrip) by **Pablo Thiermann** (MIT): all camera moves of the Grip tab. Its
+  motion comes from recordings by the TUM-VIE, comma2k19, Turbulence Dataset and Camera Shakify teams, credited in
+  `vendor/bloodgrip/docs/recordings.md`.
 - [EZS-Core](https://github.com/mhassan999/EZS-Core) by **mhassan999**, used with the author's permission: EZS Smooth
   Motion, which doubles the frames of what moves, run here on Vulkan. Its motion model is from
   [Practical-RIFE](https://github.com/hzwer/Practical-RIFE) by **hzwer** (MIT).

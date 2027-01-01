@@ -1,0 +1,226 @@
+namespace motor
+
+priv fn tira(n: u32) -> image.Image {
+    let v: Vec<u8> = []
+    for i in 0..n {
+        v.push(0)
+        v.push((i & 255).to_u8())
+        v.push((255 - (i & 255)).to_u8())
+        v.push((i & 255).to_u8())
+    }
+    image.Image { w: n, h: 1, pixels: v }
+}
+
+test "el filtro conserva los 256 códigos sRGB y el alfa del primer nivel" {
+    provide { std.tasks.PoolTasks } {
+        let srgb = tabla_srgb()
+        for i in 0..256 {
+            let q = (lineal(i.to_u8()) * 65535.0 + 0.5).to_u64()
+            assert srgb[q] == i.to_u32()
+        }
+        let d = empaqueta_capa(tira(256), motor.gpu.COLOR_SRGB, srgb)
+        assert d.len() == 511
+        for i in 0..256u32 {
+            assert d[i.to_u64()] == ((i << 8) | ((255 - i) << 16) | (i << 24))
+        }
+    }
+}
+
+test "las capas de datos impares alinean el principio de cada nivel" {
+    provide { std.tasks.PoolTasks } {
+        let foto = tira(5)
+        let ref = piramide(foto, false)
+        let corto = empaqueta_capa(foto, motor.gpu.RUG_METAL, [])
+        let normal = empaqueta_capa(foto, motor.gpu.DATOS_RGB, [])
+        assert corto.len() == 5 && normal.len() == 8
+        let j: u64 = 0
+        let k: u64 = 0
+        let ancho: u64 = 5
+        for nivel in 0..3 {
+            for x in 0..ancho {
+                let gb = (corto[j + x / 2] >> ((x % 2).to_u32() * 16)) & 65535
+                let rgb = ref[ref[3 + nivel].to_u64() + x]
+                assert gb << 8 == rgb && normal[k + x] == rgb
+            }
+            j += (ancho + 1) / 2
+            k += ancho
+            ancho = std.num.max(1, ancho / 2)
+        }
+    }
+}
+
+test "la misma foto puede llevar color y normales y dos materiales comparten capa" {
+    let e = Escena.nueva()
+    let vacio = plan_fotos(e, .Automatico)?
+    assert vacio.lotes.len() == 0 && vacio.imagenes.len() == 0
+    let a = e.imagen(tira(5))
+    let b = e.imagen(tira(5))
+    let _ = e.material(Material { mapa_base: a, mapa_normal: a, mapa_metal_rugosidad: b })
+    let _ = e.material(Material { mapa_base: b, mapa_emision: a, mapa_metal_rugosidad: b })
+    let p = plan_fotos(e, .Automatico)?
+    assert p.lotes.len() == 3 && p.lotes[0].capas == 2 && p.lotes[1].capas == 1 && p.lotes[2].capas == 1
+    assert p.lotes[0].formato == motor.gpu.COLOR_SRGB && p.lotes[1].formato == motor.gpu.DATOS_RGB && p.lotes[2].formato == motor.gpu.RUG_METAL
+    assert p.imagenes[1].color >> 48 == 5 && (p.imagenes[2].color & 65535) == 256
+    assert p.imagenes[1].datos != p.imagenes[1].color && p.imagenes[2].datos != p.imagenes[1].datos
+    let d = plan_fotos(e, .Directo)?
+    assert d.lotes.len() == 0 && d.imagenes.len() == 3 && d.imagenes[1].color == 0 && d.imagenes[2].datos == 0
+}
+
+test "el canal rojo se conserva aunque hoy solo se use el mapa para rugosidad y metal" {
+    let e = Escena.nueva()
+    let a = e.imagen(image.Image { w: 1, h: 1, pixels: [52, 33, 99, 255] })
+    let _ = e.material(Material { mapa_metal_rugosidad: a })
+    let p = plan_fotos(e, .Vulkan)?
+    assert p.lotes.len() == 1 && p.lotes[0].formato == motor.gpu.DATOS_RGB
+}
+
+test "bordes incompatibles o demasiadas vistas eligen automáticamente el filtro directo" {
+    let e = Escena.nueva()
+    let a = e.imagen(tira(3))
+    let b = Textura { imagen: a.imagen, u: .Espejo, v: .Sujeta }
+    let _ = e.material(Material { mapa_base: a, mapa_emision: b })
+    let p = plan_fotos(e, .Automatico)?
+    assert p.lotes.len() == 0 && p.imagenes[1].bordes == 16
+    let fallo = try { let _ = plan_fotos(e, .Vulkan)?; false } catch { motor.gpu.Error { .. } => true }
+    assert fallo
+    let otra = Escena.nueva()
+    for i in 1..11u32 {
+        let t = otra.imagen(tira(i))
+        let _ = otra.material(Material { mapa_base: t })
+    }
+    let q = plan_fotos(otra, .Automatico)?
+    assert q.lotes.len() == 0 && q.imagenes.len() == 11
+    for d in q.imagenes { assert d.color == 0 && d.datos == 0 }
+}
+
+test "un mapa nuevo con otros bordes se detecta antes del envío a la gráfica" {
+    let e = Escena.nueva()
+    let a = e.imagen(tira(4))
+    let _ = e.material(Material { mapa_base: a })
+    let p = plan_fotos(e, .Vulkan)?
+    let b = Textura { imagen: a.imagen, u: .Sujeta }
+    let fallo = try { let _ = dir_mapa(p.imagenes, b, true)?; false } catch { motor.gpu.Error { .. } => true }
+    assert fallo
+}
+
+test "las fotos por encima del mínimo de Vulkan 1.3 siguen entrando por dirección" {
+    let e = Escena.nueva()
+    let a = e.imagen(tira(4097))
+    let _ = e.material(Material { mapa_base: a })
+    let p = plan_fotos(e, .Automatico)?
+    assert p.lotes.len() == 0 && p.imagenes[1].ancho == 4097 && p.imagenes[1].alto == 1
+}
+
+test "después de la capa 255 empieza una vista nueva sin mezclar el índice y la capa" {
+    let e = Escena.nueva()
+    for _ in 0..257 {
+        let a = e.imagen(tira(1))
+        let _ = e.material(Material { mapa_base: a })
+    }
+    let p = plan_fotos(e, .Vulkan)?
+    assert p.lotes.len() == 2 && p.lotes[0].capas == 256 && p.lotes[1].capas == 1
+    assert (p.imagenes[256].color & 65535) == 65280 && (p.imagenes[257].color & 65535) == 1
+}
+
+test "las dos vías rechazan los datos RGBA incompletos antes de preparar la pirámide" {
+    let e = Escena.nueva()
+    let a = e.imagen(image.Image { w: 1, h: 2, pixels: [0, 0, 0, 255] })
+    let _ = e.material(Material { mapa_base: a })
+    for modo in [FiltroImagenes.Automatico, .Directo, .Vulkan] {
+        let fallo = try { let _ = plan_fotos(e, modo)?; false } catch { motor.gpu.Error { .. } => true }
+        assert fallo
+    }
+}
+
+test "el filtro detecta el trazador sin conjunto de imágenes y las instrucciones truncadas" {
+    let b: Vec<u8> = [
+        3, 2, 35, 7, 0, 0, 1, 0, 0, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0
+        71, 0, 4, 0, 7, 0, 0, 0, 33, 0, 0, 0, 0, 0, 0, 0
+        71, 0, 4, 0, 7, 0, 0, 0, 34, 0, 0, 0, 0, 0, 0, 0
+        27, 0, 3, 0, 1, 0, 0, 0, 2, 0, 0, 0
+    ]
+    assert admite_capas(b.view_of())
+    assert !admite_capas(b.view_of()[0..20]) && !admite_capas(b.view_of()[0..60])
+    b[40] = 6
+    assert !admite_capas(b.view_of())
+    b[40] = 7
+    b[22] = 0
+    assert !admite_capas(b.view_of())
+}
+
+test "los texeles originales solo ocupan un nivel y asocian el alfa antes del filtro" {
+    provide { std.tasks.PoolTasks } {
+        let foto = image.Image { w: 3, h: 1, pixels: [253, 127, 65, 128, 200, 190, 180, 0, 255, 0, 1, 255] }
+        let src = nivel_original(foto, false, false)
+        let vk = nivel_original(foto, true, false)
+        let dir = nivel_original(foto, true, true)
+        assert src.len() == 3 && vk.len() == 3 && dir.len() == 7
+        assert src[0] == 0x80417FFD && vk[0] == 0x80203F7E
+        assert vk[1] == 0 && vk[2] == 0xFF0100FF
+        assert dir[0] == 3 && dir[1] == 1 && dir[2] == 0 && dir[3] == 4
+        for i in 0..3 { assert vk[i] == dir[4 + i] }
+        let larga = nivel_original(tira(32769), true, true)
+        assert larga.len() == 32773 && larga[259] == 0xFF00FF00 && larga[32772] == 0
+    }
+}
+
+test "una lectura Blender compartida no crea pirámide ni mezcla sus texeles con los del GLB" {
+    let e = Escena.nueva()
+    let a = e.imagen(tira(17))
+    let b = motor.Textura { imagen: a.imagen, texeles: .Asociados, srgb_despues: true, separa_alfa: true }
+    let n = motor.Textura { imagen: a.imagen, texeles: .Originales }
+    let m = Material { mapa_base: b, mapa_emision: b, mapa_normal: n, mapa_metal_rugosidad: n }
+    let _ = e.material(m)
+    let p = plan_fotos(e, .Vulkan)?
+    assert p.lotes.len() == 1 && p.lotes[0].capas == 2 && p.lotes[0].solo_base
+    assert p.lotes[0].formato == motor.gpu.DATOS_RGB
+    assert p.imagenes[1].color == 0 && p.imagenes[1].datos == 0
+    assert dir_mapa(p.imagenes, b, true)? != dir_mapa(p.imagenes, n, false)?
+    assert !filtro_comun(m, p.imagenes) && ((marcas_lectura(m) >> 17) & 7) == 7
+    assert (funciones_de(m) & TEXELES_ORIGINALES) != 0
+    assert (funciones_de(m) & RELIEVE_BLENDER) != 0
+    let solo_color = Material { mapa_base: b }
+    assert (funciones_de(solo_color) & TEXELES_ORIGINALES) != 0 && (funciones_de(solo_color) & RELIEVE_BLENDER) == 0
+    let generico = Material { mapa_base: a, mapa_normal: a }
+    assert (funciones_de(generico) & RELIEVE_BLENDER) == 0
+    let _ = e.material(generico)
+    let mezcla = plan_fotos(e, .Automatico)?
+    assert mezcla.lotes.len() == 3
+    assert (funciones_de(generico) & TEXELES_ORIGINALES) == 0 && marcas_lectura(generico) == 0
+    assert dir_mapa(mezcla.imagenes, a, false)? != dir_mapa(mezcla.imagenes, n, false)?
+}
+
+test "el relieve del barniz lleva su propio mapa, su fuerza y sus bordes" {
+    let e = Escena.nueva()
+    let a = e.imagen(tira(17))
+    let n = motor.Textura { imagen: a.imagen, texeles: .Originales, v: .Sujeta }
+    let m = Material { barniz: 1.0, mapa_normal_barniz: n, escala_normal_barniz: 0.5 }
+    let _ = e.material(m)
+    assert m.con_texturas() && (funciones_de(m) & RELIEVE_BLENDER) != 0 && (funciones_de(m) & TEXELES_ORIGINALES) != 0
+    let p = plan_fotos(e, .Vulkan)?
+    assert p.lotes.len() == 1 && p.lotes[0].solo_base
+    provide { std.Unsafe, motor.nativo.Win } {
+        let z = motor.nativo.Zona.nueva(128)
+        let mapas = z.ceros(8)
+        escribe_mapas(mut z, m, p.imagenes)?
+        assert z.ceros(8) - mapas == 64
+        for i in 0..4 { assert motor.nativo.lee_u64(mapas + 8 + i * 8) == 0 }
+        assert motor.nativo.lee_u64(mapas + 48) == dir_mapa(p.imagenes, n, false)?
+        assert motor.nativo.lee_f32(mapas + 56) == 0.5 && motor.nativo.lee_u32(mapas + 60) == bordes(n) | 16
+        z.cierra()
+    }
+}
+
+test "un nivel de 16 bits respeta su tamaño y no reserva la pirámide de glTF" {
+    let e = Escena.nueva()
+    let bytes: Vec<u8> = [2,0,0,0, 1,0,0,0, 1,0,0,0, 16,0,0,0, 1,2,3,4,5,6,7,8, 0,1,0,2,0,3,0,4]
+    let i = e.nivel_original(7, bytes.view_of())?
+    assert i == 1 && e.originales[0].datos.len() == 8
+    assert e.originales[0].datos[4] == 0x04030201 && e.originales[0].datos[7] == 0x04000300
+    let m = Material { mapa_base: Textura { imagen: i, texeles: .AltaPrecision } }
+    let _ = e.material(m)
+    let p = plan_fotos(e, .Automatico)?
+    assert p.lotes.len() == 0 && p.imagenes.len() == 2 && lectura_original(m.mapa_base) == 2
+    let mal = e.nivel_original(8, bytes.view_of()[0..28]) catch { _ => 0u32 }
+    assert mal == 0 && e.originales.len() == 1
+}

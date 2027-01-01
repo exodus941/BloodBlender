@@ -72,6 +72,8 @@ pub struct Take {
     pub late: bool = false
     /// Enlarged by AMD's FSR 3, not by this program's own way.
     pub fsr: bool = false
+    /// Nothing moves and nothing is about to: Retina may take its time over each picture.
+    pub calm: bool = false
 }
 
 /// Where the `i`th picture of a run is shifted to, from -0.5 to 0.5: Halton's spread of points.
@@ -102,6 +104,8 @@ priv struct Built { name: str, age: u64, count: u64, blas: bgpu.Blas }
     old: bgpu.Buffer, old_paint: bgpu.Buffer
     /// Smoke and fire in front of each pixel.
     haze: bgpu.Buffer, sheen: bgpu.Buffer
+    /// Retina's light.
+    lent: bgpu.Buffer
 }
 
 /// Buffers that hold the scene.
@@ -123,6 +127,10 @@ pub struct Tracer {
     /// For rehearsals: how many times over the card has to do its work, as if it were that much slower.
     pub slow: u64 = 1
     priv trace: bgpu.ComputePipeline
+    priv borrow: bgpu.ComputePipeline
+    /// Who makes the light, if Retina can, and whether the last picture had its light.
+    pub retina: Vec<Retina> = []
+    pub lent: bool = false
     priv veil: bgpu.ComputePipeline
     /// Smoke and fire: all their cells in one texture, one on top of the other, and what is known of each.
     priv fog: Vec<bgpu.Texture> = []
@@ -133,7 +141,7 @@ pub struct Tracer {
     priv misty: bool = false
     priv airing: bgpu.ComputePipeline
     /// The buffers that `trace` reads, `veil`, and `airing`.
-    priv reads: (Vec<u32>, Vec<u32>, Vec<u32>)
+    priv reads: (Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>)
     priv carry: bgpu.ComputePipeline
     priv blur: bgpu.ComputePipeline
     priv finish: bgpu.ComputePipeline
@@ -149,6 +157,8 @@ pub struct Tracer {
     priv places: Vec<f32> = []
     /// Four numbers for each thing that stay the same however it moves, and its model.
     priv heads: Vec<u32> = []
+    /// Which things Retina is not told of.
+    priv apart: Vec<bool> = []
     priv models: Vec<bgpu.Blas> = []
     priv placed: u64 = 0
     /// Pictures on their way back: which of the two buffers, how many bytes, and whether one is out.
@@ -228,6 +238,12 @@ pub fn most_u64(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
 /// The next picture starts without the light of those before it.
 pub fn Tracer.forget(mut t: Tracer) { t.past = false }
 
+/// Whether Retina will make the light of a picture that can wait for it.
+pub fn Tracer.can_lend(t: Tracer, shot: Shot) -> bool { t.retina.len() > 0 && t.retina[0].trouble == "" && !shot.flat }
+
+/// Ends what runs beside this program.
+pub fn Tracer.rest(mut t: Tracer) needs { Beside } { for r in mut t.retina { r.stop() }; t.retina = [] }
+
 pub fn Tracer.new(d: bgpu.Device) -> Tracer needs { Card, std.Unsafe } {
     // Every loop counts to a fixed limit, so the guard against endless ones is left out.
     let checks = bgpu_types.ShaderRuntimeChecks { force_loop_bounding: false }
@@ -240,8 +256,9 @@ pub fn Tracer.new(d: bgpu.Device) -> Tracer needs { Card, std.Unsafe } {
     let steps: Vec<bgpu.Buffer> = []
     for _ in 0..STEPS { steps.push(d.create_buffer(size: 32, usage: small)) }
     Tracer {
-        reads: (reads_of(TRACE_WGSL, "trace"), reads_of(TRACE_WGSL, "veil"), reads_of(TRACE_WGSL, "airing"))
+        reads: (reads_of(TRACE_WGSL, "trace"), reads_of(TRACE_WGSL, "veil"), reads_of(TRACE_WGSL, "airing"), reads_of(TRACE_WGSL, "borrow"))
         trace: d.create_compute_pipeline(label: "trace", module: trace, entry_point: "trace")
+        borrow: d.create_compute_pipeline(label: "borrow", module: trace, entry_point: "borrow")
         veil: d.create_compute_pipeline(label: "veil", module: trace, entry_point: "veil")
         airing: d.create_compute_pipeline(label: "airing", module: trace, entry_point: "airing")
         carry: d.create_compute_pipeline(label: "carry", module: carry, entry_point: "carry")
@@ -251,7 +268,7 @@ pub fn Tracer.new(d: bgpu.Device) -> Tracer needs { Card, std.Unsafe } {
         frame: d.create_buffer(size: 240, usage: small)
         steps
         ending: d.create_buffer(size: 48, usage: small)
-        carrying: d.create_buffer(size: 32, usage: small)
+        carrying: d.create_buffer(size: 48, usage: small)
         sampler: d.create_sampler(address_mode_u: .Repeat, address_mode_v: .Repeat, mag_filter: .Linear, min_filter: .Linear)
     }
 }
@@ -602,13 +619,18 @@ priv fn Tracer.place(mut t: Tracer, d: bgpu.Device, s: Stage, l: Lighting, mut e
     let objects: Vec<u64> = []
     let instances: Vec<Option<bgpu.TlasInstance>> = []
     let places: Vec<f32> = []
+    let (crowd, apart): (Map<str, u64>, Vec<bool>) = (crowds(s), [])
     for i in 0..s.scene.objects.len() {
         let o = s.scene.objects[i]
         let .Some(m) = s.mesh(o.mesh) else { continue }
         if o.matrix.len() != 12 || m >= t.built.len() || t.built[m].count == 0 { continue }
         for x in [(starts[m] * 3).to_u32(), starts[m].to_u32(), palette.len().to_u32(), if o.materials.len() > 1 { o.step } else { 0u32 }] { things.push(x); heads.push(x) }
         models.push(t.built[m].blas)
-        for x in normal_rows(o.matrix) { things.push(x.to_bits()) }
+        let rows = normal_rows(o.matrix)
+        let out_ = left_out(s, crowd, o)
+        apart.push(out_)
+        if out_ { rows[3] = 1.0 }
+        for x in rows { things.push(x.to_bits()) }
         // A slot past the end of the list would read the next object's materials.
         let last: u32 = 0
         for k in o.materials { last = k; palette.push(k) }
@@ -636,6 +658,7 @@ priv fn Tracer.place(mut t: Tracer, d: bgpu.Device, s: Stage, l: Lighting, mut e
     }]
     t.places = move places
     t.heads = move heads
+    t.apart = move apart
     t.models = move models
     if t.backs.len() == 0 || t.backs_room < instances.len() {
         for old in t.backs { d.destroy(old) }
@@ -660,7 +683,9 @@ priv fn Tracer.shift_things(mut t: Tracer, d: bgpu.Device, s: Stage, l: Lighting
         let o = t.parts[0].objects[i]
         for k in 0..3u64 { things.push_u32_le(t.heads[i * 4 + k]) }
         things.push_u32_le(if s.scene.objects[o].materials.len() > 1 { s.scene.objects[o].step } else { 0u32 })
-        for x in normal_rows(s.scene.objects[o].matrix) { things.push_u32_le(x.to_bits()) }
+        let rows = normal_rows(s.scene.objects[o].matrix)
+        if t.apart[i] { rows[3] = 1.0 }
+        for x in rows { things.push_u32_le(x.to_bits()) }
         let at: [f32; 12] = [0.0; 12]
         for k in 0..12u64 {
             at[k] = s.scene.objects[o].matrix[k]
@@ -796,6 +821,7 @@ priv fn Tracer.tie(mut t: Tracer, d: bgpu.Device) needs { Card } {
         .{ binding: 23, resource: q.sheen.as_entire_binding() },
         .{ binding: 25, resource: t.mists[1].as_entire_binding() },
         .{ binding: 26, resource: t.spots[0].as_entire_binding() },
+        .{ binding: 27, resource: q.lent.as_entire_binding() },
     ]
     groups.push(d.create_bind_group(layout: d.get_bind_group_layout(t.trace, 0u32), entries: those(all_, t.reads.0)))
     groups.push(d.create_bind_group(layout: d.get_bind_group_layout(t.carry, 0u32), entries: [
@@ -836,11 +862,12 @@ priv fn Tracer.tie(mut t: Tracer, d: bgpu.Device) needs { Card } {
     ]))
     groups.push(d.create_bind_group(layout: d.get_bind_group_layout(t.veil, 0u32), entries: those(all_, t.reads.1)))
     groups.push(d.create_bind_group(layout: d.get_bind_group_layout(t.airing, 0u32), entries: those(all_, t.reads.2)))
+    groups.push(d.create_bind_group(layout: d.get_bind_group_layout(t.borrow, 0u32), entries: those(all_, t.reads.3)))
     t.groups = move groups
 }
 
 priv fn Tracer.lay_sheets(mut t: Tracer, d: bgpu.Device, wide: u64, high: u64, out_wide: u64, out_high: u64) needs { Card } {
-    for q in t.sheets { for b in [q.total, q.guide, q.paint, q.one, q.two, q.out, q.back, q.other, q.track, q.soft, q.shown, q.last, q.mixed, q.mixed_paint, q.kept, q.kept_paint, q.kept_guide, q.old, q.old_paint, q.haze, q.sheen] { d.destroy(b) } }
+    for q in t.sheets { for b in [q.total, q.guide, q.paint, q.one, q.two, q.out, q.back, q.other, q.track, q.soft, q.shown, q.last, q.mixed, q.mixed_paint, q.kept, q.kept_paint, q.kept_guide, q.old, q.old_paint, q.haze, q.sheen, q.lent] { d.destroy(b) } }
     let n = wide * high
     let m = out_wide * out_high
     t.sheets = [Sheets {
@@ -849,7 +876,7 @@ priv fn Tracer.lay_sheets(mut t: Tracer, d: bgpu.Device, wide: u64, high: u64, o
         one: storage(d, "one", n * PER_PIXEL), two: storage(d, "two", n * PER_PIXEL), out: storage(d, "out", m * 8)
         track: storage(d, "track", n * PER_PIXEL), soft: storage(d, "soft", n * PER_PIXEL), shown: storage(d, "shown", m * PER_PIXEL), last: storage(d, "last", m * PER_PIXEL), mixed: storage(d, "mixed", n * PER_PIXEL), mixed_paint: storage(d, "mixed paint", n * PER_PIXEL)
         kept: storage(d, "kept", n * PER_PIXEL), kept_paint: storage(d, "kept paint", n * PER_PIXEL), kept_guide: storage(d, "kept guide", n * PER_PIXEL)
-        old: storage(d, "old", n * PER_PIXEL), old_paint: storage(d, "old paint", n * PER_PIXEL), haze: storage(d, "haze", n * PER_PIXEL), sheen: storage(d, "sheen", n * PER_PIXEL)
+        old: storage(d, "old", n * PER_PIXEL), old_paint: storage(d, "old paint", n * PER_PIXEL), haze: storage(d, "haze", n * PER_PIXEL), sheen: storage(d, "sheen", n * PER_PIXEL), lent: storage(d, "lent", (wide + MARGIN * 2) * (high + MARGIN * 2) * 12)
         back: d.create_buffer(label: "back", size: m * 8, usage: bgpu_types.BufferUsages.COPY_DST | bgpu_types.BufferUsages.MAP_READ)
         other: d.create_buffer(label: "other", size: m * 8, usage: bgpu_types.BufferUsages.COPY_DST | bgpu_types.BufferUsages.MAP_READ)
     }]
@@ -882,7 +909,7 @@ pub fn Tracer.lit_by(t: Tracer, l: Lighting) -> bool { t.light == l }
 
 /// Adds samples and returns the picture so far: 4 bytes a pixel with blue first, or 8 with red first if it is
 /// deep. Nothing comes back from a take that is not to be read.
-pub fn Tracer.draw(mut t: Tracer, d: bgpu.Device, s: Stage, shot: Shot, light: Lighting, look: Finish, take: Take) -> Vec<u8> needs { Card } fails { bgpu.Error } {
+pub fn Tracer.draw(mut t: Tracer, d: bgpu.Device, s: Stage, shot: Shot, light: Lighting, look: Finish, take: Take) -> Vec<u8> needs { Card, Beside } fails { bgpu.Error } {
     let (wide, high, each) = (take.wide, take.high, take.each)
     let tie = false
     // Nothing may be on its way into buffers that are about to change or be read at once.
@@ -951,6 +978,17 @@ pub fn Tracer.draw(mut t: Tracer, d: bgpu.Device, s: Stage, shot: Shot, light: L
     let amd = take.fsr && !shot.flat && larger && wide >= FSR_LEAST && high >= FSR_LEAST && t.fsr.len() > 0 && t.fsr[0].ready()
     let round = if amd { fsr_shifts(wide, take.out_wide) } else { 32 }
     let shift: [f32; 2] = if larger { [spread(t.turn % round, 2), spread(t.turn % round, 3)] } else { [0.0, 0.0] }
+    // The sky: Blender's world, or a soft grey room.
+    let w = s.scene.world
+    let k = w.strength * light.sky
+    let sky: [f32; 4] = if light.studio { [0.42 * light.sky, 0.45 * light.sky, 0.5 * light.sky, -1.0] } else if w.hdr && s.picture(w.image) is .Some(_) {
+        [k, k, k, 1.0]
+    } else { [colour(w.color, 0) * k, colour(w.color, 1) * k, colour(w.color, 2) * k, -1.0] }
+    let ground: [f32; 3] = if light.studio { [0.12 * light.sky, 0.115 * light.sky, 0.11 * light.sky] } else { [sky[0], sky[1], sky[2]] }
+    // Retina makes the light where it can. What either of them lit is no past for the other.
+    let lent = t.retina.len() > 0 && t.retina[0].shine(s, shot, light, sky, ground, shift, wide, high, each, t.turn, take.calm && !changed, take.alone)
+    if lent { d.write_buffer(t.sheets[0].lent, 0, t.retina[0].lit_bytes()) }
+    if lent != t.lent { t.past = false; t.lent = lent; fresh = true }
     if fresh {
         t.samples = 0
         if t.were.len() != t.places.len() { t.past = false }
@@ -965,18 +1003,11 @@ pub fn Tracer.draw(mut t: Tracer, d: bgpu.Device, s: Stage, shot: Shot, light: L
     let carried = fresh && t.past
     let sit = carried && !changed
     if fresh { t.steadied = carried }
-    d.write_buffer(t.carrying, 0, bgpu.bytes_of([wide.to_f32(), high.to_f32(), if fresh { 1.0f32 } else { 0.0f32 }, if sit { 4096.0f32 } else if carried { CARRIED } else { 0.0f32 }, t.shift[0], t.shift[1], if sit { 1.0f32 } else { 0.0f32 }, if larger { 1.0f32 } else { 0.0f32 }]))
+    d.write_buffer(t.carrying, 0, bgpu.bytes_of([wide.to_f32(), high.to_f32(), if fresh { 1.0f32 } else { 0.0f32 }, if sit { 4096.0f32 } else if carried { CARRIED } else { 0.0f32 }, t.shift[0], t.shift[1], if sit { 1.0f32 } else { 0.0f32 }, if larger { 1.0f32 } else { 0.0f32 }, if lent { 1.0f32 } else { 0.0f32 }, 0.0f32, 0.0, 0.0]))
     t.shift = shift
     t.shot = shot
     t.past = true
 
-    // The sky: Blender's world, or a soft grey room.
-    let w = s.scene.world
-    let k = w.strength * light.sky
-    let sky: [f32; 4] = if light.studio { [0.42 * light.sky, 0.45 * light.sky, 0.5 * light.sky, -1.0] } else if w.hdr && s.picture(w.image) is .Some(_) {
-        [k, k, k, 1.0]
-    } else { [colour(w.color, 0) * k, colour(w.color, 1) * k, colour(w.color, 2) * k, -1.0] }
-    let ground: [f32; 3] = if light.studio { [0.12 * light.sky, 0.115 * light.sky, 0.11 * light.sky] } else { [sky[0], sky[1], sky[2]] }
     let numbers: Vec<f32> = [
         shot.eye[0], shot.eye[1], shot.eye[2], shot.lens,
         shot.right[0], shot.right[1], shot.right[2], shot.focus,
@@ -985,7 +1016,7 @@ pub fn Tracer.draw(mut t: Tracer, d: bgpu.Device, s: Stage, shot: Shot, light: L
         wide.to_f32(), high.to_f32(), (t.turn % 65536).to_f32(), t.samples.to_f32(),
         light.bounces.to_f32(), each.to_f32(), t.parts[0].light_count.to_f32(), if carried && t.misty && was == shot { 1.0f32 } else { 0.0f32 },
         sky[0], sky[1], sky[2], sky[3],
-        ground[0], ground[1], ground[2], 0.0f32,
+        ground[0], ground[1], ground[2], if !lent { 0.0f32 } else if take.alone { 1.0 } else { 2.0 },
         colour(w.seen, 0), colour(w.seen, 1), colour(w.seen, 2), if w.seen.len() == 3 && !light.studio { 1.0f32 } else { 0.0f32 },
         was.eye[0], was.eye[1], was.eye[2], if carried { 1.0f32 } else { 0.0f32 },
         was.right[0], was.right[1], was.right[2], was.cx,
@@ -997,7 +1028,7 @@ pub fn Tracer.draw(mut t: Tracer, d: bgpu.Device, s: Stage, shot: Shot, light: L
     d.write_buffer(t.frame, 0, bgpu.bytes_of(numbers))
     t.samples += each
     t.turn += 1
-    let strength: f32 = if look.smooth && t.samples < 8192 { 2.6 } else { 0.0 }
+    let strength: f32 = if look.smooth && t.samples < 8192 && !lent { 2.6 } else { 0.0 }
     for i in 0..STEPS {
         let reach = (1u64 << i).to_f32()
         d.write_buffer(t.steps[i], 0, bgpu.bytes_of([wide.to_f32(), high.to_f32(), reach, strength, if i == 0 { 1.0f32 } else { 0.0f32 }, 0.0f32, 0.0f32, 0.0f32]))
@@ -1027,8 +1058,8 @@ pub fn Tracer.draw(mut t: Tracer, d: bgpu.Device, s: Stage, shot: Shot, light: L
         pass.set_bind_group(0, t.groups[0])
         pass.dispatch_workgroups(x, y)
     }
-    pass.set_pipeline(t.trace)
-    pass.set_bind_group(0, t.groups[0])
+    pass.set_pipeline(if lent { t.borrow } else { t.trace })
+    pass.set_bind_group(0, t.groups[if lent { 5 + STEPS } else { 0 }])
     pass.dispatch_workgroups(x, y)
     pass.set_pipeline(t.carry)
     pass.set_bind_group(0, t.groups[1])

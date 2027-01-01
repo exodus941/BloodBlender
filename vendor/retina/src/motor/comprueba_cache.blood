@@ -1,0 +1,191 @@
+// Una habitación cerrada que solo recibe luz por una ventana, con una pared roja. Comprueba que la caché de luz (cache.glsl) da
+// casi la misma imagen media que seguir todos los rebotes, siempre los mismos números y menos ruido con las mismas muestras.
+// La imagen tampoco cambia si se baja la luz lo mismo que se sube la exposición.
+// Aparte, llena la tabla a propósito hasta tres cuartos y comprueba que nadie se queda sin sitio según el orden en que lleguen.
+namespace motor.comprueba_cache
+
+priv fn v3(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+
+priv const ANGULO: f32 = 57.0
+priv const REPETICIONES: u32 = 24
+
+priv fn habitacion(fov: f32) -> motor.Escena {
+    let e = motor.Escena.nueva()
+    e.cielo = motor.Cielo {
+        sol: v3(0.3, 0.8, 0.2).normalize_or_zero()
+        luz_sol: v3(0.0, 0.0, 0.0)
+        cenit: v3(6.0, 7.0, 9.0)
+        horizonte: v3(8.0, 8.0, 8.0)
+        suelo: v3(1.0, 0.9, 0.8)
+    }
+    e.camara = motor.Camara { ojo: v3(1.6, 1.4, 1.7), mira: v3(-0.6, 0.8, -0.6), fov }
+    let pared = e.material(motor.Material { base: v3(0.7, 0.65, 0.6), rugosidad: 0.9 })
+    let roja = e.material(motor.Material { base: v3(0.7, 0.05, 0.03), rugosidad: 0.9 })
+    let metal = e.material(motor.Material { base: v3(0.9, 0.8, 0.6), rugosidad: 0.25, metal: 1.0 })
+    // Cuatro por tres por cuatro metros, con las paredes gruesas para que no se cuele la luz
+    let trozos = [
+        (v3(4.4, 0.2, 4.4), v3(0.0, -0.1, 0.0)), (v3(4.4, 0.2, 4.4), v3(0.0, 3.1, 0.0)),
+        (v3(4.4, 3.4, 0.2), v3(0.0, 1.5, -2.1)), (v3(4.4, 3.4, 0.2), v3(0.0, 1.5, 2.1)),
+        (v3(0.2, 3.4, 4.4), v3(2.1, 1.5, 0.0)),
+        // la pared de la ventana: abajo, arriba y a los lados del hueco
+        (v3(0.2, 1.1, 4.4), v3(-2.1, 0.45, 0.0)), (v3(0.2, 1.1, 4.4), v3(-2.1, 2.65, 0.0)),
+        (v3(0.2, 1.2, 1.8), v3(-2.1, 1.55, -1.3)), (v3(0.2, 1.2, 1.8), v3(-2.1, 1.55, 1.3)),
+    ]
+    for i in 0..trozos.len() {
+        let (lados, sitio) = trozos[i]
+        let m = e.malla(motor.formas.caja(lados, 0.0, 1))
+        let _ = e.objeto(m, if i == 2 { roja } else { pared }, math.Transform.from_translation(sitio))
+    }
+    let bola = e.malla(motor.formas.esfera(24, 48))
+    let _ = e.objeto(bola, metal, math.Transform.from_translation(v3(-0.4, 0.45, -0.7)).mul(math.Transform.from_scale(v3(0.45, 0.45, 0.45))))
+    e
+}
+
+struct Foto { pixeles: Vec<f32>, media: f64 }
+
+priv fn hace(cache: u32, muestras: u32, semilla: u32, camino: motor.gpu.Camino, exposicion: f32 = 0.0, resplandor: bool = true) -> Foto
+needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, motor.gpu.Error } {
+    let e = habitacion(ANGULO)
+    e.revelado.exposicion = exposicion
+    if !resplandor { e.revelado.resplandor = 0.0 }
+    let baja = std.f32.pow(2.0, -exposicion)
+    e.cielo.cenit = e.cielo.cenit.scale(baja)
+    e.cielo.horizonte = e.cielo.horizonte.scale(baja)
+    e.cielo.suelo = e.cielo.suelo.scale(baja)
+    // Los mismos rebotes que alcanza la caché, que en cada instante suma uno más
+    let aj = motor.Ajustes { camino, ancho: 320, alto: 176, trozos: 16, muestras, rebotes: 12, obturador: 0.0, limpiar: false, validar: true, semilla, cache, tope: 1.0e30 }
+    let r = motor.Render.nuevo(aj, e, motor.Shaders.lee("shaders")?)?
+    defer r.cierra()
+    let ms = r.fotograma(mut e, 0, { _, mut _x => () })?
+    std.sys.Stdio.eprintln("${r.g.camino.nombre()} caché $cache $muestras muestras: ${ms.trazado} ms")
+    let p: Vec<f32> = Vec.with_capacity(r.imagen.len() * 3 / 4)
+    let suma: f64 = 0.0
+    for i in 0..r.imagen.len() {
+        if (i & 3) == 3 { continue }
+        p.push(r.imagen[i].to_f32())
+        suma += r.imagen[i].to_f64()
+    }
+    let n = p.len().to_f64()
+    Foto { pixeles: move p, media: suma / n }
+}
+
+priv fn distancia(a: Foto, b: Foto) -> f64 {
+    let s: f64 = 0.0
+    for i in 0..a.pixeles.len() {
+        let d = (a.pixeles[i] - b.pixeles[i]).to_f64()
+        s += d * d
+    }
+    (s / a.pixeles.len().to_f64()).sqrt()
+}
+
+priv fn prueba(camino: motor.gpu.Camino, nombre: str) -> u8
+needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError, motor.gpu.Error } {
+    let mal: u8 = 0
+    let sin = hace(0, 192, 0, camino)?
+    let con = hace(16, 192, 5, camino)?
+    let dif = con.media - sin.media
+    let lejos = distancia(sin, con)
+    let bien = dif.abs() < 1.0 && lejos < 6.0
+    if !bien { mal += 1 }
+    std.sys.Stdio.write_out("${if bien { "bien" } else { "MAL" }} $nombre media ${sin.media} con caché ${con.media}; se separan $lejos\n")?
+    // Dos semillas de la misma toma: lo que se diferencian es el ruido
+    let ruido_sin = distancia(hace(0, 2, 1, camino)?, hace(0, 2, 2, camino)?)
+    let a = hace(16, 2, 1, camino)?
+    let ruido_con = distancia(a, hace(16, 2, 2, camino)?)
+    let baja = ruido_con < ruido_sin * 0.85
+    if !baja { mal += 1 }
+    std.sys.Stdio.write_out("${if baja { "bien" } else { "MAL" }} $nombre ruido $ruido_sin con caché $ruido_con\n")?
+    let igual = distancia(a, hace(16, 2, 1, camino)?) == 0.0
+    if !igual { mal += 1 }
+    std.sys.Stdio.write_out("${if igual { "bien" } else { "MAL" }} $nombre repite bit a bit\n")?
+    mal
+}
+
+/// Con la mitad de luz y un paso más de exposición sale la misma imagen, y la caché tiene que añadir el mismo ruido. Contaba la luz
+/// en partes de un blanco mal sacado de la exposición, y con 0 o menos redondeaba a lo bruto. Con 12 pasos el blanco ya no la sigue:
+/// se redondea un poco más, pero no se pierde luz. Va sin resplandor, que recorta la luz antes de la exposición, y no baja
+/// de -14 pasos, donde ya la recorta el resto del revelado.
+priv fn prueba_exposicion(camino: motor.gpu.Camino, nombre: str) -> u8
+needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError, motor.gpu.Error } {
+    let mal: u8 = 0
+    let ruido: f64 = 0.0
+    let media: f64 = 0.0
+    let lista = [3.0f32, 0.0, -2.0, 6.0, 12.0, -14.0]
+    for i in 0..lista.len() {
+        let pasos = lista[i]
+        let a = hace(16, 2, 1, camino, pasos, false)?
+        let r = distancia(a, hace(16, 2, 2, camino, pasos, false)?)
+        if i == 0 {
+            ruido = r
+            media = a.media
+        }
+        let bien = (r / ruido - 1.0).abs() < 0.02 && (a.media - media).abs() < 0.2
+        if !bien { mal += 1 }
+        std.sys.Stdio.write_out("${if bien { "bien" } else { "MAL" }} $nombre con $pasos pasos de exposición: media ${a.media}, ruido $r\n")?
+    }
+    mal
+}
+
+struct Tabla { sitios: u64, casillas: u64, huella: u64 }
+
+/// Resume la caché sin mirar en qué casilla ha caído cada sitio: eso sí cambia de una vez a otra, según quién llegue antes.
+priv fn resume(t: Vec<u8>) -> Tabla {
+    let n = t.len() / 36
+    let sitios: u64 = 0
+    let huella: u64 = 0
+    for i in 0..n {
+        let clave = std.bytes.load_u32_le(t, 4 * i)
+        if clave == 0 { continue }
+        sitios += 1
+        let h = clave.to_u64()
+        for k in 0..4u64 {
+            // Lo que se lee y lo apuntado en el último instante, que ya no pasa a la tabla de lectura
+            for donde in [20 * n + 16 * i + 4 * k, 4 * n + 16 * i + 4 * k] {
+                h = std.u64.wrapping_mul(h ^ std.bytes.load_u32_le(t, donde).to_u64(), 0x9E37_79B9_7F4A_7C15u64)
+                h = h ^ (h >> 29)
+            }
+        }
+        huella = std.u64.wrapping_add(huella, h)
+    }
+    Tabla { sitios, casillas: n, huella }
+}
+
+/// Con un ángulo de 1 grado, el lado de cada sitio es diminuto y salen cientos de miles. Hasta el 85 % ocupado, todos tienen que
+/// encontrar casilla y la tabla ha de salir igual siempre. Por encima del 90 % ya no se promete: con ocho tramos de búsqueda aún
+/// puede quedarse alguien fuera, y quién depende de qué rayo llegue antes. Por eso también se comprueba cuánto se llena.
+priv fn prueba_llena(camino: motor.gpu.Camino, nombre: str) -> u8
+needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError, motor.gpu.Error } {
+    let e = habitacion(1.0)
+    let aj = motor.Ajustes { camino, ancho: 320, alto: 176, trozos: 16, muestras: 3, rebotes: 5, obturador: 0.0, limpiar: false, validar: true, semilla: 1, semilla_fija: true, tope: 1.0e30 }
+    let r = motor.Render.nuevo(aj, e, motor.Shaders.lee("shaders")?)?
+    defer r.cierra()
+    let primera = Tabla { sitios: 0, casillas: 1, huella: 0 }
+    let otras: u32 = 0
+    for i in 0..REPETICIONES {
+        let _ = r.fotograma(mut e, 0, { _, mut _x => () })?
+        let t = resume(r.vuelca_cache()?)
+        if i == 0 { primera = t } else if t.huella != primera.huella || t.sitios != primera.sitios { otras += 1 }
+    }
+    let parte = primera.sitios * 100 / primera.casillas
+    let bien = otras == 0 && parte >= 60 && parte <= 85
+    std.sys.Stdio.write_out("${if bien { "bien" } else { "MAL" }} $nombre con la tabla al $parte %: ${primera.sitios} sitios, distintas $otras de ${REPETICIONES - 1}\n")?
+    if bien { 0 } else { 1 }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    provide { std.Unsafe, std.tasks.PoolTasks } {
+        provide { motor.nativo.Win, motor.nativo.Llama } {
+            try {
+                prueba(.Automatico, "automatico")? + prueba(.Calculo, "calculo")?
+                    + prueba_llena(.Automatico, "automatico")? + prueba_llena(.Calculo, "calculo")?
+                    + prueba_exposicion(.Automatico, "automatico")? + prueba_exposicion(.Calculo, "calculo")?
+            } catch {
+                motor.gpu.Error { donde, codigo } => {
+                    std.sys.Stdio.eprintln("$donde ($codigo)")
+                    99
+                }
+                _ => ?
+            }
+        }
+    }
+}

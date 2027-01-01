@@ -1,0 +1,16 @@
+#version 460
+// Al acabar cada instante, lo apuntado en la caché de luz pasa a lo que se puede leer (cache.glsl).
+#extension GL_GOOGLE_include_directive : require
+#include "comun.glsl"
+#include "cache.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P { uint64_t tabla; uint casillas; } pc;
+
+void main() {
+  // Casi todas están vacías. Mirar antes la clave, que va aparte, ahorra leer cuatro veces más memoria
+  uint i = gl_GlobalInvocationID.x; if (CacheClaves(pc.tabla).d[i] == 0u) return;
+  CacheSumas s = sumas_cache(pc.tabla, pc.casillas); CacheLuces l = luces_cache(pc.tabla, pc.casillas);
+  i *= 4u; uint n = s.d[i + 3u]; if (n == 0u) return;
+  for (uint k = 0u; k < 3u; k++) { l.d[i + k] += float(s.d[i + k]); s.d[i + k] = 0u; }
+  l.d[i + 3u] += float(n); s.d[i + 3u] = 0u;
+}

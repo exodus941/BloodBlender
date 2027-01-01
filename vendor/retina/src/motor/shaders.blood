@@ -1,0 +1,454 @@
+// Carga y especialización de los programas que necesita cada escena.
+namespace motor
+
+/// Los programas de la gráfica ya compilados (`shaders.ps1`).
+pub struct Shaders {
+    luces_blender: bool = false
+    trazador: Vec<u8>
+    rayos: Vec<u8> = []
+    ser: Vec<u8> = []
+    piel: Vec<u8>
+    revelado: Vec<u8>
+    movimiento: Vec<u8>
+    estabiliza: Vec<u8>
+    reparte: Vec<u8> = []
+    ruleta: Vec<u8> = []
+    guia: Vec<u8> = []
+    cache: Vec<u8> = []
+    fotones: Vec<u8> = []
+    /// Solo hace falta para Render.primero.
+    primero: Vec<u8> = []
+}
+
+pub fn Shaders.lee(carpeta: str) -> Shaders needs { std.sys.Fs } fails { std.sys.IoError } {
+    Shaders.lee_para(carpeta, false)?
+}
+
+/// Con `luces`, lee los programas que entienden las luces de Blender. `Escena.luces_blender` dice si la escena los necesita: en las
+/// demás, los de siempre dan la misma imagen.
+pub fn Shaders.lee_para(carpeta: str, luces: bool) -> Shaders needs { std.sys.Fs } fails { std.sys.IoError } {
+    let s = if luces { "_luces" } else { "" }
+    Shaders {
+        luces_blender: luces
+        trazador: std.sys.Fs.read("$carpeta/trazador${s}.spv")?
+        // Un paquete de cálculo no necesita los generadores de rayos.
+        // Si falta el elegido, programas_para falla con el nombre del archivo.
+        rayos: std.sys.Fs.read("$carpeta/trazador_rayos${s}.spv") ?? []
+        ser: std.sys.Fs.read("$carpeta/trazador_ser${s}.spv") ?? []
+        piel: std.sys.Fs.read("$carpeta/piel.spv")?
+        revelado: std.sys.Fs.read("$carpeta/revelado.spv")?
+        movimiento: std.sys.Fs.read("$carpeta/movimiento${s}.spv")?
+        estabiliza: std.sys.Fs.read("$carpeta/estabiliza.spv")?
+        reparte: std.sys.Fs.read("$carpeta/reparte.spv") ?? []
+        ruleta: std.sys.Fs.read("$carpeta/ruleta.spv") ?? []
+        guia: std.sys.Fs.read("$carpeta/guia.spv") ?? []
+        cache: std.sys.Fs.read("$carpeta/cache.spv") ?? []
+        primero: std.sys.Fs.read("$carpeta/primero.spv") ?? []
+        fotones: std.sys.Fs.read("$carpeta/fotones${s}.spv") ?? []
+    }
+}
+
+// Comprueba OpEntryPoint y la instrucción de reordenación. Copiar un SPIR-V
+// distinto con el nombre correcto falsearía los tiempos y la clave del crudo.
+priv fn corresponde(b: [u8], camino: motor.gpu.Camino) -> bool {
+    if b.len() < 20 || b.len() % 4 != 0 || palabra_le(b, 0) != 0x07230203 { return false }
+    let i: u64 = 20
+    let entrada = false
+    let ser = false
+    while i < b.len() {
+        let op = palabra_le(b, i)
+        let tam = (op >> 16).to_u64() * 4
+        if tam == 0 || tam > b.len() - i { return false }
+        let codigo = op & 65535
+        if codigo == 15 && tam >= 16 {  // OpEntryPoint, GLCompute o RayGenerationKHR
+            entrada = palabra_le(b, i + 4) == (if camino == .Calculo { 5u32 } else { 5313u32 })
+        }
+        if codigo == 5314 { ser = true }  // OpReorderThreadWithHintEXT
+        i += tam
+    }
+    entrada && ser == (camino == .Ser)
+}
+
+// Reconoce un campo del bloque de envío sin depender de los nombres que quite el compilador.
+// Solo cuentan los Offset del tipo al que apunta PushConstant, no los de otras estructuras.
+priv fn campo_de_envio(b: [u8], campo: u32, byte: u32) -> bool {
+    if !corresponde(b, .Calculo) { return false } // comprueba también el tamaño de cada instrucción
+    let i: u64 = 20
+    let bloque: u32 = 0
+    while i < b.len() {
+        let op = palabra_le(b, i)
+        if op == 0x0004_0020 && palabra_le(b, i + 8) == 9 { // OpTypePointer PushConstant
+            bloque = palabra_le(b, i + 12)
+            break
+        }
+        i += (op >> 16).to_u64() * 4
+    }
+    if bloque == 0 { return false }
+    let limite = i
+    i = 20
+    while i < limite {
+        let op = palabra_le(b, i)
+        if op == 0x0005_0048 && palabra_le(b, i + 4) == bloque && palabra_le(b, i + 8) == campo &&
+                palabra_le(b, i + 12) == 35 && palabra_le(b, i + 16) == byte { return true } // OpMemberDecorate Offset
+        i += (op >> 16).to_u64() * 4
+    }
+    false
+}
+
+// Piel antigua necesita los pesos repetidos por vértice. Exige las dos señales
+// de la nueva antes de mandar una sola copia por anillo, incluso con SPIR-V sin nombres.
+priv fn admite_puntos_tubo(b: [u8]) -> bool {
+    if !campo_de_envio(b, 9, 60) { return false }
+    let i: u64 = 20
+    let constante: u32 = 0
+    let entero: u32 = 0
+    let anillo = false
+    while i < b.len() {
+        let op = palabra_le(b, i)
+        let codigo = op & 65535
+        let n = op >> 16
+        if codigo == 54 { return anillo } // OpFunction, ya pasaron las declaraciones
+        if codigo == 71 && n == 4 && palabra_le(b, i + 8) == 1 && palabra_le(b, i + 12) == 0 {
+            constante = palabra_le(b, i + 4) // OpDecorate SpecId 0
+        }
+        if codigo == 21 && n == 4 && palabra_le(b, i + 8) == 32 && palabra_le(b, i + 12) == 0 {
+            entero = palabra_le(b, i + 4) // OpTypeInt 32 sin signo
+        }
+        if codigo == 50 && n == 4 && constante != 0 && entero != 0 && palabra_le(b, i + 4) == entero && palabra_le(b, i + 8) == constante {
+            anillo = palabra_le(b, i + 12) == 1 // OpSpecConstant uint VERTS_TUBO = 1
+        }
+        i += n.to_u64() * 4
+    }
+    false
+}
+
+// Solo se guarda el trazador efectivo para adaptar la escena o calcular su clave.
+priv fn programas_para(spv: Shaders, camino: motor.gpu.Camino, archivar: bool) -> Shaders fails { motor.gpu.Error } {
+    let s = if spv.luces_blender { "_luces" } else { "" }
+    let (archivo, codigo) = match camino {
+        .Calculo => ("trazador${s}.spv", spv.trazador.clone())
+        .Rayos => ("trazador_rayos${s}.spv", spv.rayos.clone())
+        .Ser => ("trazador_ser${s}.spv", spv.ser.clone())
+        .Automatico => { fail motor.gpu.Error { donde: "no se eligió el trazador al abrir la gráfica", codigo: 0 } }
+    }
+    if codigo.len() == 0 {
+        fail motor.gpu.Error { donde: "no se ha podido leer $archivo para ${camino.nombre()}. Recompila con ./shaders.ps1", codigo: 0 }
+    }
+    if !corresponde(codigo.view_of(), camino) {
+        fail motor.gpu.Error { donde: "$archivo no corresponde al camino ${camino.nombre()}. Recompila con ./shaders.ps1", codigo: 0 }
+    }
+    Shaders { luces_blender: spv.luces_blender, trazador: move codigo, movimiento: spv.movimiento.clone()
+        piel: if archivar { spv.piel.clone() } else { [] }, revelado: [], estabiliza: spv.estabiliza.clone(), primero: spv.primero.clone() }
+}
+
+// En CPU se reúnen los 64 bits. Al crear cada tubería pasan a las dos
+// palabras de geometria.glsl, dejando la constante 1 libre para cada programa.
+priv fn opciones_1(bits: u64) -> u32 { (bits & 0xFFFF_FFFF).to_u32() }
+priv fn opciones_2(bits: u64) -> u32 { (bits >> 32).to_u32() }
+
+priv const IMAGENES: u64 = 1
+priv const ALFA: u64 = 2
+priv const SIN_SOMBRA: u64 = 4
+priv const HUMO: u64 = 8
+priv const SUELO: u64 = 16
+priv const TELA: u64 = 32
+priv const PELO: u64 = 64
+priv const TUBOS: u64 = 128
+priv const CAJAS: u64 = 256
+priv const CORNEA_MIXTA: u64 = 512
+priv const IMAGENES_VK: u64 = 1024
+priv const PATRONES_BASE: u64 = 2048
+priv const FINO_LLAMA: u64 = 4096
+priv const EMISION_MAPA: u64 = 8192
+priv const FAROLES: u64 = 65536
+priv const GRANOS: u64 = 131072
+/// Pelo más fino que un píxel: se enciende con `detalle` 2 o más. Sin ello, el programa es el de siempre y no cuesta nada.
+priv const PELO_FINO: u64 = 262144
+priv const LAMPARAS: u64 = 524288
+priv const EXACTO: u64 = 1048576
+priv const FILTRO_PIXEL: u64 = 16777216
+priv const NORMALES_PLANAS: u64 = 536870912
+priv const TEXELES_ORIGINALES: u64 = 1073741824
+priv const RELIEVE_BLENDER: u64 = 16384
+
+/// La foto del cielo tiene partes que destacan (cielo.blood). Lo decide la carga, no la escena.
+priv const BUSCA_CIELO: u64 = 4194304
+
+/// El primer rebote aprende de dónde viene la luz (guia.glsl). También lo decide la carga.
+priv const GUIA: u64 = 33554432
+
+/// Los rebotes leen la luz que ya han encontrado otros en el mismo sitio (cache.glsl). Lo decide la carga.
+priv const CACHE: u64 = 67108864
+
+/// En modo exacto no hay caché, y el mismo bit pide apuntar la muestra más fuerte de cada píxel (puntos.glsl). Lo decide la carga.
+priv const PUNTOS: u64 = CACHE
+
+/// La ruleta solo necesita recoger medidas si se ha pedido y puede aprender.
+priv const RULETA: u64 = 134217728
+
+/// Caminos desde una fuente a una superficie mate a través de cristal macizo.
+priv const FOTONES: u64 = 268435456
+
+/// Láminas que dejan pasar luz difusa.
+priv const HOJA: u64 = 8388608
+
+/// Cámara continua dentro del obturador.
+priv const MOV_CAM: u64 = 2097152
+
+/// Algún material lleva barniz.
+priv const BARNIZ: u64 = 32768
+
+/// Algún material deja entrar la luz (`translucido`).
+priv const DENTRO: u64 = 2147483648
+
+/// Algún metal puede pasar de 0,55 de rugosidad: parte de su reflejo se sortea por coseno. Es de la segunda palabra, que tiene
+/// reservados los dos primeros bits.
+priv const METAL_RUGOSO: u64 = 4u64 << 32
+/// Solo los renders que piden esta opción compilan el rayo adicional.
+priv const NORMAL_CENTRAL: u64 = 8u64 << 32
+// Con materiales lisos y opacos, el trazador puede cerrar el camino
+// al muestrear el emisor o seguir un último reflejo de la microcara.
+priv const SOLO_MATE: u64 = 16u64 << 32
+priv const DIELECTRICOS_LISOS: u64 = 32u64 << 32
+
+priv fn clase_lisa(m: Material) -> u64 {
+    if m.metal != 0.0 || m.cristal != 0.0 || m.patron != .Liso || m.cara_emisora != .Ambas ||
+       (m.pelo is .Some(_)) || funciones_de(m) != 0 { return 0 }
+    if m.ior == 1.0 { return SOLO_MATE }
+    // El trazador decide en cada choque si el reflejo necesita su propia muestra.
+    if m.ior > 1.0 { return DIELECTRICOS_LISOS }
+    0
+}
+
+priv fn especializa_lisos(opciones: u64, e: Escena) -> u64 {
+    // Las capacidades añadidas se conservan, pero la elección del estimador
+    // depende de la pose actual. Una misma pose ha de dar las mismas muestras.
+    let base = opciones ^ (opciones & (SOLO_MATE | DIELECTRICOS_LISOS))
+    let otras = IMAGENES | ALFA | HUMO | PELO | LAMPARAS | BUSCA_CIELO | GUIA | FOTONES | FAROLES
+    if (base & (EXACTO | otras)) != EXACTO || e.materiales.len() == 0 { return base }
+    let clase = clase_lisa(e.materiales[0])
+    if clase != 0 {
+        for m in e.materiales {
+            if clase_lisa(m) != clase { clase = 0; break }
+        }
+        if clase != 0 { return base | clase }
+    }
+    // Un material reservado para otra toma no cambia la luz. Si la malla elige
+    // por triángulo, solo especializamos cuando toda la tabla es de la misma
+    // clase. Así no se recorren todas las caras en cada pose.
+    if e.objetos.len() == 0 { return base }
+    clase = SOLO_MATE
+    for o in e.objetos {
+        let tipo = clase_lisa(e.materiales[o.material.to_u64()])
+        if tipo == 0 || e.mallas[o.malla].mats.len() > 0 { return base }
+        if tipo == DIELECTRICOS_LISOS { clase = DIELECTRICOS_LISOS }
+    }
+    base | clase
+}
+
+/// Lo que un material necesita que lleve el trazador.
+priv fn funciones_de(m: Material, anteriores: u64 = 0) -> u64 {
+    let bits = anteriores
+    let patron = m.patron.numero()
+    if m.con_texturas() {
+        bits = bits | IMAGENES
+        if m.mapa_normal.imagen != 0 && m.mapa_normal.texeles != .Piramide { bits = bits | RELIEVE_BLENDER }
+        if m.mapa_normal_barniz.imagen != 0 { bits = bits | RELIEVE_BLENDER }
+        if m.mapa_base.texeles != .Piramide || m.mapa_emision.texeles != .Piramide ||
+           m.mapa_normal.texeles != .Piramide || m.mapa_metal_rugosidad.texeles != .Piramide || m.mapa_normal_barniz.texeles != .Piramide {
+            bits = bits | TEXELES_ORIGINALES
+        }
+    }
+    if m.usa_alfa() { bits = bits | ALFA }
+    if m.sin_sombra { bits = bits | SIN_SOMBRA }
+    if m.farol { bits = bits | FAROLES }
+    if m.hoja > 0.0 { bits = bits | HOJA }
+    if m.barniz > 0.0 || m.patron is .Mosca { bits = bits | BARNIZ }   // el patrón de la mosca pone el suyo
+    if m.translucido > 0.0 { bits = bits | DENTRO }
+    if patron >= 13 && patron <= 16 { bits = bits | SUELO }
+    if patron == 17 { bits = bits | GRANOS }
+    if m.tela.x > 0.0 || m.tela.y > 0.0 || m.tela.z > 0.0 { bits = bits | TELA }
+    if (patron >= 1 && patron <= 8) || (m.relieve > 0.0 && patron != 17) { bits = bits | PATRONES_BASE }
+    if m.fino || m.llama || patron == 9 { bits = bits | FINO_LLAMA }
+    if m.mapa_emision.imagen != 0 { bits = bits | EMISION_MAPA }
+    bits
+}
+
+/// Los patrones cambian la rugosidad del material. Los mapas solo la bajan. No va en `funciones_de` porque se puede encender con la
+/// escena abierta (`amplia_metal`).
+priv fn metal_rugoso(m: Material) -> bool { m.metal > 0.0 && (m.rugosidad > 0.55 || m.patron.numero() != 0) }
+
+priv fn funciones(e: Escena) -> u64 {
+    let bits: u64 = if e.humos.len() > 0 || e.bruma.densidad != 0.0 { HUMO } else { 0 }
+    if e.humos.len() > 0 { bits = bits | CAJAS }
+    if e.lamparas.len() > 0 { bits = bits | LAMPARAS }
+    for m in e.materiales {
+        bits = funciones_de(m, bits)
+        if metal_rugoso(m) { bits = bits | METAL_RUGOSO }
+    }
+    for m in e.mallas {
+        if m.curvas { bits = bits | PELO }
+        if m.normales_planas() { bits = bits | NORMALES_PLANAS }
+        // Si hay varios materiales en una instancia, la visibilidad de la córnea
+        // se decide por triángulo. Con un solo material basta la máscara de Vulkan.
+        if m.mats.len() > 0 && (bits & SIN_SOMBRA) != 0 { bits = bits | CORNEA_MIXTA }
+    }
+    bits
+}
+
+/// Lo que se puede añadir con la escena ya cargada. El resto (texturas, alfa, faroles, humos, pelo) necesita sitio reservado.
+priv const ADAPTABLES: u64 = SIN_SOMBRA | HUMO | SUELO | TELA | CORNEA_MIXTA | PATRONES_BASE | FINO_LLAMA | GRANOS | HOJA | BARNIZ | DENTRO |
+    METAL_RUGOSO
+
+priv fn opciones_adaptadas(actuales: u64, pedidas: u64) -> u64 {
+    actuales | (pedidas & ADAPTABLES)
+}
+
+/// Prepara el trazador para la escena editada, conservando las capacidades anteriores.
+/// Si una animación en modo exacto alterna materiales mates y brillantes, llama a
+/// `r.adapta(e)` tras el último fotograma para guardar también esas variantes en disco.
+pub fn Render.adapta(mut r: Render, e: Escena) needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama, std.sys.Fs } fails { motor.gpu.Error } {
+    let todas = especializa_lisos(opciones_adaptadas(r.r.opciones, funciones(e)), e)
+    if todas == r.r.opciones && !r.variantes_nuevas { return }
+    let t0 = std.perf.now_ns()
+    let cambia_capacidad = !solo_final(r.r.opciones ^ todas)
+    if todas != r.r.opciones { rehace(mut r, todas)? }
+    if cambia_capacidad || r.variantes_nuevas {
+        guarda_cache_disco(mut r.g, mut r.cache_tub)
+        r.variantes_nuevas = false
+    }
+    r.cuenta.adapta_ms = ms_desde(t0)
+}
+
+// Una pose puede dar barniz o luz interior a un material que no los tenía al abrir.
+priv fn amplia_capas(mut r: Render, e: Escena)
+needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama } fails { motor.gpu.Error } {
+    let todas = opciones_de_pose(r.r.opciones, e)
+    if todas == r.r.opciones { return }
+    let t0 = std.perf.now_ns()
+    rehace(mut r, todas)?
+    r.cuenta.adapta_ms += ms_desde(t0)
+}
+
+priv fn con_capas(opciones: u64, materiales: [Material]) -> u64 {
+    let todas = opciones
+    for m in materiales { todas = todas | (funciones_de(m) & (BARNIZ | DENTRO)) }
+    todas
+}
+
+priv fn opciones_de_pose(opciones: u64, e: Escena) -> u64 {
+    especializa_lisos(con_capas(opciones, e.materiales.view_of()), e)
+}
+
+@derive(Copy)
+priv struct VarianteTrazador {
+    opciones: u64
+    programa: motor.gpu.Tuberia
+}
+
+priv fn intercambia(mut alternos: Vec<VarianteTrazador>, actual: VarianteTrazador, opciones: u64) -> Option<motor.gpu.Tuberia> {
+    for i in 0..alternos.len() {
+        if alternos[i].opciones == opciones {
+            let programa = alternos[i].programa
+            alternos[i] = actual
+            return .Some(programa)
+        }
+    }
+    .None
+}
+
+// Las tres formas de cerrar el rebote (general, mate y dieléctrico) solo
+// afectan al trazador. Al animar un material no se espera a la gráfica ni
+// se vuelve a crear una tubería ya usada. Todas quedan en la lista de cierre.
+priv fn cambia_final(mut r: Render, todas: u64)
+needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama } fails { motor.gpu.Error } {
+    let actual = VarianteTrazador { opciones: r.r.opciones, programa: r.trazador }
+    if intercambia(mut r.alternos, actual, todas) is .Some(t) {
+        r.trazador = t
+    } else {
+        let nuevo = trazador_de(mut r.g, r.spv, todas, r.r.lamparas)?
+        assert r.alternos.len() < 2
+        r.alternos.push(actual)
+        r.variantes_nuevas = true
+        r.trazador = nuevo
+    }
+    r.r.opciones = todas
+}
+
+// Si cambia cualquier otra capacidad, las variantes dejan de servir.
+// Los tres sitios que llegan aquí ya han retirado todos los envíos.
+priv fn suelta_trazadores(mut r: Render) needs { std.Unsafe, motor.nativo.Llama } {
+    r.g.suelta_tuberia(r.trazador)
+    for v in r.alternos { r.g.suelta_tuberia(v.programa) }
+    r.alternos.clear()
+}
+
+priv fn solo_final(cambio: u64) -> bool { (cambio & (SOLO_MATE | DIELECTRICOS_LISOS)) == cambio }
+
+priv fn rehace(mut r: Render, todas: u64)
+needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama } fails { motor.gpu.Error } {
+    let cambio = r.r.opciones ^ todas
+    if cambio != 0 && solo_final(cambio) {
+        cambia_final(mut r, todas)?
+        return
+    }
+    r.g.termina_envios()?
+    let nuevo = trazador_de(mut r.g, r.spv, todas, r.r.lamparas)?
+    let movimiento = if r.estable.movimiento.activa() {
+        r.g.tuberia_con_curvas(r.spv.movimiento, opciones_1(todas), r.g.barridas, 0, opciones_2(todas)) catch { err => {
+            r.g.suelta_tuberia(nuevo)
+            fail err
+        } }
+    } else { motor.gpu.Tuberia.vacia() }
+    if r.causticas is .Some(c) {
+        let t = r.g.tuberia_con_curvas(r.spv.fotones, opciones_1(todas), r.g.barridas, 0, opciones_2(todas)) catch { err => {
+            r.g.suelta_tuberia(nuevo)
+            r.g.suelta_tuberia(movimiento)
+            fail err
+        } }
+        r.g.suelta_tuberia(c.programa)
+        r.causticas = .Some(Causticas { programa: t, mapa: c.mapa })
+    }
+    suelta_trazadores(mut r)
+    r.g.suelta_tuberia(r.estable.movimiento)
+    let vivos = r.estable.movimiento_vivo.activa()
+    r.g.suelta_tuberia(r.estable.movimiento_vivo)
+    r.estable.movimiento_vivo = motor.gpu.Tuberia.vacia()
+    r.trazador = nuevo
+    r.estable.movimiento = movimiento
+    r.r.opciones = todas
+    if vivos { prepara_vivos(mut r)? }
+}
+
+/// El trazador que mejor le va a esta gráfica.
+priv fn trazador_de(mut g: motor.gpu.Gpu, spv: Shaders, opciones: u64, lamparas: u32) -> motor.gpu.Tuberia
+needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama } fails { motor.gpu.Error } {
+    let baja = opciones_1(opciones)
+    let alta = opciones_2(opciones)
+    if g.camino != .Calculo { return g.tuberia_rayos(spv.trazador, baja, g.barridas, lamparas, alta)? }
+    g.tuberia_con_curvas(spv.trazador, baja, g.barridas, lamparas, alta)?
+}
+
+// Una pose puede volver rugoso un metal que no lo era. Con el trazador de antes la luz sería la misma, pero con mucho más ruido.
+priv fn amplia_metal(mut r: Render)
+needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama } fails { motor.gpu.Error } {
+    if (r.r.opciones & METAL_RUGOSO) != 0 { return }
+    r.g.termina_envios()?
+    let nuevo = trazador_de(mut r.g, r.spv, r.r.opciones | METAL_RUGOSO, r.r.lamparas)?
+    suelta_trazadores(mut r)
+    r.trazador = nuevo
+    r.r.opciones = r.r.opciones | METAL_RUGOSO
+}
+
+// Una pose puede encender por primera vez la visibilidad a cámara o cambiar
+// de disco a esfera. Conservamos las funciones ya activas en las demás poses.
+priv fn amplia_lamparas(mut r: Render, nuevas: u32)
+needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama } fails { motor.gpu.Error } {
+    let todas = r.r.lamparas | nuevas
+    if todas == r.r.lamparas { return }
+    r.g.termina_envios()?
+    let nuevo = trazador_de(mut r.g, r.spv, r.r.opciones, todas)?
+    suelta_trazadores(mut r)
+    r.trazador = nuevo
+    r.r.lamparas = todas
+}

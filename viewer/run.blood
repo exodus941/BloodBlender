@@ -22,6 +22,8 @@ pub struct Rehearsal {
 
 /// Samples after which more light changes nothing that can be seen in a preview.
 priv const ENOUGH: u64 = 1024
+/// Samples a picture once things rest, when Retina makes the light: it takes more time to clean a picture than to trace these.
+priv const SETTLING: u64 = 8
 /// How large a picture is drawn before it is enlarged, and how often light may bounce, from the best looking to
 /// the quickest.
 priv const RUNGS: [(f32, u32); 5] = [(1.0, 6), (0.667, 6), (0.5, 6), (0.5, 3), (0.4, 2)]
@@ -127,7 +129,9 @@ priv fn packed_knobs(stage: Stage, look: Look) -> Knobs {
 priv fn write_program(stage: Stage, k: Knobs, to: str) needs { OwnFile, std.sys.Host } fails { std.sys.IoError } {
     let scene = stage.record()
     scene.push_bytes(message(SETTINGS, std.bytes.of_str(std.json.encode(k))).view_of())
-    std.sys.Fs.write(to, packaged(std.sys.Fs.read(own_path())?, scene.view_of()))?
+    let light = std.sys.Fs.read(retina_file()) catch { _ => [] }
+    if light.len() > 0 && sha(light) != RETINA_SHA { light = [] }
+    std.sys.Fs.write(to, packaged(std.sys.Fs.read(own_path())?, scene.view_of(), light))?
 }
 
 priv fn write_code(stage: Stage, folder: str, stem: str) needs { std.sys.Host } fails { std.sys.IoError, image.Error } {
@@ -255,7 +259,10 @@ priv fn Reel.hush(mut r: Reel) needs { std.sys.Host } {
     r.sound = ""
 }
 
-priv fn film_step(mut r: Reel, mut pipe: Pipe, mut stage: Stage, k: Knobs, d: bgpu.Device, mut t: Tracer) -> Step needs { Card, Programs, std.sys.Host } fails { bgpu.Error } {
+priv fn film_step(mut r: Reel, mut pipe: Pipe, mut stage: Stage, k: Knobs, d: bgpu.Device, mut t: Tracer) -> Step needs { Card, Beside } fails { bgpu.Error } {
+    // Retina cleans each step, so the sum needs fewer.
+    let flat = if picked_camera(stage, k) is .Some(i) { stage.scene.cameras[i].flat } else { false }
+    let need = if t.can_lend(Shot { flat }) { most_u64(r.need / 2, AT_ONCE) } else { r.need }
     if r.ending {
         if pipe.running() { return .Working }
         let good = pipe.ended_well()
@@ -281,7 +288,7 @@ priv fn film_step(mut r: Reel, mut pipe: Pipe, mut stage: Stage, k: Knobs, d: bg
         }
         r.from = at
         // One frame may be drawn ahead while the last one goes out, and no more.
-        if at < r.waiting.len() && r.samples + r.chunk >= r.need { return .Working }
+        if at < r.waiting.len() && r.samples + r.chunk >= need { return .Working }
     } else if r.at >= r.frames {
         pipe.finish()
         r.ending = true
@@ -301,8 +308,8 @@ priv fn film_step(mut r: Reel, mut pipe: Pipe, mut stage: Stage, k: Knobs, d: bg
     let aspect = r.wide.to_f32() / r.high.to_f32()
     let view_ = k
     if through_camera(stage, k) { view_.eye = 2 }
-    let each = least_u64(r.chunk, r.need - r.samples)
-    let last = r.samples + each >= r.need
+    let each = least_u64(if t.can_lend(camera_of(stage, view_, aspect)) { AT_ONCE } else { r.chunk }, need - r.samples)
+    let last = r.samples + each >= need
     let begun = std.perf.now_ns()
     let look = Finish { exposure: k.exposure, tone: k.tone, stock: k.stock, film: k.film, grain: r.at.to_u32() + 1u32 }
     let take = Take { each, wide: r.wide, high: r.high, out_wide: r.wide, out_high: r.high, alone: true, deep: true, read: last }
@@ -328,6 +335,8 @@ priv const TILE: u64 = 2048
 /// How far tiles overlap, so that the noise clean-up, which looks 32 pixels round, meets without a seam.
 priv const OVERLAP: u64 = 48
 priv const STILL_SAMPLES: u64 = 1024
+/// Samples in one step of an export when Retina makes the light. It cleans every step with care, which costs more than these.
+priv const AT_ONCE: u64 = 32
 
 /// A picture on its way.
 priv struct Still {
@@ -373,7 +382,7 @@ priv fn still_words(s: Stage, look: Look) -> str {
 priv fn tiles(n: u64) -> u64 { (n + TILE - 1) / TILE }
 
 /// One round of a picture. Words once it is all over.
-priv fn still_step(mut r: Still, stage: Stage, d: bgpu.Device, mut t: Tracer) -> Option<str> needs { Card, std.sys.Host } fails { bgpu.Error } {
+priv fn still_step(mut r: Still, stage: Stage, d: bgpu.Device, mut t: Tracer) -> Option<str> needs { Card, Beside } fails { bgpu.Error } {
     let (across, down) = (tiles(r.wide), tiles(r.high))
     let (tw, th) = ((r.wide + across - 1) / across, (r.high + down - 1) / down)
     let (x0, y0) = (r.tile % across * tw, r.tile / across * th)
@@ -383,8 +392,11 @@ priv fn still_step(mut r: Still, stage: Stage, d: bgpu.Device, mut t: Tracer) ->
     let mid_x = (x0.to_f32() + tw.to_f32() * 0.5) / r.wide.to_f32()
     let mid_y = (y0.to_f32() + th.to_f32() * 0.5) / r.high.to_f32()
     let shot = if across * down > 1 { r.shot.tile(mid_x, mid_y, h.to_f32() / r.high.to_f32(), r.wide.to_f32() / r.high.to_f32()) } else { r.shot }
-    let each = least_u64(r.chunk, STILL_SAMPLES - r.samples)
-    let last = r.samples + each >= STILL_SAMPLES
+    let lent = t.can_lend(shot)
+    // Retina cleans each step, so the sum needs fewer.
+    let need = if lent { STILL_SAMPLES / 2 } else { STILL_SAMPLES }
+    let each = least_u64(if lent { AT_ONCE } else { r.chunk }, need - r.samples)
+    let last = r.samples + each >= need
     let begun = std.perf.now_ns()
     let pixels = t.draw(d, stage, shot, r.light, r.finish, Take { each, wide: w, high: h, out_wide: w, out_high: h, alone: true, deep: true, read: last })?
     r.samples += each
@@ -419,9 +431,10 @@ pub fn told_rate(ms: f32, real: u64, smoothed: str) -> str {
 
 // ── The loop ────────────────────────────────────────────────────────────────
 
-priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut pipe: Pipe, mut look: Look, d: bgpu.Device, mut t: Tracer, mut sh: ui.Window, mut smooth: Smooth, mut door: Door, mut kitchen: Kitchen) -> u8
-    needs { Around, Card, OwnFile, Programs, ui.WindowHost, std.Unsafe, std.sys.Host } fails { bgpu.Error } {
+priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut pipe: Pipe, mut look: Look, d: bgpu.Device, mut t: Tracer, fetcher_: u64, mut sh: ui.Window, mut smooth: Smooth, mut door: Door, mut kitchen: Kitchen) -> u8
+    needs { Around, Card, OwnFile, Programs, Shared, ui.WindowHost, std.Unsafe, std.sys.Host } fails { bgpu.Error } {
     let w = ui.Scene.open<Msg>(1024, look.wide, look.high)
+    let fetcher = fetcher_
     let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
     let text = ui.OutlineText { advance: 7.0 }
     let slot = ui.ExternalSlot { raw: SLOT }
@@ -466,6 +479,7 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
     let each: u64 = 1
     let quick: u64 = 2
     let cost: f32 = 4.0
+    let stirred: u64 = 0
     // The rung `Auto` is on, how many pictures it has watched there, and whether it had to step down.
     let (rung, watched, fell): (u64, u64, bool) = (1, 0, false)
     let frames: u64 = 0
@@ -684,6 +698,12 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
         if !line.connected { look.ai = ""; look.doing = "" }
         if door.who != "" { look.ai = door.who.clone(); if !asked_tools { asked_tools = true; kitchen.provide_tools() }; let now_doing = if kitchen.fetching() { "waits for Blood's tools" } else if kitchen.busy() { "is cooking" } else { "" }; if now_doing != "" { look.doing = now_doing } else if look.doing == "is cooking" || look.doing.starts_with("waits for Blood") { look.doing = "" } }
         look.empty = stage.scene.objects.len() == 0
+        // ── Retina ──
+        if fetcher != 0 && frames % 30 == 0 && Programs.wait(fetcher, 0u32) != 258u32 {
+            let _ = Programs.close(fetcher)
+            fetcher = 0
+            if Retina.start() is .Some(r) { t.retina.push(r) }
+        }
         // ── The helper ──
         if helper != 0 && now_ns - asked_at > 200000000 {
             asked_at = now_ns
@@ -794,7 +814,7 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
                 if posing { std.sys.Stdio.eprintln("${look.note}, ${still.wide} x ${still.high}"); return 0u8 }
             } else {
                 let all = tiles(still.wide) * tiles(still.high)
-                look.done = (still.tile.to_f32() + still.samples.to_f32() / STILL_SAMPLES.to_f32()) / all.to_f32()
+                look.done = (still.tile.to_f32() + still.samples.to_f32() / (STILL_SAMPLES / if t.can_lend(still.shot) { 2 } else { 1 }).to_f32()) / all.to_f32()
             }
         } else if reel.on {
             match film_step(mut reel, mut pipe, mut stage, look.knobs, d, mut t)? {
@@ -880,7 +900,10 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
                 finish = new_finish
                 // A card that needs longer than a sixtieth of a second for a full picture gets pictures in between.
                 let between = moved && playing && keep == "" && cost > 13.0 && now - full < 40000000 && !resized || (keep.ends_with("between") && moved && frames > 6 && frames % 2 == 1)
-                let n = if clean { 160 } else if keep != "" { 4 } else if between { 1 } else if stale { quick } else { each }
+                if stale { stirred = now }
+                // Blender plays slower than this window draws. Only a picture that nothing has touched for a while is at rest.
+                let calm = t.lent && !stale && now - stirred > 330000000
+                let n = if clean { 160 } else if keep != "" { 4 } else if between { 1 } else if stale { quick } else if calm { SETTLING } else { each }
                 let begun = std.perf.now_ns()
                 owed = false
                 // Blender plays: its frames come one after the other, so the card need not be waited for here either.
@@ -892,7 +915,7 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
                     in_second = 0
                     second_from = begun
                 }
-                let pixels = t.draw(d, stage, shot, light, finish, Take { each: n, wide, high, out_wide, out_high, between, late: (playing || flowing) && keep == "", fsr: look.knobs.enlarge == 1u32 })?
+                let pixels = t.draw(d, stage, shot, light, finish, Take { each: n, wide, high, out_wide, out_high, between, late: (playing || flowing) && keep == "", fsr: look.knobs.enlarge == 1u32, calm })?
                 look.shot = shot
                 let end = std.perf.now_ns()
                 let ms = (end - begun).to_f32() / 1000000.0
@@ -900,13 +923,16 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
                 if between { filled_in += 1 } else {
                     whole += 1
                     full = now
-                    cost += (ms - cost) * 0.15
+                    // With Retina, a picture at rest is made with more care than one in motion. That says nothing about the card.
+                    let settling = calm
+                    if !settling { cost += (ms - cost) * 0.15 }
                     if stale { if ms > 11.0 && quick > 1 { quick -= 1 } else if ms < 6.0 && quick < 16 { quick += 1 } }
+                    else if settling {}
                     else if ms < ROUND * 0.5 && each < 8 { each += 1 } else if ms > ROUND && each > 1 { each -= 1 }
                     // `Auto` steps down for as long as the card is too slow. It tries the top once, and only if it
                     // never had to step down, so that it does not go back and forth.
-                    watched += 1
-                    if look.knobs.quality > 2u32 && watched >= 30 {
+                    if !settling { watched += 1 }
+                    if !settling && look.knobs.quality > 2u32 && watched >= 30 {
                         if n == 1 && cost > SLOW && rung + 1 < RUNGS.len {
                             rung += 1
                             fell = true
@@ -935,7 +961,7 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
                     b.push_bytes(pixels)
                     let _ = line.tell(PICTURE, b.view_of())
                 }
-                if frames % 10 == 0 { look.pace = "$out_wide × $out_high, ${told_rate(ms, real_rate, rates)}" }
+                if frames % 10 == 0 { look.pace = "$out_wide × $out_high, ${told_rate(if calm { cost } else { ms }, real_rate, rates)}" }
                 if keep != "" && frames > 10 { let _ = try { std.sys.Fs.write("$keep/${1000 + frames}_${look.knobs.frame.to_u64()}_${out_wide}x$out_high.raw", pixels.clone())? } catch { _ => return 8u8 } }
                 let from = std.perf.now_ns()
                 // What moves may wait for the picture made before it. What only gets clearer shows at once.
@@ -977,7 +1003,7 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
 }
 
 /// Opens the window, or draws it unseen for a rehearsal.
-pub fn window(rehearsal: Option<Rehearsal>, start_hidden: bool) -> u8 needs { Around, Card, OwnFile, Programs, ui.WindowHost, std.Unsafe, std.sys.Host } {
+pub fn window(rehearsal: Option<Rehearsal>, start_hidden: bool) -> u8 needs { Around, Card, OwnFile, Programs, Shared, ui.WindowHost, std.Unsafe, std.sys.Host } {
     let smooth = Smooth {}
     let stage = Stage {}
     let look = Look {}
@@ -988,6 +1014,7 @@ pub fn window(rehearsal: Option<Rehearsal>, start_hidden: bool) -> u8 needs { Ar
         if cargo(me) is .Some((from, to)) {
             let _ = try { stage.replay(me[from..to])? } catch { _ => return 3u8 }
             look.alone = true
+            if lights_up(me[0..from]) is .Some((a, b)) { unpack_retina(me[a..b]) }
             look.knobs = std.json.decode<Knobs>(stage.settings) catch { _ => Knobs {} }
         }
     } else if scene != "live" {
@@ -1015,6 +1042,11 @@ pub fn window(rehearsal: Option<Rehearsal>, start_hidden: bool) -> u8 needs { Ar
     let device = open_device(card) catch { _ => { std.sys.Stdio.eprintln("This graphics card cannot trace rays"); return 5u8 } }
     defer device.close()
     let t = Tracer.new(device)
+    defer t.rest()
+    // Retina knows NVIDIA's cards only. Others keep this program's own light, and so does this one until it is there.
+    let can = card.get_info().vendor == 0x10DEu32 && std.sys.Env.var("BLOODBLENDER_OWN_LIGHT") is .None
+    if can { if Retina.start() is .Some(r) { t.retina.push(r) } }
+    let fetcher: u64 = if can && t.retina.len() == 0 && !look.alone && rehearsal is .None && RETINA_SHA != "" { start_quiet("\"${own_path()}\" --retina") } else { 0 }
     if rehearsal is .Some(_) { t.slow = std.text.parse_u64(std.sys.Env.var("BLOODBLENDER_SLOW") ?? "1") catch { _ => 1 } }
     let live = if rehearsal is .Some(_) { scene == "live" } else { !look.alone }
     let line = if live { Line.open() } else { Line.silent() }
@@ -1024,7 +1056,7 @@ pub fn window(rehearsal: Option<Rehearsal>, start_hidden: bool) -> u8 needs { Ar
     let kitchen = Kitchen {}
     let sh = ui.Window.open(w, h, title, .Dark, mode)
     let code = if !sh.is_open() { 2u8 } else {
-        run(rehearsal, mut stage, mut line, mut pipe, mut look, device, mut t, mut sh, mut smooth, mut door, mut kitchen) catch { bgpu.Error { message, .. } => { std.sys.Stdio.eprintln("The card gave up: $message"); 1u8 } }
+        run(rehearsal, mut stage, mut line, mut pipe, mut look, device, mut t, fetcher, mut sh, mut smooth, mut door, mut kitchen) catch { bgpu.Error { message, .. } => { std.sys.Stdio.eprintln("The card gave up: $message"); 1u8 } }
     }
     smooth.close()
     door.close()

@@ -1,0 +1,601 @@
+// Preparación de los recursos que la escena conserva entre fotogramas.
+namespace motor
+
+@derive(Copy)
+priv struct MallaGpu {
+    vertices: motor.gpu.Trozo
+    indices: motor.gpu.Trozo
+    uv: u64
+    mats: u64
+    /// Dónde está esa lista, para cambiarla (src/bloodblender).
+    mats_en: Option<motor.gpu.Trozo> = .None
+    pesos: u64
+    formas: u64
+    n_formas: u32
+    escala_formas: f32
+    acel: motor.gpu.Acel
+    n: u32
+    /// Puntos con pesos y expresiones compartidos por anillo. Cero si van por vértice.
+    puntos_tubo: u32
+    primitivas: u32
+}
+
+@derive(Copy)
+priv struct ObjetoGpu {
+    /// Malla ya doblada y su índice propio; solo si el objeto tiene huesos.
+    doblada: u64
+    acel: motor.gpu.Acel
+    dobla: bool
+    /// La aceleración de una pieza oculta puede no haberse construido aún.
+    lista: bool = false
+    /// Sitio de sus huesos en el búfer común.
+    hueso: u32
+    n_huesos: u32 = 0
+    /// Sitio de los pesos de sus expresiones en el mismo búfer, en números sueltos.
+    forma: u32
+}
+
+@derive(Copy)
+priv struct ImagenGpu {
+    /// 16 indica que el filtro directo admite cualquier combinación de bordes.
+    bordes: u32 = 16
+    color: u64 = 0
+    datos: u64 = 0
+    originales: u64 = 0
+    asociados: u64 = 0
+    alta: u64 = 0
+    ancho: u32 = 0
+    alto: u32 = 0
+}
+
+/// Dónde empieza cada parte dentro del búfer de escena.
+@derive(Copy)
+priv struct Reparto { vk: u64, insts: u64, mats: u64, luces: u64, huesos: u64, formas: u64, humos: u64, cam_mov: u64 = 0, total: u64, opciones: u64, lamparas: u32 = 0 }
+
+const MAX_LUCES: u64 = 65_536
+
+priv const TAM_TOMA: u64 = 352
+/// Lo que ocupa CamMov en comun.glsl: las dos cámaras entre las que se mueve un instante.
+priv const TAM_CAM_MOV: u64 = 104
+
+/// Destinos (fotones.comp) exige una dirección múltiplo de 16 aunque CamMov acabe antes.
+/// La clave del instante solo lee los datos de las cámaras, nunca el relleno.
+priv fn inicio_cristales(cam_mov: u64) -> u64 { mult(cam_mov + TAM_CAM_MOV, 16) }
+
+test "las cámaras dejan alineadas las tablas de faroles y de cristales" {
+    assert TAM_TOMA % 16 == 0
+    for cam in [0u64, 64, 320, 4096] {
+        let p = inicio_cristales(cam)
+        assert p % 16 == 0 && p >= cam + TAM_CAM_MOV && p - cam - TAM_CAM_MOV < 16
+    }
+}
+
+/// Bytes de cada zona de la guía: cabecera de 4, filas (17) y casillas (16×17) acumuladas, sumas (256), repartos (5) y las
+/// sumas (128) y la tabla (129) de los tramos de luces. GUIA_TAM en guia.glsl.
+priv const TAM_ZONA: u64 = 4 * (4 + 17 + 16 * 17 + 256 + 5 + 2 * TRAMOS + 1)
+
+/// Lo que ocupa cada casilla de la caché de luz: clave, cuatro sumas y cuatro medias (cache.glsl).
+priv const TAM_CASILLA: u64 = 36
+
+/// A qué potencia de dos hay que elevar para saber cuántas casillas tiene la caché. El lado de un sitio se mide en píxeles, así que
+/// con el doble de puntos trazados salen el doble de sitios; y con más muestras se descubren más. Medido a 1920, lo que más la llena
+/// es el follaje: un sitio por cada seis puntos con 16 muestras y uno por cada cuatro con 64. Una habitación gasta uno por cada once.
+/// Con una casilla por cada cuatro puntos, o por cada dos desde 32 muestras, no pasa de tres cuartos. No se pone más grande porque
+/// los sitios quedarían dispersos por la memoria y leerlos costaría más. A 1920 × 1080 son 19 MB, 38 desde 32 muestras y 75 con
+/// `detalle: 2`.
+priv fn casillas_cache(a: Ajustes) -> u32 {
+    let puntos = a.ancho.to_u64() * a.alto.to_u64()
+    let por_casilla: u64 = if a.trozos * a.muestras < 32 { 4 } else { 2 }
+    let n: u32 = 19
+    // Más de 2^23 no caben en una sola orden de cache.comp, que las repasa de 256 en 256
+    while n < 23 && (por_casilla << n) < puntos { n += 1 }
+    n
+}
+
+test "la caché de luz crece con los puntos y con las muestras" {
+    assert casillas_cache(Ajustes { ancho: 320, alto: 176, trozos: 16, muestras: 4 }) == 19
+    assert casillas_cache(Ajustes { ancho: 1920, alto: 1080, trozos: 8, muestras: 2 }) == 19
+    assert casillas_cache(Ajustes { ancho: 1920, alto: 1080, trozos: 16, muestras: 4 }) == 20
+    assert casillas_cache(Ajustes { ancho: 3840, alto: 2160, trozos: 8, muestras: 1 }) == 21
+    assert casillas_cache(Ajustes { ancho: 3840, alto: 2160, trozos: 16, muestras: 4 }) == 22
+    assert casillas_cache(Ajustes { ancho: 16384, alto: 16384, trozos: 16, muestras: 4 }) == 23
+}
+
+priv fn mult(n: u64, m: u64) -> u64 { (n + m - 1) / m * m }
+
+priv const TAM_SUBIDA: u64 = 64 * 1048576
+priv const MAX_COPIAS_LOTE: u64 = 16_000
+priv const MAX_BLAS_LOTE: u64 = 2048
+
+/// Reutiliza un único búfer de subida (hasta 64 MiB) y agrupa copias en un solo envío.
+priv struct Subidor {
+    bufer: motor.gpu.Bufer
+    uso: u64 = 0
+    abierto: bool = false
+    copias: u64 = 0
+}
+
+priv fn subidor_nuevo(mut g: motor.gpu.Gpu, esperado: u64) -> Subidor
+needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama } fails { motor.gpu.Error } {
+    let tam = std.num.min(TAM_SUBIDA, std.num.max(65536u64, mult(esperado, 16)))
+    Subidor { bufer: g.bufer(tam, .Subida)? }
+}
+
+priv fn subidor_vacia(mut s: Subidor, mut g: motor.gpu.Gpu)
+needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama } fails { motor.gpu.Error } {
+    if !s.abierto { return }
+    g.lanza()?
+    let _ = g.espera()?
+    s.uso = 0
+    s.abierto = false
+    s.copias = 0
+}
+
+priv fn subidor_sube_f32(mut s: Subidor, mut g: motor.gpu.Gpu, mut al: motor.gpu.Almacen, datos: [f32]) -> motor.gpu.Trozo
+needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama } fails { motor.gpu.Error } {
+    let bytes = datos.len() * 4
+    let tr = al.reserva(mut g, bytes, 32)?
+    if bytes == 0 { return tr }
+    if bytes <= s.bufer.tam {
+        if s.abierto && (s.uso + bytes > s.bufer.tam || s.copias >= MAX_COPIAS_LOTE) { subidor_vacia(mut s, mut g)? }
+        if !s.abierto { g.empieza()?; s.abierto = true }
+        let _ = motor.nativo.Win.copia_f32(s.bufer.mapa + s.uso, datos, bytes)
+        g.copia_entre(s.bufer, s.uso, tr.bufer, tr.inicio, bytes)
+        s.uso = mult(s.uso + bytes, 16)
+        s.copias += 1
+        return tr
+    }
+    subidor_vacia(mut s, mut g)?
+    let paso = s.bufer.tam / 4
+    let pos: u64 = 0
+    while pos < datos.len() {
+        let cnt = std.num.min(paso, datos.len() - pos)
+        let nb = cnt * 4
+        let _ = motor.nativo.Win.copia_f32(s.bufer.mapa, datos[pos..pos + cnt], nb)
+        g.empieza()?
+        g.copia_entre(s.bufer, 0, tr.bufer, tr.inicio + pos * 4, nb)
+        g.lanza()?
+        let _ = g.espera()?
+        pos += cnt
+    }
+    tr
+}
+
+priv fn subidor_sube_u32_en(mut s: Subidor, mut g: motor.gpu.Gpu, dst: motor.gpu.Bufer, dst_ini: u64, datos: [u32])
+needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama } fails { motor.gpu.Error } {
+    let bytes = datos.len() * 4
+    if bytes == 0 { return }
+    if bytes <= s.bufer.tam {
+        if s.abierto && (s.uso + bytes > s.bufer.tam || s.copias >= MAX_COPIAS_LOTE) { subidor_vacia(mut s, mut g)? }
+        if !s.abierto { g.empieza()?; s.abierto = true }
+        let _ = motor.nativo.Win.copia_u32(s.bufer.mapa + s.uso, datos, bytes)
+        g.copia_entre(s.bufer, s.uso, dst, dst_ini, bytes)
+        s.uso = mult(s.uso + bytes, 16)
+        s.copias += 1
+        return
+    }
+    subidor_vacia(mut s, mut g)?
+    let paso = s.bufer.tam / 4
+    let pos: u64 = 0
+    while pos < datos.len() {
+        let cnt = std.num.min(paso, datos.len() - pos)
+        let nb = cnt * 4
+        let _ = motor.nativo.Win.copia_u32(s.bufer.mapa, datos[pos..pos + cnt], nb)
+        g.empieza()?
+        g.copia_entre(s.bufer, 0, dst, dst_ini + pos * 4, nb)
+        g.lanza()?
+        let _ = g.espera()?
+        pos += cnt
+    }
+}
+
+priv fn subidor_sube_u32(mut s: Subidor, mut g: motor.gpu.Gpu, mut al: motor.gpu.Almacen, datos: [u32]) -> motor.gpu.Trozo
+needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama } fails { motor.gpu.Error } {
+    let bytes = datos.len() * 4
+    let tr = al.reserva(mut g, bytes, 32)?
+    subidor_sube_u32_en(mut s, mut g, tr.bufer, tr.inicio, datos)?
+    tr
+}
+
+priv fn subidor_sube_pares_u32(mut s: Subidor, mut g: motor.gpu.Gpu, mut al: motor.gpu.Almacen, a: [u32], b: [u32]) -> motor.gpu.Trozo
+needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama } fails { motor.gpu.Error } {
+    let n = a.len()
+    let tr = al.reserva(mut g, n * 8, 32)?
+    let bloque = std.num.min(n, 16_384u64)
+    let tmp: Vec<u32> = Vec.filled(bloque * 2, 0)
+    let pos: u64 = 0
+    while pos < n {
+        let cnt = std.num.min(bloque, n - pos)
+        for k in 0..cnt {
+            tmp[k * 2] = a[pos + k]
+            tmp[k * 2 + 1] = b[pos + k]
+        }
+        subidor_sube_u32_en(mut s, mut g, tr.bufer, tr.inicio + pos * 8, tmp.view_of()[0..cnt * 2])?
+        pos += cnt
+    }
+    tr
+}
+
+/// Manda datos a un búfer nuevo que vive solo en la gráfica.
+priv fn sube(mut g: motor.gpu.Gpu, datos_f: Vec<f32>, datos_u: Vec<u32>) -> motor.gpu.Bufer
+needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama } fails { motor.gpu.Error } {
+    let n = (datos_f.len() + datos_u.len()) * 4
+    let b = g.bufer(n, .Grafica)?
+    let s = g.bufer(n, .Subida)?
+    if datos_f.len() > 0 {
+        let _ = motor.nativo.Win.copia_f32(s.mapa, datos_f, n)
+    } else {
+        let _ = motor.nativo.Win.copia_u32(s.mapa, datos_u, n)
+    }
+    g.empieza()?
+    g.copia(s, b, n)
+    g.lanza()?
+    let _ = g.espera()?
+    g.suelta(s)
+    b
+}
+
+priv fn comprueba_uv(mat: Material, uv_aparte: bool) fails { motor.gpu.Error } {
+    if mat.con_texturas() && mat.patron.numero() >= 10 && mat.patron != .Mosca && !uv_aparte {
+        fail motor.gpu.Error { donde: "la textura necesita Malla.uv porque el vértice ya guarda color", codigo: 0 }
+    }
+}
+
+/// `fov` va en grados y `giro` en radianes, así que es fácil confundirse y pedir un ángulo de 1. La imagen sale igual, con un
+/// zoom enorme, y nada dice por qué. Un teleobjetivo de verdad casi nunca baja de aquí: 2 grados son 690 mm en una cámara de 35.
+priv const ANGULO_RARO: f32 = 2.0
+
+priv fn aviso_de_angulo(fov: f32) -> Option<str> {
+    if fov >= ANGULO_RARO { return .None }
+    .Some("La cámara tiene un ángulo de $fov grados. `fov` se da en grados, no en radianes: $fov radianes son ${fov * 57.29578} grados.")
+}
+
+test "un ángulo en radianes da un aviso y uno normal no" {
+    assert aviso_de_angulo(1.0) is .Some(_)
+    assert aviso_de_angulo(2.0) is .None
+    assert aviso_de_angulo(30.0) is .None
+}
+
+/// Abre la gráfica y le manda la escena. Si algo falla, no se queda con nada. Sigue con `defer r.cierra()`.
+pub fn Render.nuevo(pide: Ajustes, e: Escena, spv: Shaders) -> Render
+needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama, std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { motor.gpu.Error } {
+    let r = monta(pide, e, spv)?
+    if r.a.archivar {
+        r.claves = .Some(claves_de(e, r.spv, r.r.opciones))
+        let cuantos = 2 * r.estable.radio.to_u32() + 1
+        r.guarda_crudos(cuantos) catch { err => {
+            r.cierra()
+            fail err
+        } }
+    }
+    r
+}
+
+priv fn monta(pide: Ajustes, e: Escena, spv: Shaders) -> Render
+needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama, std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { motor.gpu.Error } {
+    // De aquí en adelante, `a` lleva el tamaño al que se traza. El de la salida lo da `Render.mide`.
+    let detalle = std.num.clamp(pide.detalle, 1, 4)
+    let a = Ajustes { ancho: pide.ancho * detalle, alto: pide.alto * detalle, detalle, previos: previos_de(pide), ..pide }
+    if !caben_muestras(a) { fail motor.gpu.Error { donde: "demasiadas muestras por píxel. Baja `trozos`, `muestras`, `cristal` o `reparto`", codigo: 0 } }
+    let avisos: Vec<str> = []
+    if aviso_de_angulo(e.camara.fov) is .Some(s) { avisos.push(s) }
+    let opciones = funciones(e)
+    if permite_nitidos(a) { opciones = opciones | NORMAL_CENTRAL }
+    let filtro = filtro_de_pixel(a.filtro_pixel, a.ancho_filtro)
+    if filtro.len() != 0 { opciones = opciones | FILTRO_PIXEL }
+    let pelo = (opciones & PELO) != 0
+    if a.exacto {
+        opciones = opciones | EXACTO
+        a.rebotes_humo = a.rebotes
+        a.reparto = 1
+        a.cristal = 1
+    } else if pelo && detalle >= 2 { opciones = opciones | PELO_FINO }
+    if a.obturador > 0.0 { opciones = opciones | MOV_CAM }
+    if pelo {
+        for m in e.mallas { if m.curvas { comprueba_hebras(m)? } }
+        for o in e.objetos {
+            let m = e.mallas[o.malla]
+            if m.curvas { comprueba_postura(m, o)? }
+            comprueba_fibra(e.materiales[o.material.to_u64()], m.curvas)?
+        }
+    }
+    let g = motor.gpu.Gpu.abre_con_camino(a.validar, pelo && a.hebras != .Tubos, a.camino)?
+    errdefer motor.gpu.Gpu.cierra(move g)
+    g.comprueba_tamano(a.ancho, a.alto)?
+    let programas = programas_para(spv, g.camino, a.archivar)?
+    if (opciones & IMAGENES) != 0 && a.filtro_imagenes != .Directo && !admite_capas(programas.trazador.view_of()) {
+        fail motor.gpu.Error { donde: "trazador incompatible con el filtro de imágenes. Recompila con ./shaders.ps1", codigo: 0 }
+    }
+    if pelo && !g.barridas {
+        if a.hebras == .Barridas {
+            fail motor.gpu.Error { donde: "la gráfica no admite esferas barridas. Usa hebras: .Automatico o .Tubos", codigo: 0 }
+        }
+        opciones = opciones | TUBOS
+    }
+    let almacen = motor.gpu.Almacen {}
+    let (imagenes, banco, nativas) = sube_imagenes(mut g, mut almacen, e, a.filtro_imagenes)?
+    if nativas { opciones = opciones | IMAGENES_VK }
+    let cielo_buscado = if a.busca_cielo { tabla_del_cielo(e.panorama) } else { [] }
+    if cielo_buscado.len() > 0 { opciones = opciones | BUSCA_CIELO }
+    let con_guia = a.guia && a.trozos >= 4 && spv.guia.len() > 0
+    if con_guia { opciones = opciones | GUIA }
+    let con_cache = a.cache > 0 && !a.exacto && !a.archivar && a.trozos >= 2 && spv.cache.len() > 0
+    if con_cache { opciones = opciones | CACHE }
+    if limpia_puntos(a) { opciones = opciones | PUNTOS }
+    let mide_ruleta = a.ruleta && a.trozos >= 4 && spv.ruleta.len() > 0
+    if mide_ruleta { opciones = opciones | RULETA }
+    let con_fotones = usa_fotones(e, a)
+    if con_fotones {
+        if spv.fotones.len() == 0 { fail motor.gpu.Error { donde: "falta fotones${if spv.luces_blender { "_luces" } else { "" }}.spv. Compila los shaders", codigo: 0 } }
+        if a.causticas > 4_194_240 { fail motor.gpu.Error { donde: "caben hasta 4 194 240 fotones por instante", codigo: 0 } }
+        programas.fotones = spv.fotones.clone()
+        opciones = opciones | FOTONES
+    } else { a.causticas = 0 }
+    opciones = especializa_lisos(opciones, e)
+    let cache_tub = abre_cache_disco(mut g, spv, a.cache_tuberias, opciones_2(opciones))
+    let lamparas = funciones_lamparas(e.lamparas)
+    let trazador = trazador_de(mut g, programas, opciones, lamparas)?
+    let compactar = pelo && !g.barridas && admite_puntos_tubo(spv.piel.view_of())
+    let piel = g.tuberia_especializada(spv.piel, if compactar { LADOS_PELO + 1 } else { 0u32 })?
+    let revelador = g.tuberia(spv.revelado)?
+    let repartidor: Option<motor.gpu.Tuberia> = .None
+    let cola_paso: u64 = 0
+    if a.reparto > 1 {
+        if !g.admite_indirecto() {
+            fail motor.gpu.Error { donde: "la gráfica no admite trazado indirecto para reparto > 1", codigo: 0 }
+        }
+        if spv.reparte.len() == 0 {
+            fail motor.gpu.Error { donde: "falta reparte.spv para reparto > 1. Recompila con ./shaders.ps1", codigo: 0 }
+        }
+        repartidor = .Some(g.tuberia(spv.reparte)?)
+        let nb = ((a.ancho.to_u64() + 1) / 2) * ((a.alto.to_u64() + 1) / 2)
+        cola_paso = mult(16 + nb * 4, 64)
+    }
+    let nada_f: Vec<f32> = []
+    let total_subida: u64 = 0
+    for m in e.mallas {
+        let mult_tubos: u64 = if m.curvas && !g.barridas { (LADOS_PELO + 1).to_u64() } else { 1 }
+        total_subida += m.vertices.len() * 4 * mult_tubos
+        total_subida += (if mult_tubos > 1 { n_indices_tubos(m) } else { m.indices.len() }) * 4
+        if imagenes.len() > 0 { total_subida += m.uv.len() * 4 }
+        let copias = if compactar { 1u64 } else { mult_tubos }
+        total_subida += m.mats.len() * 4 + (m.huesos.len() * 8 + m.formas.len() * 4) * copias
+    }
+    let mallas: Vec<MallaGpu> = Vec.with_capacity(e.mallas.len())
+    let mayor_est: u64 = 0
+    let suma_estatico: u64 = 0
+    {
+        let sub = subidor_nuevo(mut g, total_subida)?
+        defer g.suelta(sub.bufer)
+        let modelos = if pelo && !g.barridas { modelos_tubos(e.mallas.view_of()) } else { [] }
+        let subidos: Map<u64, motor.gpu.Trozo> = Map.new()
+        for m in e.mallas {
+            let mg = if m.curvas && !g.barridas {
+                let modelo = modelos[mallas.len()]
+                let todos = if subidos.lookup(modelo) is .Some(tr) { tr } else {
+                    let indices = indices_tubos(e.mallas[modelo])
+                    let tr = subidor_sube_u32(mut sub, mut g, mut almacen, indices.view_of())?
+                    subidos.insert(modelo, tr)
+                    tr
+                }
+                let tam = n_indices_tubos(m) * 4
+                assert tam <= todos.tam
+                let propios = motor.gpu.Trozo { tam, ..todos }
+                if compactar && m.cambia() {
+                    sube_malla(mut g, mut almacen, mut sub, m, false, .Some(propios), true)?
+                } else { sube_malla(mut g, mut almacen, mut sub, tubos_sin_indices(m), false, .Some(propios))? }
+            } else { sube_malla(mut g, mut almacen, mut sub, m, imagenes.len() > 0)? }
+            if mg.acel.id != 0 {
+                mayor_est = std.num.max(mayor_est, mg.acel.taller_construir)
+                suma_estatico += mult(mg.acel.taller_construir, 256)
+            }
+            mallas.push(mg)
+        }
+        subidor_vacia(mut sub, mut g)?
+    }
+    // Índices de las mallas que no se doblan: se construyen en lotes antes de reservar los planos para no subir el pico de VRAM.
+    if suma_estatico > 0 {
+        let pide_est = std.num.max(mayor_est, std.num.min(suma_estatico, 16 * 1048576))
+        let taller_est = g.bufer(pide_est + 256, .Grafica)?
+        defer g.suelta(taller_est)
+        let base_t = mult(taller_est.dir, 256)
+        let cap_t = taller_est.dir + taller_est.tam - base_t
+        let acels: Vec<motor.gpu.Acel> = []
+        let ajustar: Vec<bool> = []
+        let talleres: Vec<u64> = []
+        let pos: u64 = 0
+        for m in mallas {
+            if m.acel.id == 0 { continue }
+            let pide_b = mult(m.acel.taller_construir, 256)
+            if acels.len() > 0 && (pos + pide_b > cap_t || acels.len() >= MAX_BLAS_LOTE) {
+                g.empieza()?
+                g.construye_lote(acels, ajustar, talleres)
+                g.lanza()?
+                let _ = g.espera()?
+                acels.clear(); ajustar.clear(); talleres.clear()
+                pos = 0
+            }
+            acels.push(m.acel)
+            ajustar.push(false)
+            talleres.push(base_t + pos)
+            pos += pide_b
+        }
+        if acels.len() > 0 {
+            g.empieza()?
+            g.construye_lote(acels, ajustar, talleres)
+            g.lanza()?
+            let _ = g.espera()?
+        }
+    }
+    let mayor: u64 = 1024
+    let objetos: Vec<ObjetoGpu> = Vec.with_capacity(e.objetos.len())
+    let n_huesos: u32 = 0
+    let n_pesos: u32 = 0
+    let suma_taller: u64 = 0
+    for o in e.objetos {
+        let m = mallas[o.malla]
+        if imagenes.len() > 0 && e.mallas[o.malla].mats.len() == 0 { comprueba_uv(e.materiales[o.material.to_u64()], m.uv != 0)? }
+        for k in e.mallas[o.malla].mats {
+            comprueba_fibra(e.materiales[k.to_u64()], false)?
+            if imagenes.len() > 0 { comprueba_uv(e.materiales[k.to_u64()], m.uv != 0)? }
+        }
+        if e.mallas[o.malla].cambia() {
+            let d = almacen.reserva(mut g, m.n.to_u64() * 32, 32)?
+            let acel = if e.mallas[o.malla].curvas && g.barridas {
+                g.acel_curvas_en(mut almacen, d.dir, 32, m.n, m.indices.dir, m.primitivas, true)?
+            } else { g.acel_malla_en(mut almacen, d.dir, 32, m.n, m.indices.dir, m.primitivas, true)? }
+            let pide = std.num.max(acel.taller_construir, acel.taller_ajustar)
+            mayor = std.num.max(mayor, pide)
+            suma_taller += mult(pide, 256)
+            objetos.push(ObjetoGpu { doblada: d.dir, acel, dobla: true, hueso: n_huesos, n_huesos: o.huesos.len().to_u32(), forma: n_pesos })
+            n_huesos += o.huesos.len().to_u32()
+            n_pesos += m.n_formas
+        } else {
+            objetos.push(ObjetoGpu { doblada: 0, acel: m.acel, dobla: false, hueso: 0, forma: 0 })
+        }
+    }
+    let no = objetos.len()
+    // Tras los datos de la toma van los faroles de la lente, las lámparas y el filtro de píxel.
+    let n_faroles: u64 = 0
+    for o in e.objetos { if e.materiales[o.material.to_u64()].farol { n_faroles += 1 } }
+    let vk = mult(TAM_TOMA + n_faroles * 32 + e.lamparas.len() * TAM_LAMPARA + filtro.len() * 4, 64)
+    let insts = mult(vk + no * 64, 64)
+    let mats = mult(insts + no * 48, 64)
+    // Tras las filas de 112 bytes de Mat van dos tablas opcionales, primero Mapas y luego Alfa.
+    // Las luces van al final para copiar en cada instante solo los triángulos emisores reales.
+    let por_material: u64 = 112 + (if imagenes.len() > 0 { 56u64 } else { 0 }) + (if (opciones & ALFA) != 0 { 8u64 } else { 0 })
+    let huesos = mult(mats + e.materiales.len() * por_material, 64)
+    let formas = mult(huesos + n_huesos.to_u64() * 48, 64)
+    let humos = mult(formas + n_pesos.to_u64() * 4 + 16, 64)
+    let cam_mov = mult(humos + e.humos.len() * 96, 64)
+    let cristales = if con_fotones { no * 16 } else { 0u64 }
+    let luces = mult(inicio_cristales(cam_mov) + cristales, 64)
+    let total = mult(luces + MAX_LUCES * 72 + TAM_TRAMOS, 64)
+    let r = Reparto { vk, insts, mats, luces, huesos, formas, humos, cam_mov, total, opciones, lamparas }
+    let panorama: u64 = 0
+    if e.panorama.pixeles.len() > 0 {
+        // La tabla para buscar va justo detrás de los píxeles (cielo.glsl)
+        let foto = e.panorama.pixeles.clone()
+        for x in cielo_buscado { foto.push(x) }
+        panorama = sube(mut g, nada_f, foto)?.dir
+    }
+    let subida = g.bufer(total, .Subida)?
+    let subida2 = g.bufer(total, .Subida)?
+    let escena = g.bufer(total, .Grafica)?
+    let escena_acel = g.acel_escena(escena.dir + vk, no.to_u32())?
+    mayor = std.num.max(mayor, escena_acel.taller_construir)
+    // Damos margen al taller (hasta 96 MiB) para construir varias mallas deformables en paralelo.
+    let tam_taller = std.num.max(mayor, std.num.min(suma_taller, 96 * 1048576))
+    let taller = g.bufer(tam_taller + 256, .Grafica)?
+    let px = a.ancho.to_u64() * a.alto.to_u64()
+    let planos = g.bufer(px * 48, .Exportable)?
+    let brillo = g.bufer(px * 6, .Grafica)?
+    let sale = px / (detalle * detalle).to_u64()
+    let salida = g.bufer(sale * 4, .Lectura)?
+    let ruleta: Option<motor.gpu.Tuberia> = if mide_ruleta { .Some(g.tuberia(spv.ruleta)?) } else { .None }
+    let empeno = g.bufer(if mide_ruleta { ((a.ancho.to_u64() + 7) / 8) * ((a.alto.to_u64() + 7) / 8) * 20 } else { 16 }, .Grafica)?
+    let guia: Option<motor.gpu.Tuberia> = if con_guia { .Some(g.tuberia(spv.guia)?) } else { .None }
+    let zonas = g.bufer(if con_guia { ((a.ancho.to_u64() + 15) / 16) * ((a.alto.to_u64() + 15) / 16) * TAM_ZONA } else { 16 }, .Grafica)?
+    let cache: Option<motor.gpu.Tuberia> = if con_cache { .Some(g.tuberia(spv.cache)?) } else { .None }
+    let casillas = casillas_cache(a)
+    let sitios = g.bufer(if con_cache { TAM_CASILLA << casillas } else { 16 }, .Grafica)?
+    let causticas: Option<Causticas> = if con_fotones {
+        let t = g.tuberia_con_curvas(spv.fotones, opciones_1(opciones), g.barridas, 0, opciones_2(opciones))?
+        let b = g.bufer(CABEZAS_FOTONES + a.causticas.to_u64() * 32, .Grafica)?
+        .Some(Causticas { programa: t, mapa: b })
+    } else { .None }
+    let cola_reparto = g.bufer(if cola_paso > 0 { cola_paso * 2 } else { 16 }, .Grafica)?
+    let limpiador: Option<motor.limpia.Limpiador> = .None
+    if a.limpiar { limpiador = .Some(motor.limpia.Limpiador.abre(mut g, planos, a.ancho, a.alto, a.prisa)?) }
+    let imagen: Vec<u8> = Vec.filled(sale * 4, 0)
+    let estable = prepara_estable(mut g, mut almacen, a, spv, opciones, mallas, objetos, e, n_huesos.to_u64(), n_pesos.to_u64())?
+    if estable.radio > 0 && hay_reflejos(e.materiales.view_of()) { crea_vivos(mut g, programas, opciones, a.detalle, mut estable)? }
+    guarda_cache_disco(mut g, mut cache_tub)
+    Render { g, a, filtro, trazador, piel, revelador, repartidor, ruleta, empeno, guia, zonas, cache, sitios, casillas, causticas, cola_reparto, cola_paso, almacen, mallas, por_caras: materiales_por_caras(e), imagenes, banco, objetos, escena_acel, r, subida, subida2, escena, panorama, taller, planos, brillo, salida, limpiador, estable, cache_tub, spv: move programas, crudos: [], imagen, avisados: avisos.len(), avisos }
+}
+
+/// Qué materiales distintos lleva cada malla con un material por cara. Vacío en las demás.
+priv fn materiales_por_caras(e: Escena) -> Vec<Vec<u32>> {
+    let todas: Vec<Vec<u32>> = Vec.with_capacity(e.mallas.len())
+    let vista: Vec<u64> = Vec.filled(e.materiales.len(), 0)
+    for i in 0..e.mallas.len() {
+        let suyos: Vec<u32> = []
+        for k in e.mallas[i].mats {
+            if k.to_u64() >= vista.len() || vista[k.to_u64()] == i + 1 { continue }
+            vista[k.to_u64()] = i + 1
+            suyos.push(k)
+        }
+        todas.push(suyos)
+    }
+    todas
+}
+
+/// Lo que un rayo de sombra o el paseo por la piel necesitan saber de una malla sin mirar sus caras.
+@derive(Copy, Eq)
+priv struct Caras { transparente: bool = false, translucido: bool = false }
+
+/// Se mira en cada instante: la animación puede cambiar cualquier material.
+priv fn mira_caras(por_caras: [Vec<u32>], materiales: [Material]) -> Vec<Caras> {
+    let todas: Vec<Caras> = Vec.with_capacity(por_caras.len())
+    for suyos in por_caras {
+        let c = Caras {}
+        for k in suyos {
+            if materiales[k.to_u64()].transparente() { c.transparente = true }
+            if materiales[k.to_u64()].translucido > 0.0 { c.translucido = true }
+        }
+        todas.push(c)
+    }
+    todas
+}
+
+// Después de comprueba_hebras hay una punta por hebra. Si están todas en
+// los múltiplos de la longitud media, los tramos y las tapas se repiten.
+priv fn puntos_por_hebra(m: Malla) -> u64 {
+    let n = m.n_vertices()
+    let hebras = n - m.n_tramos()
+    if n % hebras != 0 { return 0 }
+    let largo = n / hebras
+    for i in 1..=hebras { if m.vertices[8 * i * largo - 1] >= 0.0 { return 0 } }
+    largo
+}
+
+// Para un mismo largo, los índices de cada malla son un prefijo de los
+// de la mayor. Las hebras de largos mezclados conservan su lista propia.
+priv fn modelos_tubos(mallas: [Malla]) -> Vec<u64> {
+    let mayor: Map<u64, u64> = Map.new()
+    let modelos: Vec<u64> = Vec.with_capacity(mallas.len())
+    for i in 0..mallas.len() {
+        let m = mallas[i]
+        let largo = if m.curvas { puntos_por_hebra(m) } else { 0u64 }
+        modelos.push(largo)
+        if largo != 0 && m.n_vertices() >= mallas[mayor.lookup(largo) ?? i].n_vertices() { mayor.insert(largo, i) }
+    }
+    for i in 0..modelos.len() { modelos[i] = mayor.lookup(modelos[i]) ?? i }
+    modelos
+}
+
+priv fn sube_malla(mut g: motor.gpu.Gpu, mut al: motor.gpu.Almacen, mut sub: Subidor, m: Malla, imagenes: bool, compartidos: Option<motor.gpu.Trozo> = .None, compactar: bool = false) -> MallaGpu
+needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama, std.tasks.Tasks } fails { motor.gpu.Error } {
+    let v = if compactar {
+        assert m.curvas && m.cambia() && compartidos.is_some()
+        let vertices = vertices_tubos(m)
+        subidor_sube_f32(mut sub, mut g, mut al, vertices.view_of())?
+    } else { subidor_sube_f32(mut sub, mut g, mut al, m.vertices.view_of())? }
+    let i = if compartidos is .Some(tr) { tr } else { subidor_sube_u32(mut sub, mut g, mut al, m.indices.view_of())? }
+    let uv: u64 = 0
+    if imagenes && m.uv.len() != 0 {
+        if m.uv.len() != m.n_vertices() * 2 { fail motor.gpu.Error { donde: "faltan coordenadas de textura en la malla", codigo: 0 } }
+        uv = subidor_sube_f32(mut sub, mut g, mut al, m.uv.view_of())?.dir
+    }
+    let mats_en: Option<motor.gpu.Trozo> = if m.mats.len() > 0 { .Some(subidor_sube_u32(mut sub, mut g, mut al, m.mats.view_of())?) } else { .None }
+    let mats: u64 = if mats_en is .Some(tr) { tr.dir } else { 0 }
+    let pesos: u64 = if m.con_huesos() { subidor_sube_pares_u32(mut sub, mut g, mut al, m.huesos.view_of(), m.pesos.view_of())?.dir } else { 0 }
+    let formas: u64 = if m.n_formas > 0 { subidor_sube_u32(mut sub, mut g, mut al, m.formas.view_of())?.dir } else { 0 }
+    let puntos_tubo = if compactar { m.n_vertices().to_u32() } else { 0u32 }
+    let n = if compactar { (v.tam / 32).to_u32() } else { m.n_vertices().to_u32() }
+    let primitivas = if compartidos.is_some() { (i.tam / 12).to_u32() } else if m.curvas { m.n_tramos().to_u32() } else { m.n_triangulos().to_u32() }
+    let acel = if m.cambia() { motor.gpu.SIN_ACEL }
+               else if m.curvas { g.acel_curvas_en(mut al, v.dir, 32, n, i.dir, primitivas, false)? }
+               else { g.acel_malla_en(mut al, v.dir, 32, n, i.dir, primitivas, false)? }
+    MallaGpu { vertices: v, indices: i, uv, mats, mats_en, pesos, formas, n_formas: m.n_formas, escala_formas: m.escala_formas, acel, n, puntos_tubo, primitivas }
+}

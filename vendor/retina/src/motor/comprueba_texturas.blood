@@ -1,0 +1,593 @@
+// Comprobación numérica en la gráfica, sin limpieza ni revelado en la lectura.
+// Dos filas de cuadros. Arriba, emisión. Abajo, un sol de dirección (0.6, 0, 0.8).
+namespace motor.comprueba_texturas
+
+priv fn v3(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+
+priv fn cuadro(k: u64) -> motor.Malla {
+    let m = motor.Malla.vacia()
+    let us = [-0.25f32, -0.25, 1.25, -0.25, 0.0, 0.5]
+    for j in 0..4 {
+        let x = (j % 2).to_f32()
+        let y = (j / 2).to_f32()
+        let u = if k < 6 { us[k] } else if k == 6 { x * 4096.0 } else if k == 9 { 1.0 - x } else if k == 13 { 0.5 } else { x }
+        let v = if k == 3 { 1.25f32 } else if k == 5 { 0.5 } else if k < 6 { 0.25 } else if k == 6 { y * 4096.0 } else if k == 11 { 1.0 - y } else { y }
+        let p = v3((x - 0.5) * 0.5, y * (if k == 6 { 0.375f32 } else { 0.5 }) - 0.25, 0.0)
+        if k == 14 {
+            motor.formas.vertice(mut m, p, math.Vec3.Z, 255.0, -1.0)
+            m.uv.push(u)
+            m.uv.push(v)
+        } else {
+            motor.formas.vertice(mut m, p, math.Vec3.Z, u, v)
+        }
+    }
+    m.indices = [0, 1, 2, 2, 1, 3]
+    if k == 6 {
+        // En la franja de arriba un píxel abarca raíz de dos texeles en U al proyectar
+        // desde la cámara a (1.25, 0.4375, 0). El nivel 0 no tiene azul y el nivel 1 tiene 0.5.
+        for j in 0..4 {
+            let x = (j % 2).to_f32()
+            let y = (j / 2).to_f32()
+            let p = v3((x - 0.5) * 0.5, 0.125 + y * 0.125, 0.0)
+            motor.formas.vertice(mut m, p, math.Vec3.Z, 41.00576 * x, 0.25)
+        }
+        for i in [4u32, 5, 6, 6, 5, 7] { m.indices.push(i) }
+    }
+    if k == 10 {
+        m.huesos = Vec.filled(4, 0)
+        m.pesos = Vec.filled(4, 255)
+    }
+    m
+}
+
+priv fn cuatro_colores() -> image.Image {
+    image.Image { w: 2, h: 2, pixels: [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255] }
+}
+
+priv fn normal_fija() -> image.Image {
+    image.Image { w: 2, h: 2, pixels: [
+        204, 128, 230, 255, 204, 128, 230, 255, 204, 128, 230, 255, 204, 128, 230, 255
+    ] }
+}
+
+priv fn escena(nativas: bool) -> motor.Escena {
+    let e = motor.Escena.nueva()
+    let esquinas = e.imagen(cuatro_colores())
+    let color = e.imagen(image.Image { w: 1, h: 1, pixels: [128, 0, 255, 255] })
+    let normal = e.imagen(image.Image { w: 1, h: 1, pixels: [204, 128, 230, 255] })
+    let normal_y = e.imagen(image.Image { w: 1, h: 1, pixels: [128, 204, 230, 255] })
+    for k in 0..16 {
+        let m = motor.Material { base: math.Vec3.ONE, ior: 1.0, rugosidad: 1.0 }
+        if k < 8 {
+            m.base = math.Vec3.ZERO
+            m.emision = math.Vec3.ONE
+            m.adorno = true
+            m.mapa_emision = if k == 7 { color } else { esquinas }
+            // Sin esta copia una foto con varios bordes elige automáticamente la vía directa.
+            if nativas && k >= 1 && k <= 3 { m.mapa_emision = e.imagen(cuatro_colores()) }
+            if k == 1 || k == 3 { m.mapa_emision.u = .Sujeta }
+            if k == 2 { m.mapa_emision.u = .Espejo }
+            if k == 3 { m.mapa_emision.v = .Espejo }
+            if k == 6 {
+                // La misma foto sirve de color y de datos. El mapa normal es constante
+                // para poder cambiarle el borde sin cambiar el valor que debe dar.
+                m.mapa_base = esquinas
+                m.mapa_metal_rugosidad = esquinas
+                m.mapa_normal = e.imagen(normal_fija())
+                m.escala_normal = 0.0
+            }
+        } else if k < 14 {
+            m.mapa_normal = if k == 11 { normal_y } else { normal }
+            if k == 11 { m.escala_normal = 0.0 }
+            if k == 12 { m.escala_normal = 0.5 }
+        } else if k == 14 {
+            m.mapa_base = color
+            m.patron = .Vertices
+        } else {
+            m.metal = 0.5
+            m.rugosidad = 0.8
+            m.mapa_metal_rugosidad = if nativas {
+                e.imagen(image.Image { w: 1, h: 1, pixels: [0, 128, 230, 255] })
+            } else { normal }
+        }
+        let mat = e.material(m)
+        let forma = e.malla(cuadro(k))
+        let p = v3((k % 8).to_f32() * 0.5 - 1.75, 0.25 - (k / 8).to_f32() * 0.5, 0.0)
+        let obj = e.objeto(forma, mat, math.Transform.from_translation(p))
+        if k == 10 { e.objetos[obj].huesos = [math.Transform.from_rotation_z(3.14159265)] }
+    }
+    if nativas {
+        // Novena vista. Al pasar al filtro separado cambiaremos de foto, con el mismo valor.
+        let otra = e.imagen(normal_fija())
+        otra.u = .Espejo
+        let _ = e.material(motor.Material { mapa_normal: otra })
+    }
+    e.camara = motor.Camara { ojo: v3(0.0, 0.0, 4.0), mira: math.Vec3.ZERO, fov: 14.250033 }
+    e.cielo = motor.Cielo { sol: v3(0.6, 0.0, 0.8), luz_sol: math.Vec3.splat(3.14159265), radio_sol: 0.0 }
+    e
+}
+
+// Una fuente con color de vértice además del mapa. La luz que llega al suelo debe ser
+// la misma si sustituimos el mapa por el color del único texel que cubren las UV.
+priv fn luz_directa(modo: motor.FiltroImagenes) -> bool
+needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError, motor.gpu.Error } {
+    let e = motor.Escena.nueva()
+    let suelo = e.malla(motor.formas.suelo(20.0, 20.0))
+    let mate = e.material(motor.Material { base: math.Vec3.ONE, ior: 1.0 })
+    let _ = e.objeto(suelo, mate, math.Transform.IDENTITY)
+    let foco = motor.formas.suelo(1.0, 1.0)
+    for i in 0..4 {
+        foco.vertices[i * 8 + 3] = 255.0
+        foco.vertices[i * 8 + 7] = -1.0
+        foco.uv.push(0.75)
+        foco.uv.push(0.5)
+    }
+    let panel = e.malla(foco)
+    let foto = e.imagen(image.Image { w: 2, h: 1, pixels: [255, 0, 0, 255, 0, 255, 0, 255] })
+    let fuente = e.material(motor.Material { patron: .Vertices, emision: math.Vec3.splat(6.0), mapa_emision: foto })
+    let _ = e.objeto(panel, fuente, math.Transform.from_translation(v3(0.0, 1.6, 0.0)))
+    e.camara = motor.Camara { ojo: v3(0.0, 1.0, 1.6), mira: math.Vec3.ZERO, fov: 8.0 }
+    let a = motor.Ajustes { filtro_imagenes: modo, ancho: 128, alto: 128, trozos: 1, muestras: 8, rebotes: 0, limpiar: false, validar: true }
+    let r = motor.Render.nuevo(a, e, motor.Shaders.lee("shaders")?)?
+    defer r.cierra()
+    let _ = r.fotograma(mut e, 0, { _, mut _x => () })?
+    let mapa = r.luz_en(56, 56, 16)?
+    e.materiales[fuente.to_u64()].mapa_emision = motor.Textura {}
+    e.materiales[fuente.to_u64()].emision = v3(0.0, 6.0, 0.0)
+    let _ = r.fotograma(mut e, 0, { _, mut _x => () })?
+    let verde = r.luz_en(56, 56, 16)?
+    let bien = verde.y > 0.1 && verde.distance(mapa) < 0.0001
+    std.sys.Stdio.write_out("${if bien { "bien" } else { "MAL" }} luz directa: ${mapa.y}, esperado ${verde.y}\n")?
+    bien
+}
+
+// Lo que pide un importador para que una imagen se lea y un relieve se ilumine como en Blender. Los valores de luz salen de
+// Cycles 5.2 con el mismo cuadro y la misma cámara: el 5 se ve con 7 grados de lado. Con la lectura de siempre los dos primeros
+// darían 1 y 0,959.
+priv fn como_blender(modo: motor.FiltroImagenes) -> u8
+needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError, motor.gpu.Error } {
+    let e = motor.Escena.nueva()
+    let inclina = motor.Textura { texeles: .Originales, ..e.imagen(image.Image { w: 1, h: 1, pixels: [204, 128, 230, 255] }) }
+    let tumba = motor.Textura { texeles: .Originales, ..e.imagen(image.Image { w: 1, h: 1, pixels: [240, 128, 180, 255] }) }
+    let rojo = motor.Textura { texeles: .Originales, srgb_despues: true, ..e.imagen(image.Image { w: 2, h: 1, pixels: [255, 0, 0, 255, 0, 0, 0, 255] }) }
+    let velo = motor.Textura { texeles: .Asociados, separa_alfa: true, srgb_despues: true, ..e.imagen(image.Image { w: 2, h: 1, pixels: [255, 0, 0, 128, 0, 255, 0, 255] }) }
+    // 1000, 2000 y 3000 de 65535. Con 8 bits serían 4, 8 y 12 de 255.
+    let fina: Vec<u8> = [1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 16, 0, 0, 0, 232, 3, 208, 7, 184, 11, 255, 255]
+    let alta = motor.Textura { imagen: e.nivel_original(1, fina.view_of()) catch { _ => 0u32 }, texeles: .AltaPrecision }
+    let mate = motor.Material { base: math.Vec3.ONE, ior: 1.0, rugosidad: 1.0 }
+    let luz = motor.Material { base: math.Vec3.ZERO, emision: math.Vec3.ONE, adorno: true, ior: 1.0, rugosidad: 1.0 }
+    let materiales: Vec<motor.Material> = [
+        motor.Material { mapa_normal: inclina, ..mate }
+        motor.Material { mapa_normal: inclina, escala_normal: 0.5, ..mate }
+        motor.Material { mapa_normal: inclina, escala_normal: 2.0, ..mate }
+        motor.Material { mapa_normal: tumba, ..mate }
+        motor.Material { mapa_normal: tumba, metal: 1.0, rugosidad: 0.2, ..mate }
+        motor.Material { mapa_normal: inclina, metal: 1.0, rugosidad: 0.5, ..mate }
+        motor.Material { mapa_emision: rojo, ..luz }
+        motor.Material { mapa_emision: velo, ..luz }
+        motor.Material { mapa_emision: alta, ..luz }
+    ]
+    for k in 0..9 {
+        let f = motor.Malla.vacia()
+        for j in 0..4 {
+            let x = (j % 2).to_f32()
+            let y = (j / 2).to_f32()
+            // En los tres últimos, justo entre los dos texeles
+            motor.formas.vertice(mut f, v3((x - 0.5) * 0.5, (y - 0.5) * 0.5, 0.0), math.Vec3.Z, if k < 6 { x } else { 0.5 }, y)
+        }
+        f.indices = [0, 1, 2, 2, 1, 3]
+        let _ = e.objeto(e.malla(f), e.material(materiales[k]), math.Transform.from_translation(v3(k.to_f32() * 0.5 - 2.0, 0.0, 0.0)))
+    }
+    // Ángulo con que 64 píxeles de alto cubren 0,5 a una distancia de 4
+    e.camara = motor.Camara { ojo: v3(0.0, 0.0, 4.0), mira: math.Vec3.ZERO, fov: 7.152669 }
+    let negro = motor.Cielo { cenit: math.Vec3.ZERO, horizonte: math.Vec3.ZERO, suelo: math.Vec3.ZERO, radio_sol: 0.0 }
+    let sol = math.Vec3.splat(3.14159265)
+    let blanco = math.Vec3.ONE
+    let a = motor.Ajustes { filtro_imagenes: modo, exacto: true, ancho: 576, alto: 64, trozos: 4, muestras: 128, rebotes: 2, limpiar: false, validar: true }
+    let r = motor.Render.nuevo(a, e, motor.Shaders.lee("shaders")?)?
+    defer r.cierra()
+    let mal: u8 = 0
+    let tomas: Vec<(motor.Cielo, str, Vec<(u32, math.Vec3)>)> = [
+        (motor.Cielo { sol: v3(0.6, 0.0, 0.8), luz_sol: sol, ..negro }, "sol alto", [
+            (0, math.Vec3.splat(0.99042)), (1, math.Vec3.splat(0.94659)), (2, math.Vec3.splat(0.90942)),
+            (6, v3(0.21404, 0.0, 0.0)), (7, v3(0.09133, 0.40082, 0.0)), (8, v3(0.015259, 0.030518, 0.045777))])
+        (motor.Cielo { sol: v3(0.96, 0.0, 0.28), luz_sol: sol, ..negro }, "sol rasante", [(0, math.Vec3.splat(0.68009)), (3, math.Vec3.splat(0.52246))])
+        (motor.Cielo { sol: v3(0.96, 0.0, -0.28), luz_sol: sol, ..negro }, "sol por detrás", [(0, math.Vec3.ZERO), (3, math.Vec3.ZERO)])
+        (motor.Cielo { cenit: blanco, horizonte: blanco, suelo: blanco, ..negro }, "metal bajo un cielo blanco", [(4, math.Vec3.splat(0.57243)), (5, math.Vec3.splat(0.75702))])
+    ]
+    for (cielo, nombre, casos) in tomas {
+        e.cielo = cielo
+        let _ = r.fotograma(mut e, 0, { _, mut _x => () })?
+        for (k, valor) in casos {
+            let v = r.luz_en(k * 64 + 24, 24, 16)?
+            let bien = v.distance(valor) < (if k == 4 || k == 5 { 0.004f32 } else if k == 8 { 0.00005 } else { 0.0005 })
+            if !bien { mal += 1 }
+            std.sys.Stdio.write_out("${if bien { "bien" } else { "MAL" }} como Blender, $nombre, cuadro $k: ${v.x} ${v.y} ${v.z}, esperado ${valor.x} ${valor.y} ${valor.z}\n")?
+        }
+    }
+    // Desde el otro lado y a 15 grados del suelo, la normal del cuadro 3 da la espalda a la cámara. El difuso de Cycles es el mismo
+    // que de frente. Girar esa normal hacia la cámara lo cambiaría.
+    e.camara = motor.Camara { ojo: v3(-4.3637033, 0.0, 1.0352762), mira: v3(-0.5, 0.0, 0.0), fov: 7.152669 }
+    e.cielo = motor.Cielo { sol: v3(0.6, 0.0, 0.8), luz_sol: sol, ..negro }
+    let _ = r.fotograma(mut e, 0, { _, mut _x => () })?
+    let v = r.luz_en(284, 28, 8)?
+    let bien = v.distance(math.Vec3.splat(0.82038)) < 0.0005
+    if !bien { mal += 1 }
+    std.sys.Stdio.write_out("${if bien { "bien" } else { "MAL" }} como Blender, la normal da la espalda a la cámara: ${v.x} ${v.y} ${v.z}, esperado 0.82038\n")?
+    mal
+}
+
+// La luz por dentro con `exacto`, en dos cajas de un naranja muy vivo: una lisa y otra pulida y con relieve. Los valores son de
+// Cycles 5.2 con las mismas cajas y la misma cámara.
+priv fn dentro_como_blender(modo: motor.FiltroImagenes) -> u8
+needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError, motor.gpu.Error } {
+    let e = motor.Escena.nueva()
+    let inclina = motor.Textura { texeles: .Originales, ..e.imagen(image.Image { w: 1, h: 1, pixels: [204, 128, 230, 255] }) }
+    let naranja = motor.Material { base: v3(0.9, 0.4, 0.08), rugosidad: 0.4, translucido: 1.0, alcance: v3(0.03, 0.012, 0.006) }
+    let pulido = motor.Material { rugosidad: 0.15, mapa_normal: inclina, ..naranja }
+    // Solo la cara de arriba lleva UV, y por tanto relieve. Al medir en Blender hay que dejar lisos los lados con otro material: sin UV se
+    // inventa una tangente y también los inclina.
+    let caras: Vec<(math.Vec3, math.Vec3, math.Vec3)> = [
+        (math.Vec3.Z, math.Vec3.X, math.Vec3.Y), (v3(0.0, 0.0, -1.0), math.Vec3.Y, math.Vec3.X), (math.Vec3.X, math.Vec3.Y, math.Vec3.Z)
+        (v3(-1.0, 0.0, 0.0), math.Vec3.Z, math.Vec3.Y), (math.Vec3.Y, math.Vec3.Z, math.Vec3.X), (v3(0.0, -1.0, 0.0), math.Vec3.X, math.Vec3.Z)
+    ]
+    let caja = motor.Malla.vacia()
+    for c in 0..6 {
+        let (n, u, v) = caras[c]
+        for j in 0..4 {
+            let x = (j % 2).to_f32()
+            let y = (j / 2).to_f32()
+            let q = n.add(u.scale(2.0 * x - 1.0)).add(v.scale(2.0 * y - 1.0))
+            motor.formas.vertice(mut caja, v3(0.2 * q.x, 0.2 * q.y, 0.25 * q.z - 0.25), n, if c == 0 { x } else { 0.0 }, if c == 0 { 1.0 - y } else { 0.0 })
+        }
+        for i in [0u32, 1, 2, 2, 1, 3] { caja.indices.push(c.to_u32() * 4 + i) }
+    }
+    let malla = e.malla(caja)
+    let _ = e.objeto(malla, e.material(naranja), math.Transform.from_translation(v3(1.5, 0.0, 0.0)))
+    let _ = e.objeto(malla, e.material(pulido), math.Transform.from_translation(v3(2.0, 0.0, 0.0)))
+    e.camara = motor.Camara { ojo: v3(0.0, 0.0, 4.0), mira: math.Vec3.ZERO, fov: 7.152669 }
+    let negro = motor.Cielo { cenit: math.Vec3.ZERO, horizonte: math.Vec3.ZERO, suelo: math.Vec3.ZERO, radio_sol: 0.0 }
+    let blanco = math.Vec3.ONE
+    let ajustes = motor.Ajustes { filtro_imagenes: modo, exacto: true, ancho: 576, alto: 64, trozos: 32, muestras: 64, rebotes: 8, limpiar: false, validar: true }
+    let r = motor.Render.nuevo(ajustes, e, motor.Shaders.lee("shaders")?)?
+    defer r.cierra()
+    let mal: u8 = 0
+    let tomas: Vec<(motor.Cielo, str, Vec<math.Vec3>)> = [
+        (motor.Cielo { sol: v3(0.6, 0.0, 0.8), luz_sol: math.Vec3.splat(3.14159265), ..negro }, "sol", [v3(0.72137, 0.40357, 0.18709), v3(0.69148, 0.30687, 0.05676)])
+        (motor.Cielo { cenit: blanco, horizonte: blanco, suelo: blanco, ..negro }, "cielo blanco", [v3(0.96557, 0.37203, 0.10139), v3(0.8396, 0.31672, 0.09729)])
+    ]
+    for (cielo, luz, valores) in tomas {
+        e.cielo = cielo
+        let _ = r.fotograma(mut e, 0, { _, mut _x => () })?
+        for k in 0..2 {
+            let v = r.luz_en(k.to_u32() * 64 + 472, 24, 16)?
+            let bien = v.distance(valores[k]) < 0.01
+            if !bien { mal += 1 }
+            std.sys.Stdio.write_out("${if bien { "bien" } else { "MAL" }} luz por dentro como Blender, $luz, ${if k == 0 { "lisa" } else { "con relieve" }}: ${v.x} ${v.y} ${v.z}, esperado ${valores[k].x} ${valores[k].y} ${valores[k].z}\n")?
+        }
+    }
+    mal
+}
+
+// El barniz con `exacto`: cuánto quita a lo de debajo y qué relieve sigue. Los valores son de Cycles 5.2 en la misma fila de cuadros
+// y con la misma cámara.
+priv fn barniz_como_blender(modo: motor.FiltroImagenes) -> u8
+needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError, motor.gpu.Error } {
+    let e = motor.Escena.nueva()
+    let a = motor.Textura { texeles: .Originales, ..e.imagen(image.Image { w: 1, h: 1, pixels: [204, 128, 230, 255] }) }
+    let b = motor.Textura { texeles: .Originales, ..e.imagen(image.Image { w: 1, h: 1, pixels: [128, 84, 247, 255] }) }
+    let gris = motor.Material { base: math.Vec3.splat(0.7), rugosidad: 0.4, barniz: 1.0, barniz_rugosidad: 0.1 }
+    let materiales: Vec<motor.Material> = [
+        gris
+        motor.Material { mapa_normal: a, ..gris }
+        motor.Material { mapa_normal: a, mapa_normal_barniz: a, ..gris }
+        motor.Material { mapa_normal_barniz: b, ..gris }
+        motor.Material { mapa_normal: a, escala_normal: 0.5, mapa_normal_barniz: b, escala_normal_barniz: 2.0, ..gris }
+        motor.Material { mapa_normal: a, base: v3(0.9, 0.6, 0.2), metal: 1.0, rugosidad: 0.3, barniz_rugosidad: 0.2, ..gris }
+        motor.Material { base: v3(0.6, 0.1, 0.1), barniz: 0.5, barniz_rugosidad: 0.5, ..gris }
+    ]
+    let nombres = ["liso", "relieve solo debajo", "el mismo relieve", "relieve solo en el barniz", "dos relieves", "sobre metal", "a medias"]
+    for k in 0..materiales.len() {
+        let f = motor.Malla.vacia()
+        for j in 0..4 {
+            let x = (j % 2).to_f32()
+            let y = (j / 2).to_f32()
+            motor.formas.vertice(mut f, v3((x - 0.5) * 0.5, (y - 0.5) * 0.5, 0.0), math.Vec3.Z, x, 1.0 - y)
+        }
+        f.indices = [0, 1, 2, 2, 1, 3]
+        let _ = e.objeto(e.malla(f), e.material(materiales[k]), math.Transform.from_translation(v3(k.to_f32() * 0.5 - 2.0, 0.0, 0.0)))
+    }
+    e.camara = motor.Camara { ojo: v3(0.0, 0.0, 4.0), mira: math.Vec3.ZERO, fov: 7.152669 }
+    let negro = motor.Cielo { cenit: math.Vec3.ZERO, horizonte: math.Vec3.ZERO, suelo: math.Vec3.ZERO, radio_sol: 0.0 }
+    let blanco = math.Vec3.ONE
+    let ajustes = motor.Ajustes { filtro_imagenes: modo, exacto: true, ancho: 576, alto: 64, trozos: 8, muestras: 256, rebotes: 8, limpiar: false, validar: true }
+    let r = motor.Render.nuevo(ajustes, e, motor.Shaders.lee("shaders")?)?
+    defer r.cierra()
+    let mal: u8 = 0
+    let tomas: Vec<(motor.Cielo, str, Vec<math.Vec3>)> = [
+        (motor.Cielo { sol: v3(0.6, 0.0, 0.8), luz_sol: math.Vec3.splat(3.14159265), ..negro }, "sol", [
+            math.Vec3.splat(0.51834), math.Vec3.splat(0.76805), math.Vec3.splat(0.70677), math.Vec3.splat(0.52579),
+            math.Vec3.splat(1.00343), v3(0.11934, 0.08044, 0.02907), v3(0.55044, 0.17345, 0.17345)])
+        (motor.Cielo { cenit: blanco, horizonte: blanco, suelo: blanco, ..negro }, "cielo blanco", [
+            math.Vec3.splat(0.72374), math.Vec3.splat(0.60791), math.Vec3.splat(0.60738), math.Vec3.splat(0.72330),
+            math.Vec3.splat(0.69237), v3(0.78161, 0.53274, 0.20416), v3(0.62282, 0.15158, 0.15158)])
+    ]
+    for (cielo, luz, valores) in tomas {
+        e.cielo = cielo
+        let _ = r.fotograma(mut e, 0, { _, mut _x => () })?
+        for k in 0..valores.len() {
+            let v = r.luz_en(k.to_u32() * 64 + 24, 24, 16)?
+            let bien = v.distance(valores[k]) < 0.004
+            if !bien { mal += 1 }
+            std.sys.Stdio.write_out("${if bien { "bien" } else { "MAL" }} barniz como Blender, $luz, ${nombres[k]}: ${v.x} ${v.y} ${v.z}, esperado ${valores[k].x} ${valores[k].y} ${valores[k].z}\n")?
+        }
+    }
+    mal
+}
+
+// Metal rugoso de color con `exacto`: la luz que rebota varias veces en sus valles toma su color. Sin eso el cobre a rugosidad 1 sale un
+// 11 % más claro. Los valores son de Cycles 5.2 en la misma fila de cuadros y con la misma cámara.
+priv fn metal_como_blender(modo: motor.FiltroImagenes) -> u8
+needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError, motor.gpu.Error } {
+    let e = motor.Escena.nueva()
+    let oro = v3(1.0, 0.77, 0.34)
+    let cobre = v3(0.95, 0.64, 0.54)
+    let metales: Vec<(str, math.Vec3, f32)> = [("oro a 0,9", oro, 0.9), ("oro a 1", oro, 1.0), ("cobre a 0,9", cobre, 0.9), ("cobre a 1", cobre, 1.0)]
+    for k in 0..metales.len() {
+        let f = motor.Malla.vacia()
+        for j in 0..4 {
+            let x = (j % 2).to_f32()
+            let y = (j / 2).to_f32()
+            motor.formas.vertice(mut f, v3((x - 0.5) * 0.5, (y - 0.5) * 0.5, 0.0), math.Vec3.Z, x, 1.0 - y)
+        }
+        f.indices = [0, 1, 2, 2, 1, 3]
+        let m = motor.Material { base: metales[k].1, metal: 1.0, rugosidad: metales[k].2 }
+        let _ = e.objeto(e.malla(f), e.material(m), math.Transform.from_translation(v3(k.to_f32() * 0.5 - 0.75, 0.0, 0.0)))
+    }
+    e.camara = motor.Camara { ojo: v3(0.0, 0.0, 4.0), mira: math.Vec3.ZERO, fov: 7.152669 }
+    let negro = motor.Cielo { cenit: math.Vec3.ZERO, horizonte: math.Vec3.ZERO, suelo: math.Vec3.ZERO, radio_sol: 0.0 }
+    let blanco = math.Vec3.ONE
+    let ajustes = motor.Ajustes { filtro_imagenes: modo, exacto: true, ancho: 256, alto: 64, trozos: 8, muestras: 256, rebotes: 8, limpiar: false, validar: true }
+    let r = motor.Render.nuevo(ajustes, e, motor.Shaders.lee("shaders")?)?
+    defer r.cierra()
+    let mal: u8 = 0
+    let tomas: Vec<(motor.Cielo, str, Vec<math.Vec3>)> = [
+        (motor.Cielo { sol: v3(0.6, 0.0, 0.8), luz_sol: math.Vec3.splat(3.14159265), ..negro }, "sol", [
+            v3(0.71444, 0.43632, 0.13476), v3(0.72407, 0.40045, 0.10884),
+            v3(0.69220, 0.34682, 0.26887), v3(0.63542, 0.28391, 0.21386)])
+        (motor.Cielo { cenit: blanco, horizonte: blanco, suelo: blanco, ..negro }, "cielo blanco", [
+            v3(0.99969, 0.61055, 0.18862), v3(0.99997, 0.55305, 0.15035),
+            v3(0.89993, 0.45092, 0.34959), v3(0.87856, 0.39257, 0.29573)])
+    ]
+    for (cielo, luz, valores) in tomas {
+        e.cielo = cielo
+        let _ = r.fotograma(mut e, 0, { _, mut _x => () })?
+        for k in 0..valores.len() {
+            let v = r.luz_en(k.to_u32() * 64 + 24, 24, 16)?
+            let bien = v.distance(valores[k]) < 0.03
+            if !bien { mal += 1 }
+            std.sys.Stdio.write_out("${if bien { "bien" } else { "MAL" }} metal como Blender, $luz, ${metales[k].0}: ${v.x} ${v.y} ${v.z}, esperado ${valores[k].x} ${valores[k].y} ${valores[k].z}\n")?
+        }
+    }
+    mal
+}
+
+// Metal a medias con `exacto`: Cycles mezcla un dieléctrico entero y un metal entero, así que al difuso solo le quita luz el
+// reflejo del dieléctrico. Si se la quita el de la mezcla, un gris con metal 0,5 sale un 17 % más oscuro al sol.
+// Los valores son de Cycles 5.1 en la misma fila de cuadros y con la misma cámara; los de `metal_como_blender` le salen iguales.
+priv fn metal_a_medias_como_blender(modo: motor.FiltroImagenes) -> u8
+needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError, motor.gpu.Error } {
+    let e = motor.Escena.nueva()
+    let gris = v3(0.8, 0.8, 0.8)
+    let casos: Vec<(str, math.Vec3, f32, f32)> = [("gris, metal 0,5 a 0,5", gris, 0.5, 0.5), ("cobre, metal 0,5 a 0,5", v3(0.95, 0.64, 0.54), 0.5, 0.5),
+        ("gris, metal 0,25 a 0,3", gris, 0.25, 0.3), ("oro, metal 0,75 a 0,7", v3(1.0, 0.77, 0.34), 0.75, 0.7)]
+    for k in 0..casos.len() {
+        let f = motor.Malla.vacia()
+        for j in 0..4 {
+            let x = (j % 2).to_f32()
+            let y = (j / 2).to_f32()
+            motor.formas.vertice(mut f, v3((x - 0.5) * 0.5, (y - 0.5) * 0.5, 0.0), math.Vec3.Z, x, 1.0 - y)
+        }
+        f.indices = [0, 1, 2, 2, 1, 3]
+        let m = motor.Material { base: casos[k].1, metal: casos[k].2, rugosidad: casos[k].3 }
+        let _ = e.objeto(e.malla(f), e.material(m), math.Transform.from_translation(v3(k.to_f32() * 0.5 - 0.75, 0.0, 0.0)))
+    }
+    e.camara = motor.Camara { ojo: v3(0.0, 0.0, 4.0), mira: math.Vec3.ZERO, fov: 7.152669 }
+    let negro = motor.Cielo { cenit: math.Vec3.ZERO, horizonte: math.Vec3.ZERO, suelo: math.Vec3.ZERO, radio_sol: 0.0 }
+    let blanco = math.Vec3.ONE
+    let ajustes = motor.Ajustes { filtro_imagenes: modo, exacto: true, ancho: 256, alto: 64, trozos: 8, muestras: 256, rebotes: 8, limpiar: false, validar: true }
+    let r = motor.Render.nuevo(ajustes, e, motor.Shaders.lee("shaders")?)?
+    defer r.cierra()
+    let mal: u8 = 0
+    let tomas: Vec<(motor.Cielo, str, Vec<math.Vec3>)> = [
+        (motor.Cielo { sol: v3(0.6, 0.0, 0.8), luz_sol: math.Vec3.splat(3.14159265), ..negro }, "sol", [
+            v3(0.46205, 0.46205, 0.46205), v3(0.63946, 0.42934, 0.36262),
+            v3(0.51963, 0.51963, 0.51963), v3(1.01638, 0.73042, 0.29155)])
+        (motor.Cielo { cenit: blanco, horizonte: blanco, suelo: blanco, ..negro }, "cielo blanco", [
+            v3(0.79672, 0.79672, 0.79672), v3(0.94905, 0.63681, 0.53799),
+            v3(0.80562, 0.80562, 0.80562), v3(1.00013, 0.72207, 0.29040)])
+    ]
+    for (cielo, luz, valores) in tomas {
+        e.cielo = cielo
+        let _ = r.fotograma(mut e, 0, { _, mut _x => () })?
+        for k in 0..valores.len() {
+            let v = r.luz_en(k.to_u32() * 64 + 24, 24, 16)?
+            let bien = v.distance(valores[k]) < 0.03
+            if !bien { mal += 1 }
+            std.sys.Stdio.write_out("${if bien { "bien" } else { "MAL" }} metal a medias como Blender, $luz, ${casos[k].0}: ${v.x} ${v.y} ${v.z}, esperado ${valores[k].x} ${valores[k].y} ${valores[k].z}\n")?
+        }
+    }
+    mal
+}
+
+// Compara toda la carta, incluidas las costuras, con el mismo muestreo y
+// revelado. Las pruebas numéricas posteriores comprueban además la luz en crudo.
+priv fn mismos_pixeles(r: motor.Render, mut e: motor.Escena, camino: motor.gpu.Camino) -> bool
+needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError, motor.gpu.Error } {
+    let a = motor.Ajustes { camino, ..r.a }
+    let otro = motor.Render.nuevo(a, e, motor.Shaders.lee("shaders")?)?
+    defer otro.cierra()
+    assert otro.g.camino == camino
+    let _ = otro.fotograma(mut e, 0, { _, mut _x => () })?
+    // Cada compilador ordena las cuentas a su manera y la luz puede diferir en la última cifra (una cienmilésima en la L4). Si cae justo
+    // entre dos niveles de 8 bits, el píxel cambia en uno. Una lectura equivocada cambia mucho más.
+    let distintos = 0u64
+    let por_redondeo = 0u64
+    for i in 0..r.imagen.len() / 4 {
+        let mayor = 0u8
+        for j in 0..4 {
+            let k = 4 * i + j
+            mayor = std.num.max(mayor, std.num.max(r.imagen[k], otro.imagen[k]) - std.num.min(r.imagen[k], otro.imagen[k]))
+        }
+        if mayor > 1 { distintos += 1 } else if mayor == 1 { por_redondeo += 1 }
+    }
+    let bien = distintos == 0 && por_redondeo * 1000 < r.imagen.len() / 4
+    std.sys.Stdio.write_out("${if bien { "bien" } else { "MAL" }} ${r.g.camino.nombre()} y ${camino.nombre()}, $distintos píxeles distintos y $por_redondeo a un nivel, de ${r.imagen.len() / 4}\n")?
+    bien
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let modo: motor.FiltroImagenes = if args.len() == 0 { .Automatico } else if args[0] == "vulkan" { .Vulkan } else if args[0] == "directo" { .Directo } else {
+        std.sys.Stdio.eprintln("uso: motor.comprueba_texturas [vulkan|directo]")
+        return 2
+    }
+    let nativas = modo == .Vulkan
+    let e = escena(nativas)
+    let nombres = ["repetir", "sujetar", "espejo U", "espejo V", "costura", "bilineal", "último mip", "sRGB", "normal", "UV reflejadas", "hueso girado", "escala cero", "media escala", "UV degeneradas", "color y UV", "verde y azul"]
+    let medio = math.Vec3.splat(0.5)
+    // La media 0,5 se guarda como código sRGB 188 en el último nivel de RGBA8.
+    let ultimo = if nativas { math.Vec3.splat(std.f32.pow((188.0 / 255.0 + 0.055) / 1.055, 2.4)) } else { medio }
+    let inv = math.Vec3.splat(0.28225)
+    let plano = math.Vec3.splat(0.8)
+    let esperado: Vec<math.Vec3> = [
+        math.Vec3.Y, math.Vec3.X, math.Vec3.Y, math.Vec3.Z, v3(0.5, 0.5, 0.0), medio, ultimo, v3(0.21586, 0.0, 1.0),
+        math.Vec3.ONE, inv, inv, plano, math.Vec3.splat(0.95928), plano, v3(0.172688, 0.0, 0.0), math.Vec3.ZERO
+    ]
+    provide { std.Unsafe, std.tasks.PoolTasks } {
+        provide { motor.nativo.Win, motor.nativo.Llama } {
+            try {
+                let a = motor.Ajustes { filtro_imagenes: modo, ancho: 512, alto: 128, trozos: 1, muestras: 4, rebotes: 0, limpiar: false, validar: true }
+                let r = motor.Render.nuevo(a, e, motor.Shaders.lee("shaders")?)?
+                defer r.cierra()
+                let memoria = r.g.reservado
+                let local = r.g.reservado_local
+                let _ = r.fotograma(mut e, 0, { _, mut _x => () })?
+                std.sys.Stdio.write_out("Trazador ${r.g.camino.nombre()}, validación de Vulkan activa\n")?
+                let mal: u8 = 0
+                let camino = r.g.camino
+                let contrasta = nativas && camino != .Calculo
+                let antes: Vec<u8> = if contrasta { r.imagen.clone() } else { [] }
+                if contrasta {
+                    // Compara antes de adaptar. Otra especialización puede ocultar un fallo del trazador inicial.
+                    if !mismos_pixeles(r, mut e, .Calculo)? { mal += 1 }
+                    if r.g.camino == .Ser && !mismos_pixeles(r, mut e, .Rayos)? { mal += 1 }
+                }
+                let valores: Vec<math.Vec3> = []
+                for i in 0..16 { valores.push(r.luz_en((i % 8).to_u32() * 64 + 28, (i / 8).to_u32() * 64 + 28, 8)?) }
+                let azul = r.luz_en(412, 4, 8)?.z
+                // Para el último cuadro, la misma rugosidad y metal puestos a mano.
+                e.materiales[15].mapa_metal_rugosidad = motor.Textura {}
+                e.materiales[15].metal = 0.5 * 230.0 / 255.0
+                e.materiales[15].rugosidad = 0.8 * 128.0 / 255.0
+                let _ = r.fotograma(mut e, 0, { _, mut _x => () })?
+                esperado[15] = r.luz_en(476, 92, 8)?
+                let trilineal = std.f32.abs(azul - 0.25) < 0.002
+                if !trilineal { mal += 1 }
+                std.sys.Stdio.write_out("${if trilineal { "bien" } else { "MAL" }} entre dos niveles: azul $azul, esperado 0.25\n")?
+                for i in 0..16 {
+                    let v = valores[i]
+                    let d = v.distance(esperado[i])
+                    let bien = d < 0.003
+                    if !bien { mal += 1 }
+                    std.sys.Stdio.write_out("${if bien { "bien" } else { "MAL" }} ${nombres[i]}: ${v.x} ${v.y} ${v.z}, error $d\n")?
+                }
+                // Invertir X en la instancia invierte la tangente. Invertir U en la isla
+                // conserva la dirección de −V, que tras un cuarto de vuelta apunta a +X.
+                e.objetos[8].t = math.Transform.from_translation(v3(-1.75, -0.25, 0.0)).mul(math.Transform.from_scale(v3(-0.9, 1.0, 1.0)))
+                e.objetos[9].t = math.Transform.from_translation(v3(-1.25, -0.25, 0.0)).mul(math.Transform.from_rotation_z(1.57079633))
+                e.materiales[9].mapa_normal = e.materiales[11].mapa_normal
+                // Un píxel cubre 128 texeles del cuadro 6. Al moverlo una fracción de
+                // píxel, incluso una lectura puntual debe seguir dando el color medio.
+                // El nivel ya se contrastó con su valor teórico. Aquí medimos si varía.
+                let referencia = if nativas { valores[6] } else { medio }
+                let peor: f32 = 0.0
+                for n in 1..=8u32 {
+                    e.objetos[6].t = math.Transform.from_translation(v3(1.25 + 0.000879 * n.to_f32(), 0.25, 0.0))
+                    let _ = r.fotograma(mut e, n, { _, mut _x => () })?
+                    let muestra = r.luz_en(416, 32, 1)?
+                    peor = std.num.max(peor, muestra.distance(referencia))
+                }
+                let estable = peor < 0.0001
+                if !estable { mal += 1 }
+                std.sys.Stdio.write_out("${if estable { "bien" } else { "MAL" }} mip en movimiento: error máximo $peor en 8 fotogramas\n")?
+                let ejes = ["instancia reflejada", "bitangente con U invertida"]
+                for k in 0..2 {
+                    let v = r.luz_en(k.to_u32() * 64 + 28, 92, 8)?
+                    let valor = if k == 0 { inv } else { math.Vec3.ONE }
+                    let bien = v.distance(valor) < 0.003
+                    if !bien { mal += 1 }
+                    std.sys.Stdio.write_out("${if bien { "bien" } else { "MAL" }} ${ejes[k]}: ${v.x}, esperado ${valor.x}\n")?
+                }
+                // En el cuadro 11, la fila cero queda arriba (+Y en la escena).
+                // El verde alto (128, 204, 230) debe apuntar justo hacia este sol.
+                e.materiales[11].escala_normal = 1.0
+                e.cielo.sol = v3(0.0, 0.6, 0.8)
+                let _ = r.fotograma(mut e, 0, { _, mut _x => () })?
+                let arriba = r.luz_en(220, 92, 8)?
+                let verde = arriba.distance(math.Vec3.ONE) < 0.003
+                if !verde { mal += 1 }
+                std.sys.Stdio.write_out("${if verde { "bien" } else { "MAL" }} verde hacia la fila 0: ${arriba.x}, esperado 1\n")?
+                // El cuadro 6 cubre tanto el último nivel como una mezcla fraccionaria.
+                // Al cambiar un borde en mitad de la toma, los filtros se separan.
+                e.objetos[6].t = math.Transform.from_translation(v3(1.25, 0.25, 0.0))
+                e.cielo.sol = v3(0.6, 0.0, 0.8)
+                e.materiales[6].base = math.Vec3.ONE
+                e.materiales[6].emision = math.Vec3.splat(0.125)
+                e.materiales[6].escala_normal = 0.7
+                e.materiales[6].metal = 0.65
+                e.materiales[6].ior = 1.5
+                let _ = r.fotograma(mut e, 0, { _, mut _x => () })?
+                let centro = r.luz_en(412, 28, 8)?
+                let franja = r.luz_en(412, 4, 8)?
+                if nativas { e.materiales[6].mapa_normal = e.materiales[16].mapa_normal }
+                else { e.materiales[6].mapa_normal.u = .Espejo }
+                let _ = r.fotograma(mut e, 0, { _, mut _x => () })?
+                let error = std.num.max(centro.distance(r.luz_en(412, 28, 8)?), franja.distance(r.luz_en(412, 4, 8)?))
+                let comun = error < 0.00001 && centro.x > 0.1 && franja.x > 0.1
+                if !comun { mal += 1 }
+                std.sys.Stdio.write_out("${if comun { "bien" } else { "MAL" }} filtro compartido y separado: diferencia $error\n")?
+                if contrasta {
+                    // Repite la misma carta inicial con la tubería ampliada para tela.
+                    // Las pruebas intermedias han cambiado la luz, las UV y los materiales.
+                    e = escena(nativas)
+                    e.materiales[0].tela = math.Vec3.ONE
+                    r.adapta(e)?
+                    e.materiales[0].tela = math.Vec3.ZERO
+                    let _ = r.fotograma(mut e, 0, { _, mut _x => () })?
+                    let igual = camino == r.g.camino && antes == r.imagen && memoria == r.g.reservado
+                    if !igual { mal += 1 }
+                    std.sys.Stdio.write_out("${if igual { "bien" } else { "MAL" }} camino, imagen y reserva al adaptar el trazador\n")?
+                }
+                // Cada lectura de luz reserva un plano RGB temporal y lo libera al acabar.
+                let temporal = a.ancho.to_u64() * a.alto.to_u64() * 12
+                let libera = r.g.reservado == memoria && r.g.reservado_local == local && r.g.pico_reservado >= memoria + temporal
+                if !libera { mal += 1 }
+                std.sys.Stdio.write_out("${if libera { "bien" } else { "MAL" }} memoria tras las lecturas: ${r.g.reservado} bytes, pico ${r.g.pico_reservado}\n")?
+                if !luz_directa(modo)? { mal += 1 }
+                mal += como_blender(modo)?
+                mal += barniz_como_blender(modo)?
+                mal += dentro_como_blender(modo)?
+                mal += metal_como_blender(modo)?
+                mal += metal_a_medias_como_blender(modo)?
+                mal
+            } catch {
+                motor.gpu.Error { donde, codigo } => {
+                    std.sys.Stdio.eprintln("$donde ($codigo)")
+                    99
+                }
+                _ => ?
+            }
+        }
+    }
+}

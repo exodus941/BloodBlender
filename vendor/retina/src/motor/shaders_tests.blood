@@ -1,0 +1,206 @@
+namespace motor
+
+test "el paquete reconoce los once programas y rechaza una tabla cortada" {
+    let b: Vec<u8> = [5, 6, 7]
+    for i in 0..11 {
+        let datos = codigo_calculo()
+        datos[16] = i.to_u8()
+        b.push_bytes(datos.view_of())
+    }
+    for _ in 0..11 { b.push(40); b.push(0); b.push(0); b.push(0) }
+    b.push(82); b.push(83); b.push(80); b.push(51)
+    let p = Shaders.paquete(b.view_of())?
+    assert p.trazador[16] == 0 && p.ser[16] == 2 && p.estabiliza[16] == 6
+    assert p.reparte[16] == 7 && p.ruleta[16] == 8 && p.guia[16] == 9 && p.cache[16] == 10
+    let fallo = false
+    try {
+        let _ = Shaders.paquete(b.view_of()[0..b.len()-1])?
+    } catch { motor.gpu.Error { .. } => { fallo = true } }
+    assert fallo
+}
+
+// Cabecera y punto de entrada mínimos para probar el lector, sin llamar a Vulkan.
+priv fn codigo_calculo() -> Vec<u8> {
+    [
+        3, 2, 35, 7, 0, 0, 1, 0, 0, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0
+        15, 0, 5, 0, 5, 0, 0, 0, 1, 0, 0, 0, 109, 97, 105, 110, 0, 0, 0, 0
+    ]
+}
+
+test "un generador de rayos y un programa de cálculo no son intercambiables" {
+    let b = codigo_calculo()
+    assert corresponde(b.view_of(), .Calculo)
+    assert !corresponde(b.view_of(), .Rayos)
+    assert !corresponde(b.view_of()[0..36], .Calculo)
+    b[24] = 193
+    b[25] = 20  // RayGenerationKHR = 5313
+    assert corresponde(b.view_of(), .Rayos) && !corresponde(b.view_of(), .Calculo)
+    assert !corresponde(b.view_of(), .Ser)
+    for x in [194u8, 20, 3, 0, 1, 0, 0, 0, 2, 0, 0, 0] { b.push(x) }
+    assert corresponde(b.view_of(), .Ser) && !corresponde(b.view_of(), .Rayos)
+    b[42] = 0
+    assert !corresponde(b.view_of(), .Ser)
+}
+
+test "falta un generador o se copió el de cálculo en su lugar" {
+    let b = codigo_calculo()
+    let spv = Shaders { trazador: b.clone(), rayos: b.clone(), piel: [], movimiento: [], revelado: [], estabiliza: [] }
+    let ausente = try { let _ = programas_para(spv, .Ser, false)?; false } catch {
+        motor.gpu.Error { donde, .. } => donde.contains("trazador_ser.spv")
+    }
+    let cambiado = try { let _ = programas_para(spv, .Rayos, false)?; false } catch {
+        motor.gpu.Error { donde, .. } => donde.contains("trazador_rayos.spv")
+    }
+    spv.luces_blender = true
+    let de_blender = try { let _ = programas_para(spv, .Ser, false)?; false } catch {
+        motor.gpu.Error { donde, .. } => donde.contains("trazador_ser_luces.spv")
+    }
+    assert ausente && cambiado && de_blender
+}
+
+test "los programas con luces de Blender solo se leen si se piden" {
+    provide { std.sys.MemFs } {
+        let nombres = ["trazador", "trazador_luces", "movimiento", "movimiento_luces", "piel", "revelado", "estabiliza"]
+        for i in 0..nombres.len() {
+            let b: Vec<u8> = [i.to_u8()]
+            std.sys.Fs.write_atomic("/${nombres[i]}.spv", b.view_of())?
+        }
+        let comun = Shaders.lee("/")?
+        let especial = Shaders.lee_para("/", true)?
+        assert !comun.luces_blender && comun.trazador[0] == 0 && comun.movimiento[0] == 2
+        assert especial.luces_blender && especial.trazador[0] == 1 && especial.movimiento[0] == 3 && especial.piel[0] == 4
+    }
+}
+
+test "piel solo admite datos por anillo si declara la especialización y el nuevo campo" {
+    let base = codigo_calculo()
+    assert !admite_puntos_tubo(base.view_of())
+    let b = std.bytes.Bytes.with_capacity(160)
+    b.push_bytes(base.view_of())
+    for x in [0x0004_0047u32, 2, 1, 0, 0x0005_0048, 3, 9, 35, 60,
+              0x0004_0015, 4, 32, 0, 0x0004_0020, 5, 9, 3,
+              0x0004_0032, 4, 2, 1, 0x0005_0036, 6, 1, 0, 7] { b.push_u32_le(x) }
+    let datos = std.bytes.Bytes.into_vec(move b)
+    assert admite_puntos_tubo(datos.view_of())
+    for i in [52u64, 72, 100, 116, 120] {
+        datos[i] += 1
+        assert !admite_puntos_tubo(datos.view_of())
+        datos[i] -= 1
+    }
+    assert !admite_puntos_tubo(datos.view_of()[0..datos.len() - 4])
+}
+
+test "el paso de los vecinos depende del bloque de envío de ambos programas" {
+    let b = std.bytes.Bytes.with_capacity(128)
+    b.push_bytes(codigo_calculo().view_of())
+    // Un bloque ajeno anuncia el campo 10. Solo el 3 es el de envío.
+    for x in [0x0005_0048u32, 7, 10, 35, 64, 0x0005_0048, 3, 6, 35, 40, 0x0004_0020, 5, 9, 3] { b.push_u32_le(x) }
+    let datos = std.bytes.Bytes.into_vec(move b)
+    assert campo_de_envio(datos.view_of(), 6, 40)
+    assert !campo_de_envio(datos.view_of(), 6, 44)
+    assert !campo_de_envio(datos.view_of(), 10, 64)
+    assert !campo_de_envio(datos.view_of()[0..datos.len() - 4], 6, 40)
+    datos[92] = 7
+    assert campo_de_envio(datos.view_of(), 10, 64)
+    assert !campo_de_envio(datos.view_of(), 6, 40)
+}
+
+test "el camino mate es exclusivo del modo exacto y se abandona al cambiar una capa en la pose" {
+    let m = Material { ior: 1.0 }
+    let area = Material { ior: 1.0, base: math.Vec3.ZERO, emision: math.Vec3.ONE }
+    let e = Escena.nueva()
+    let _ = e.material(m)
+    let _ = e.material(area)
+    let op = EXACTO | FILTRO_PIXEL
+    let mate = op | SOLO_MATE
+    assert especializa_lisos(0, e) == 0
+    assert especializa_lisos(op, e) == mate
+    assert opciones_de_pose(mate, e) == mate
+    assert opciones_de_pose(op, e) == mate
+    assert opciones_de_pose(op | BARNIZ | DENTRO, e) == (mate | BARNIZ | DENTRO)
+    for bit in [LAMPARAS, BUSCA_CIELO, GUIA, PELO, HUMO, FOTONES, IMAGENES, FAROLES, ALFA] {
+        assert especializa_lisos(op | bit, e) == (op | bit)
+    }
+    for otro in [Material {}, Material { metal: 0.5, ..m }, Material { patron: .Vertices, ..m }, Material { pelo: .Some(Pelo {}), ..m },
+                 Material { cristal: 0.5, ..m }, Material { fino: true, ..m }, Material { cara_emisora: .Frente, ..m }] {
+        e.materiales[0] = otro
+        assert especializa_lisos(op, e) == op
+        assert opciones_de_pose(mate, e) == op
+    }
+    e.materiales[0] = Material { barniz: 0.5, ..m }
+    assert opciones_de_pose(mate, e) == (op | BARNIZ)
+    e.materiales[0] = Material { translucido: 0.5, ..m }
+    assert opciones_de_pose(mate, e) == (op | DENTRO)
+}
+
+test "un metal sin asignar conserva la luz mate hasta que lo usa un objeto o una cara" {
+    let e = Escena.nueva()
+    let metal = e.material(Material { metal: 1.0 })
+    let pared = e.material(Material { ior: 1.0 })
+    let malla = e.malla(Malla.vacia())
+    let _ = e.objeto(malla, pared, math.Transform.IDENTITY)
+    let _ = e.objeto(malla, pared, math.Transform.IDENTITY)
+    let mate = EXACTO | SOLO_MATE
+    assert especializa_lisos(EXACTO, e) == mate
+    e.objetos[1].material = metal
+    assert opciones_de_pose(mate, e) == EXACTO
+    e.objetos[1].material = pared
+    assert opciones_de_pose(EXACTO, e) == mate
+    e.mallas[malla].mats.push(metal)
+    assert opciones_de_pose(mate, e) == EXACTO
+    e.materiales[metal.to_u64()] = Material { ior: 1.0 }
+    assert opciones_de_pose(EXACTO, e) == mate
+}
+
+test "un dieléctrico conserva el programa al animar la rugosidad y cambia al pasar a mate o metal" {
+    let e = Escena.nueva()
+    let pared = e.material(Material { ior: 1.0 })
+    let suelo = e.material(Material { ior: 1.5, rugosidad: 0.5 })
+    let malla = e.malla(Malla.vacia())
+    let _ = e.objeto(malla, pared, math.Transform.IDENTITY)
+    let _ = e.objeto(malla, suelo, math.Transform.IDENTITY)
+    let lisa = EXACTO | DIELECTRICOS_LISOS
+    let mate = EXACTO | SOLO_MATE
+    assert especializa_lisos(0, e) == 0
+    assert especializa_lisos(EXACTO, e) == lisa
+    assert opciones_de_pose(lisa | ALFA, e) == (EXACTO | ALFA)
+    assert opciones_de_pose(lisa | GUIA, e) == (EXACTO | GUIA)
+    for rugosidad in [0.49f32, 0.25, 0.18, 0.0, 0.5, 1.0] {
+        e.materiales[1].rugosidad = rugosidad
+        assert opciones_de_pose(lisa, e) == lisa
+        assert opciones_de_pose(mate, e) == lisa
+    }
+    e.materiales[1].ior = 0.9
+    assert opciones_de_pose(lisa, e) == EXACTO
+    e.materiales[1].ior = 1.0
+    assert opciones_de_pose(lisa, e) == mate
+    e.materiales[1] = Material { ior: 1.5, rugosidad: 1.0 }
+    assert opciones_de_pose(mate, e) == lisa
+    e.materiales[1].metal = 0.1
+    assert opciones_de_pose(lisa, e) == EXACTO
+}
+
+test "al alternar los tres finales se recupera cada trazador sin duplicarlo" {
+    let v = motor.gpu.Tuberia.vacia()
+    let mate = VarianteTrazador { opciones: EXACTO | SOLO_MATE, programa: v }
+    let brillo = VarianteTrazador { opciones: EXACTO | DIELECTRICOS_LISOS, programa: v }
+    let general = VarianteTrazador { opciones: EXACTO, programa: v }
+    let otros: Vec<VarianteTrazador> = [mate, brillo]
+    assert intercambia(mut otros, general, mate.opciones) is .Some(_)
+    assert otros[0].opciones == general.opciones && otros[1].opciones == brillo.opciones
+    assert intercambia(mut otros, mate, brillo.opciones) is .Some(_)
+    assert otros[0].opciones == general.opciones && otros[1].opciones == mate.opciones
+    assert intercambia(mut otros, brillo, general.opciones | BARNIZ) is .None
+    assert otros[0].opciones == general.opciones && otros[1].opciones == mate.opciones
+    assert intercambia(mut otros, brillo, general.opciones) is .Some(_)
+    assert otros.len() == 2 && otros[0].opciones == brillo.opciones && otros[1].opciones == mate.opciones
+}
+
+test "un cambio de capacidad invalida la tabla de variantes del rebote final" {
+    assert solo_final(SOLO_MATE)
+    assert solo_final(DIELECTRICOS_LISOS)
+    assert solo_final(SOLO_MATE ^ DIELECTRICOS_LISOS)
+    assert !solo_final(BARNIZ)
+    assert !solo_final(DIELECTRICOS_LISOS | GUIA)
+    assert !solo_final(SOLO_MATE | METAL_RUGOSO)
+}

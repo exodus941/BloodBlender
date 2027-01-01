@@ -309,9 +309,12 @@ pub fn deep_png(b: [u8], wide: u64, high: u64) -> Vec<u8> fails { image.Error } 
 
 priv const SEAL: str = "BLOODBLENDER-EXE"
 
-/// This program with a scene behind it: a copy that opens straight into that scene.
-pub fn packaged(program: [u8], scene: [u8]) -> Vec<u8> {
-    let out = bundle(program, scene)
+/// Between the program and the scene an EXE has Retina, and this after it.
+priv const LIGHT_SEAL: str = "BLOODBLENDER-LIT"
+
+/// This program with a scene behind it, and Retina if there is one: a copy that opens straight into that scene.
+pub fn packaged(program: [u8], scene: [u8], light: [u8] = []) -> Vec<u8> {
+    let out = bundle(program, scene, light)
     windowed(mut out)
     out
 }
@@ -325,11 +328,17 @@ pub fn windowed(mut b: Vec<u8>) {
     if b[head + 92] == 3u8 { b[head + 92] = 2u8 }
 }
 
-priv fn bundle(program: [u8], scene: [u8]) -> Vec<u8> {
-    // Packing a packaged program again replaces its scene.
+priv fn bundle(program: [u8], scene: [u8], light: [u8]) -> Vec<u8> {
+    // Packing a packaged program again replaces its scene, and its Retina if there is a new one.
     let end = if cargo(program) is .Some((from, _)) { from } else { program.len }
-    let out: Vec<u8> = Vec.with_capacity(end + scene.len + 24)
+    if light.len > 0 { if lights_up(program[0..end]) is .Some((from, _)) { end = from } }
+    let out: Vec<u8> = Vec.with_capacity(end + light.len + scene.len + 48)
     for i in 0..end { out.push(program[i]) }
+    if light.len > 0 {
+        out.push_bytes(light)
+        out.push_u64_le(light.len)
+        for b in std.bytes.of_str(LIGHT_SEAL) { out.push(b) }
+    }
     for b in scene { out.push(b) }
     out.push_u64_le(scene.len)
     for b in std.bytes.of_str(SEAL) { out.push(b) }
@@ -337,10 +346,14 @@ priv fn bundle(program: [u8], scene: [u8]) -> Vec<u8> {
 }
 
 /// Where the scene inside a packaged program starts and ends, or `.None` in a plain one.
-pub fn cargo(program: [u8]) -> Option<(u64, u64)> {
+pub fn cargo(program: [u8]) -> Option<(u64, u64)> { sealed(program, SEAL) }
+/// Where Retina is in a program whose scene was cut off.
+pub fn lights_up(program: [u8]) -> Option<(u64, u64)> { sealed(program, LIGHT_SEAL) }
+
+priv fn sealed(program: [u8], with: str) -> Option<(u64, u64)> {
     let n = program.len
     if n < 24 { return .None }
-    let seal = std.bytes.of_str(SEAL)
+    let seal = std.bytes.of_str(with)
     for i in 0..16u64 { if program[n - 16 + i] != seal[i] { return .None } }
     let size = u32_at(program, n - 24).to_u64() | (u32_at(program, n - 20).to_u64() << 32)
     if size > n - 24 { return .None }
@@ -354,6 +367,12 @@ test "a packaged program gives its scene back, and packing twice keeps one" {
     assert cargo(once) == .Some((100, 103)) && once[101] == 2u8
     let twice = packaged(once, [9u8, 9])
     assert cargo(twice) == .Some((100, 102)) && twice[100] == 9u8
+    // With Retina in between, and once only.
+    let lit = packaged(packaged(program, [1u8, 2, 3], [5u8, 5, 5, 5]), [8u8], [6u8, 6])
+    let (from, to) = cargo(lit) ?? (0, 0)
+    assert to == from + 1 && lit[from] == 8u8 && lights_up(lit[0..from]) == .Some((100, 102)) && lit[101] == 6u8
+    // A copy that is packed anew without one keeps what it has.
+    assert cargo(packaged(lit, [7u8])) == .Some((126, 127))
 }
 
 test "names become Blood names" {

@@ -1,0 +1,186 @@
+// Dos ranuras para preparar un envío mientras la gráfica ejecuta el anterior.
+namespace motor.gpu
+
+/// VK_ERROR_DEVICE_LOST
+const PERDIDA: i32 = -4
+
+/// Crea las dos ranuras, el trazado que comparten los programas y los relojes. Cada cosa queda apuntada nada más crearla.
+fn Gpu.prepara_ordenes(mut g: Gpu) needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama } fails { Error } {
+    g.z.vacia()
+    let sal = g.z.ceros(16)
+    let cp = g.z.st(motor.vk.ST_COMMAND_POOL_CREATE_INFO, 0)
+    g.z.u32(motor.vk.COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT)
+    g.z.u32(g.familia)
+    mira("vkCreateCommandPool", motor.nativo.Llama.a4(g.f.crea_deposito, g.disp, cp, 0, sal))?
+    let deposito = motor.nativo.lee_u64(sal)
+    g.apunta(g.f.suelta_deposito, deposito)
+    let ca = g.z.st(motor.vk.ST_COMMAND_BUFFER_ALLOCATE_INFO, 0)
+    g.z.u64(deposito)
+    g.z.u32(0)
+    g.z.u32(2)
+    mira("vkAllocateCommandBuffers", motor.nativo.Llama.a3(g.f.reparte_ordenes, g.disp, ca, sal))?
+    g.ordenes = [motor.nativo.lee_u64(sal), motor.nativo.lee_u64(sal + 8)]
+    let cv = g.z.st(motor.vk.ST_FENCE_CREATE_INFO, 0)
+    g.z.u32(0)
+    for i in 0..2 {
+        mira("vkCreateFence", motor.nativo.Llama.a4(g.f.crea_valla, g.disp, cv, 0, sal))?
+        g.vallas[i] = motor.nativo.lee_u64(sal)
+        g.apunta(g.f.suelta_valla, g.vallas[i])
+    }
+
+    // Todos los shaders comparten trazado: 128 bytes empujados, sin descriptores.
+    let rango = g.z.alinea(4)
+    g.z.u32(etapas_de(g.camino))
+    g.z.u32(0)
+    g.z.u32(128)
+    let cl = g.z.st(motor.vk.ST_PIPELINE_LAYOUT_CREATE_INFO, 0)
+    g.z.u32(0)
+    g.z.u32(0)
+    g.z.u64(0)
+    g.z.u32(1)
+    g.z.u64(rango)
+    mira("vkCreatePipelineLayout", motor.nativo.Llama.a4(g.f.crea_trazado, g.disp, cl, 0, sal))?
+    g.trazado = motor.nativo.lee_u64(sal)
+    g.apunta(g.f.suelta_trazado, g.trazado)
+    let qr = g.z.st(motor.vk.ST_QUERY_POOL_CREATE_INFO, 0)
+    g.z.u32(0)
+    g.z.u32(motor.vk.QUERY_TYPE_TIMESTAMP)
+    g.z.u32(16)
+    g.z.u32(0)
+    mira("vkCreateQueryPool", motor.nativo.Llama.a4(g.f.crea_relojes, g.disp, qr, 0, sal))?
+    g.relojes = motor.nativo.lee_u64(sal)
+    g.apunta(g.f.suelta_relojes, g.relojes)
+    g.z.vacia()
+    g.usa_ranura(0)
+}
+
+/// Como `mira`, pero antes de avisar del fallo deja la cola vacía y las dos vallas bajadas. Quien recibe el error suelta lo que
+/// usaba el envío, y la gráfica podría seguir con él. Si la gráfica se ha perdido ya no ejecuta nada, y no hay que esperarla.
+/// Si tampoco se la puede esperar, queda como rota.
+fn Gpu.mira_cola(mut g: Gpu, donde: str, r: i32) needs { std.Unsafe, motor.nativo.Llama } fails { Error } {
+    if r == 0 { return }
+    if r != PERDIDA {
+        if !parada(motor.nativo.Llama.a1(g.f.cola_quieta, g.cola)) && !g.para() {
+            g.rota = .Some(Error { donde: donde.clone(), codigo: r })
+            fail Error { donde: donde.clone(), codigo: r }
+        }
+        g.z.vacia()
+        let v = g.z.alinea(8)
+        for valla in g.vallas { g.z.u64(valla) }
+        let _ = motor.nativo.Llama.a3(g.f.baja_valla, g.disp, 2, v)
+    }
+    fail Error { donde: donde.clone(), codigo: r }
+}
+
+/// Selecciona cuál de las dos ranuras de órdenes, valla y relojes se usa.
+pub fn Gpu.usa_ranura(mut g: Gpu, i: u64) {
+    g.ranura = i & 1
+    g.orden = g.ordenes[g.ranura]
+    g.valla = g.vallas[g.ranura]
+}
+
+/// Con la gráfica rota se repite el fallo que la dejó así.
+priv fn Gpu.mira_rota(g: Gpu) fails { Error } {
+    if g.rota is .Some(e) { fail Error { donde: e.donde.clone(), codigo: e.codigo } }
+}
+
+/// Empieza a apuntar trabajo para la gráfica.
+pub fn Gpu.empieza(mut g: Gpu) needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama } fails { Error } {
+    g.mira_rota()?
+    g.z.vacia()
+    let i = g.z.st(motor.vk.ST_COMMAND_BUFFER_BEGIN_INFO, 0)
+    g.z.u32(motor.vk.COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT)
+    g.z.u64(0)
+    g.mira_cola("vkBeginCommandBuffer", motor.nativo.Llama.a2(g.f.empieza, g.orden, i))?
+    let q = g.ranura * 2
+    let _ = motor.nativo.Llama.a4(g.f.borra_relojes, g.orden, g.relojes, q, 2)
+    let _ = motor.nativo.Llama.a4(g.f.marca_reloj, g.orden, 1, g.relojes, q)
+}
+
+/// Igual que `empieza`, pero espera en la gráfica a lo enviado antes de abrir el cronómetro.
+pub fn Gpu.empieza_tras(mut g: Gpu) needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama } fails { Error } {
+    g.mira_rota()?
+    g.z.vacia()
+    let i = g.z.st(motor.vk.ST_COMMAND_BUFFER_BEGIN_INFO, 0)
+    g.z.u32(motor.vk.COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT)
+    g.z.u64(0)
+    g.mira_cola("vkBeginCommandBuffer", motor.nativo.Llama.a2(g.f.empieza, g.orden, i))?
+    g.barrera()
+    let q = g.ranura * 2
+    let _ = motor.nativo.Llama.a4(g.f.borra_relojes, g.orden, g.relojes, q, 2)
+    let _ = motor.nativo.Llama.a4(g.f.marca_reloj, g.orden, motor.vk.PIPELINE_STAGE_ALL_COMMANDS_BIT.to_u64(), g.relojes, q)
+}
+
+/// Lanza lo apuntado y no espera: el procesador puede ir preparando lo siguiente.
+pub fn Gpu.lanza(mut g: Gpu) needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama } fails { Error } {
+    let _ = motor.nativo.Llama.a4(g.f.marca_reloj, g.orden, motor.vk.PIPELINE_STAGE_ALL_COMMANDS_BIT.to_u64(), g.relojes, g.ranura * 2 + 1)
+    g.mira_cola("vkEndCommandBuffer", motor.nativo.Llama.a1(g.f.acaba, g.orden))?
+    let lista = g.z.alinea(8)
+    g.z.u64(g.orden)
+    let s = g.z.st(motor.vk.ST_SUBMIT_INFO, 0)
+    g.z.u32(0)
+    g.z.u64(0)
+    g.z.u64(0)
+    g.z.u32(1)
+    g.z.u64(lista)
+    g.z.u32(0)
+    g.z.u64(0)
+    assert g.z.alinea(8) - s == motor.vk.TAM_SubmitInfo
+    g.mira_cola("vkQueueSubmit", motor.nativo.Llama.a4(g.f.envia, g.cola, 1, s, g.valla))?
+}
+
+/// Espera a que acabe lo lanzado. Devuelve los milisegundos que ha tardado la gráfica.
+pub fn Gpu.espera(mut g: Gpu) -> f32 needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama } fails { Error } {
+    g.z.vacia()
+    let v = g.z.alinea(8)
+    g.z.u64(g.valla)
+    g.mira_cola("vkWaitForFences", motor.nativo.Llama.a5(g.f.espera_valla, g.disp, 1, v, 1, 20_000_000_000))?
+    g.mira_cola("vkResetFences", motor.nativo.Llama.a3(g.f.baja_valla, g.disp, 1, v))?
+    let t = g.z.ceros(16)
+    let _ = motor.nativo.Llama.a8(g.f.lee_relojes, g.disp, g.relojes, g.ranura * 2, 2, 16, t, 8, 1)
+    let tics = motor.nativo.lee_u64(t + 8).wrapping_sub(motor.nativo.lee_u64(t))
+    (tics.to_f64() * g.ns_por_tic.to_f64() / 1.0e6).to_f32()
+}
+
+/// Lo de después no empieza hasta que lo de antes haya acabado de escribir.
+pub fn Gpu.barrera(mut g: Gpu) needs { std.Unsafe, motor.nativo.Llama } {
+    let b = g.z.st(motor.vk.ST_MEMORY_BARRIER, 0)
+    g.z.u32(motor.vk.ACCESS_MEMORY_WRITE_BIT)
+    g.z.u32(motor.vk.ACCESS_MEMORY_READ_BIT | motor.vk.ACCESS_MEMORY_WRITE_BIT)
+    let t = motor.vk.PIPELINE_STAGE_ALL_COMMANDS_BIT.to_u64()
+    let _ = motor.nativo.Llama.a10(g.f.barrera, g.orden, t, t, 0, 1, b, 0, 0, 0, 0)
+}
+
+/// Lo que ha escrito un programa de cálculo queda listo para leerlo desde la CPU en cuanto acabe el envío.
+pub fn Gpu.barrera_lectura(mut g: Gpu) needs { std.Unsafe, motor.nativo.Llama } {
+    let b = g.z.st(motor.vk.ST_MEMORY_BARRIER, 0)
+    g.z.u32(motor.vk.ACCESS_SHADER_WRITE_BIT)
+    g.z.u32(motor.vk.ACCESS_HOST_READ_BIT)
+    let de = motor.vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT.to_u64()
+    let a = motor.vk.PIPELINE_STAGE_HOST_BIT.to_u64()
+    let _ = motor.nativo.Llama.a10(g.f.barrera, g.orden, de, a, 0, 1, b, 0, 0, 0, 0)
+}
+
+pub fn Gpu.copia(mut g: Gpu, de: Bufer, a: Bufer, tam: u64) needs { std.Unsafe, motor.nativo.Llama } {
+    g.copia_desde(de, 0, a, tam)
+}
+
+pub fn Gpu.copia_desde(mut g: Gpu, de: Bufer, inicio: u64, a: Bufer, tam: u64) needs { std.Unsafe, motor.nativo.Llama } {
+    g.copia_entre(de, inicio, a, 0, tam)
+}
+
+/// Para enviar los planos y la guía de movimiento en una sola transferencia de la memoria del PC.
+pub fn Gpu.copia_entre(mut g: Gpu, de: Bufer, inicio: u64, a: Bufer, destino: u64, tam: u64) needs { std.Unsafe, motor.nativo.Llama } {
+    assert inicio <= de.tam && tam <= de.tam - inicio && destino <= a.tam && tam <= a.tam - destino
+    let r = g.z.alinea(8)
+    g.z.u64(inicio)
+    g.z.u64(destino)
+    g.z.u64(tam)
+    let _ = motor.nativo.Llama.a5(g.f.copia, g.orden, de.id, a.id, 1, r)
+}
+
+/// Rellena un tramo del búfer (múltiplo de 4 bytes) con la palabra `valor`.
+pub fn Gpu.rellena(g: Gpu, b: Bufer, desde: u64, tam: u64, valor: u32) needs { motor.nativo.Llama } {
+    assert desde % 4 == 0 && tam % 4 == 0 && desde <= b.tam && tam <= b.tam - desde
+    let _ = motor.nativo.Llama.a5(g.f.rellena, g.orden, b.id, desde, tam, valor.to_u64())
+}

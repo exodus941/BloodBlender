@@ -84,6 +84,8 @@ struct Mists { count: vec4u, ones: array<Mist> }
 @group(0) @binding(25) var<storage, read_write> air: array<vec4f>;
 // Where the light of an HDRI is: 64 by 32 cells from the lowest row up, each with the share of all light in it and those before.
 @group(0) @binding(26) var<storage, read> spots: array<f32>;
+// Light that Retina made for this picture: three numbers a pixel, or all in one.
+@group(0) @binding(27) var<storage, read> lent: array<u32>;
 
 // Whether the last picture has light for the surface a pixel shows now.
 fn known(i: u32) -> bool {
@@ -588,6 +590,33 @@ fn followed(h: Hit, o: vec3f, d: vec3f) -> Seen {
     return e;
 }
 
+// In place of `trace` where Retina made the light: finds only what each pixel shows and where that was, and takes the light as it
+// comes. It has the surface's own colour in it, so `paint` stays white.
+@compute @workgroup_size(8, 8)
+fn borrow(@builtin(global_invocation_id) id: vec3u) {
+    if (f32(id.x) >= F.size.x || f32(id.y) >= F.size.y) { return; }
+    let i = id.y * u32(F.size.x) + id.x; let first = F.size.w == 0.0;
+    seed = vec4u(id.x, id.y, u32(F.size.z), 0u); var r = dice().xy; bar = 0.5; if (first) { r = vec2f(0.5); }
+    let spot = (vec2f(id.xy) + 0.5 + F.shift.xy + (r - 0.5) * F.shift.z - F.size.xy * 0.5) / F.size.y * 2.0 * F.ahead.w + vec2f(F.plane.x, -F.plane.y);
+    let ray = aim_at(spot); let h = look(ray[0], ray[1]);
+    var c: vec3f;
+    // It has 8 pixels more on every side.
+    let l = (id.y + 8u) * (u32(F.size.x) + 16u) + id.x + 8u;
+    if (F.ground.w > 1.5) { let q = lent[l]; c = vec3f(vec3u(q, q >> 9u, q >> 18u) & vec3u(511u)) * exp2(f32(q >> 27u) - 24.0); }
+    else { c = bitcast<vec3f>(vec3u(lent[l * 3u], lent[l * 3u + 1u], lent[l * 3u + 2u])); }
+    if (!(c.x + c.y + c.z < 1e9)) { c = vec3f(0.0); }
+    if (h.t < 0.0) { if (F.seen.w > 0.5) { c = F.seen.rgb; } } else if (things[h.thing].nx.w > 0.5 || h.glow.x + h.glow.y + h.glow.z > 3.0) { c = h.glow; }
+    if (first) {
+        let e = followed(h, ray[0], ray[1]); let v = e.was - F.was_eye.xyz; let z = dot(v, F.was_ahead.xyz); let flat_ = F.plane.w > 0.5;
+        let seen = (vec2f(dot(v, F.was_right.xyz), -dot(v, F.was_up.xyz)) / select(max(z, 1e-9), 1.0, flat_) - vec2f(F.was_right.w, -F.was_up.w)) / (2.0 * F.was_ahead.w) * F.size.y + F.size.xy * 0.5;
+        track[i] = vec4f(seen, select(length(v), z, flat_), select(0.0, F.was_eye.w, z > 0.0));
+        guide[i] = select(vec4f(0.0, 0.0, 0.0, 1e9), vec4f(fold(e.n), e.sharp, e.far), h.t >= 0.0);
+        paint[i] = vec4f(1.0, 1.0, 1.0, select(0.0, e.id, h.t >= 0.0));
+    }
+    let much = vec4f(c * F.opts.y, F.opts.y); let before = select(vec4f(0.0), total[i], !first);
+    total[i] = before + much; soft[i] = before + much;
+}
+
 @compute @workgroup_size(8, 8)
 fn trace(@builtin(global_invocation_id) id: vec3u) {
     if (f32(id.x) >= F.size.x || f32(id.y) >= F.size.y) { return; }
@@ -681,6 +710,8 @@ fn veil(@builtin(global_invocation_id) id: vec3u) {
         let off = (fract(from_ + k * vec2f(0.7548777, 0.5698403)) - 0.5) * select(0.0, 1.0, F.shift.z >= 1.0 && (looks > 1.0 || had > 0.0)) / F.size.y * 2.0 * F.ahead.w;
         let ray = aim_at(mid + off); shine += gleam(ray[0], ray[1]) / looks;
     }
+    // Retina has this in its light already.
+    if (F.ground.w > 0.5) { shine = vec3f(0.0); }
     sheen[i] = vec4f(mix(sheen[i].rgb, shine, 1.0 / (had + 1.0)), 0.0);
     if (had == 0.0) { sheen[i] = vec4f(shine, 0.0); }
     var g = vec4f(0.0, 0.0, 0.0, 1.0);
@@ -700,6 +731,8 @@ struct Carry {
     shift: vec2f,   // of the last picture
     still: f32,     // 1 if nothing moved, so that each pixel is its own past
     larger: f32,    // 1 if the picture is shown larger than it is drawn
+    clean: f32,     // 1 if the light comes without grain and without specks
+    a: f32, b: f32, c: f32,
 }
 @group(0) @binding(0) var<uniform> P: Carry;
 @group(0) @binding(1) var<storage, read> total: array<vec4f>;
@@ -725,7 +758,7 @@ fn grey(c: vec3f) -> f32 { return dot(c, vec3f(0.2126, 0.7152, 0.0722)); }
 // One path in thousands finds a lamp by chance, and leaves a white dot. A dot stands alone: it is far brighter than every
 // pixel round it, or all but one, as two may touch. It is brought down to them for as long as there are too few samples to tell it from a real glint.
 fn no_dot(at: vec2i, i: u32, c: vec3f, whole: bool) -> vec3f {
-    let size = vec2i(P.size); let n = total[i].w; if (n < 0.5 || n >= 768.0) { return c; }
+    let size = vec2i(P.size); let n = total[i].w; if (n < 0.5 || n >= 768.0 || P.clean > 0.5) { return c; }
     var top = 0.0; var second = 0.0; var count = 0; var g = 0.0;
     for (var y = -1; y <= 1; y++) {
         for (var x = -1; x <= 1; x++) {
@@ -786,7 +819,7 @@ fn carry(@builtin(global_invocation_id) id: vec3u) {
                 }
             }
             mean /= max(n, 1.0);
-            var wide = sqrt(max(square / max(n, 1.0) - mean * mean, vec3f(0.0))) * 1.5 + 0.02 * mean;
+            var wide = sqrt(max(square / max(n, 1.0) - mean * mean, vec3f(0.0))) * 1.5 + select(0.02, 0.05, P.clean > 0.5) * mean;
             // With nothing new to compare with, or nothing changing, the past stands as it is.
             if (total[i].w < 0.5 || P.still > 0.5) { wide = vec3f(1e9); }
             // The upscaler smooths edges itself, and does it better with ones that are not smoothed yet.
@@ -794,6 +827,11 @@ fn carry(@builtin(global_invocation_id) id: vec3u) {
             // What a bent mirror shows does not go along with its surface: a light in a ball that rolls stays where it is. So
             // little of the past is of use there. A flat one is followed by what is in it (see `followed`).
             if (P.still < 0.5 && paint[i].w < 1048576.0) { most_ = mix(most_, min(most_, 3.0), smoothstep(0.3, 0.8, guide[i].z)); }
+            // Light that came clean has a little of its neighbours in it along an edge. That must not stay behind when the edge moves on.
+            if (P.clean > 0.5 && P.still < 0.5) {
+                most_ = min(most_, 24.0);
+                for (var k = 0; k < 8; k++) { let q = clamp(at + vec2i(vec2f(2.2 * cos(f32(k) * 0.785), 2.2 * sin(f32(k) * 0.785))), vec2i(0), size - 1); if (paint[u32(q.y * size.x + q.x)].w != paint[i].w) { most_ = min(most_, 3.0); } }
+            }
             old[i] = vec4f(clamp(sum.rgb, mean - wide, mean + wide), min(sum.w, most_));
             old_paint[i] = vec4f(select(max(tint, vec3f(0.0001)), vec3f(0.0), edge), 0.0);
         }

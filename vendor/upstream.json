@@ -26,5 +26,16 @@
     "into": "vendor/bloodshot",
     "lifted": "tools/lift_bloodshot.py",
     "known_failures": []
+  },
+  "retina": {
+    "by": "BenGFly",
+    "licence": "MIT",
+    "repo": "BenGFly/retina",
+    "follow": "main",
+    "release": "main at 0cde6c6",
+    "commit": "0cde6c6d82ab4aa90120e042f0843c94bbbd9de0",
+    "into": "vendor/retina",
+    "patch": "vendor/retina/bloodblender.patch",
+    "known_failures": []
   }
 }

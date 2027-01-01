@@ -1,0 +1,328 @@
+// Apertura del dispositivo y la cola de Vulkan.
+namespace motor.gpu
+
+/// Fallo de la gráfica: qué se estaba haciendo y el código de Vulkan (0 si no lo dio él).
+pub struct Error {
+    pub donde: str
+    pub codigo: i32
+}
+
+/// Identifica la gráfica y la versión del controlador para validar la caché de tuberías en disco.
+@derive(Copy, Eq)
+pub struct IdentidadGpu {
+    pub fabricante: u32 = 0
+    pub dispositivo: u32 = 0
+    pub controlador: u32 = 0
+    pub uuid0: u32 = 0
+    pub uuid1: u32 = 0
+    pub uuid2: u32 = 0
+    pub uuid3: u32 = 0
+}
+
+pub struct Gpu {
+    pub nombre: str
+    pub identidad: IdentidadGpu = IdentidadGpu {}
+    pub barridas: bool = false
+    /// Camino elegido para el trazador de la escena. Nunca queda en Automatico.
+    pub camino: Camino
+    rayos: FuncionesRayos = FuncionesRayos {}
+    disp: u64
+    /// La instancia de Vulkan y la función que la cierra.
+    inst: u64
+    suelta_inst: u64
+    familia: u32
+    /// Lo que sigue creado, en orden (cierre.blood).
+    vivos: Vec<Vivo> = []
+    /// El fallo tras el que ya no se supo si la gráfica había terminado. Desde entonces no se usa ni se suelta nada.
+    rota: Option<Error> = .None
+    /// Un campo que no se puede copiar: así el compilador rechaza `r.clone()` y nadie cierra dos veces lo mismo.
+    unica: std.cell.Cell<u8>
+    cola: u64
+    orden: u64 = 0
+    valla: u64 = 0
+    ordenes: [u64; 2] = [0, 0]
+    vallas: [u64; 2] = [0, 0]
+    ranura: u64 = 0
+    trazado: u64 = 0
+    cache_tub: u64 = 0
+    relojes: u64 = 0
+    ns_por_tic: f32
+    tipos: Vec<u32>
+    f: Funciones
+    z: motor.nativo.Zona
+    /// Bytes que Vulkan mantiene asignados a los búferes de Retina, incluida la memoria del PC.
+    pub reservado: u64 = 0
+    pub pico_reservado: u64 = 0
+    /// Parte de esas reservas en tipos de memoria locales de la gráfica (DEVICE_LOCAL).
+    pub reservado_local: u64 = 0
+    pub pico_local: u64 = 0
+}
+
+priv fn mira(donde: str, r: i32) fails { Error } {
+    if r != 0 { fail Error { donde: donde.clone(), codigo: r } }
+}
+
+priv fn coge(gipa: u64, inst: u64, nombre: str, mut z: motor.nativo.Zona) -> u64
+needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama } fails { Error } {
+    let f = motor.nativo.Llama.r2(gipa, inst, z.texto(nombre))
+    if f == 0 { fail Error { donde: "no existe $nombre", codigo: 0 } }
+    f
+}
+
+pub fn Gpu.abre(validar: bool) -> Gpu
+needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama } fails { Error } {
+    Gpu.abre_con_curvas(validar, false)?
+}
+
+// Extensiones para representar las hebras con esferas barridas.
+priv const ST_BARRIDAS: u32 = 1000429008 // VkPhysicalDeviceRayTracingLinearSweptSpheresFeaturesNV
+priv const ST_DATOS_BARRIDAS: u32 = 1000429009 // VkAccelerationStructureGeometryLinearSweptSpheresDataNV
+priv const TIPO_BARRIDAS: u32 = 1000429005 // VK_GEOMETRY_TYPE_LINEAR_SWEPT_SPHERES_NV
+priv const ST_MANTENIMIENTO5: u32 = 1000470000
+priv const ST_BANDERAS2: u32 = 1000470005
+priv const PERMITE_BARRIDAS: u64 = 0x200000000
+
+pub fn Gpu.abre_con_curvas(validar: bool, curvas: bool) -> Gpu
+needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama } fails { Error } {
+    Gpu.abre_con_camino(validar, curvas, .Automatico)?
+}
+
+pub fn Gpu.abre_con_camino(validar: bool, curvas: bool, pedido: Camino) -> Gpu
+needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama } fails { Error } {
+    con_ordenes(abre_dispositivo(validar, curvas, pedido)?)?
+}
+
+/// Añade a un dispositivo recién abierto lo que necesita para trabajar. Si algo falla, lo cierra entero.
+fn con_ordenes(move g: Gpu) -> Gpu needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama } fails { Error } {
+    errdefer Gpu.cierra(move g)
+    g.prepara_ordenes()?
+    g
+}
+
+/// El dispositivo y sus funciones, todavía sin órdenes, vallas ni relojes.
+fn abre_dispositivo(validar: bool, curvas: bool, pedido: Camino) -> Gpu
+needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama } fails { Error } {
+    let z = motor.nativo.Zona.nueva(4_194_304)
+    errdefer z.cierra()
+    let dll = motor.nativo.Win.carga_dll(if WINDOWS { c"vulkan-1.dll" } else { c"libvulkan.so.1" })
+    if dll == 0 { fail Error { donde: "no hay una gráfica con Vulkan", codigo: 0 } }
+    let gipa = motor.nativo.Win.busca(dll, c"vkGetInstanceProcAddr")
+
+    // Instancia
+    let crea_inst = coge(gipa, 0, "vkCreateInstance", mut z)?
+    let motor_txt = z.texto("Retina")
+    let app = z.st(motor.vk.ST_APPLICATION_INFO, 0)
+    z.u64(motor_txt)
+    z.u32(1)
+    z.u64(motor_txt)
+    z.u32(1)
+    z.u32(motor.vk.API_VERSION_1_3)
+    let capa = z.texto("VK_LAYER_KHRONOS_validation")
+    let capas = z.alinea(8)
+    z.u64(capa)
+    let ci = z.st(motor.vk.ST_INSTANCE_CREATE_INFO, 0)
+    z.u32(0)
+    z.u64(app)
+    z.u32(if validar { 1 } else { 0 })
+    z.u64(capas)
+    z.u32(0)
+    z.u64(0)
+    assert z.alinea(8) - ci == motor.vk.TAM_InstanceCreateInfo
+    let sal = z.ceros(8)
+    mira("vkCreateInstance", motor.nativo.Llama.a3(crea_inst, ci, 0, sal))?
+    let inst = motor.nativo.lee_u64(sal)
+    let suelta_inst = coge(gipa, inst, "vkDestroyInstance", mut z)?
+    errdefer suelta_raiz(suelta_inst, inst)
+
+    // Tarjeta con trazado de rayos: la primera discreta que lo tenga
+    let n = z.ceros(8)
+    let enumera = coge(gipa, inst, "vkEnumeratePhysicalDevices", mut z)?
+    std.ffi.MutPtr.from_raw<u32>(n).write(8)
+    let lista = z.ceros(64)
+    mira("vkEnumeratePhysicalDevices", motor.nativo.Llama.a3(enumera, inst, n, lista))?
+    let props_f = coge(gipa, inst, "vkGetPhysicalDeviceProperties2", mut z)?
+    let fis: u64 = 0
+    let nombre = ""
+    let identidad = IdentidadGpu {}
+    let periodo: f32 = 1.0
+    for i in 0..motor.nativo.lee_u32(n).to_u64() {
+        let d = motor.nativo.lee_u64(lista + i * 8)
+        let p = z.ceros(motor.vk.TAM_PhysicalDeviceProperties2)
+        std.ffi.MutPtr.from_raw<u32>(p).write(motor.vk.ST_PHYSICAL_DEVICE_PROPERTIES_2)
+        let _ = motor.nativo.Llama.a2(props_f, d, p)
+        let tipo = motor.nativo.lee_u32(p + 32)
+        if fis == 0 || tipo == 2 {
+            fis = d
+            nombre = motor.nativo.lee_texto(p + motor.vk.POS_deviceName, 256)
+            identidad = IdentidadGpu {
+                fabricante: motor.nativo.lee_u32(p + motor.vk.POS_vendorID)
+                dispositivo: motor.nativo.lee_u32(p + motor.vk.POS_deviceID)
+                controlador: motor.nativo.lee_u32(p + motor.vk.POS_driverVersion)
+                uuid0: motor.nativo.lee_u32(p + motor.vk.POS_pipelineCacheUUID)
+                uuid1: motor.nativo.lee_u32(p + motor.vk.POS_pipelineCacheUUID + 4)
+                uuid2: motor.nativo.lee_u32(p + motor.vk.POS_pipelineCacheUUID + 8)
+                uuid3: motor.nativo.lee_u32(p + motor.vk.POS_pipelineCacheUUID + 12)
+            }
+            periodo = motor.nativo.lee_f32(p + motor.vk.POS_timestampPeriod)
+        }
+    }
+    if fis == 0 { fail Error { donde: "no hay una gráfica con Vulkan", codigo: 0 } }
+
+    // Tipos de memoria
+    let mp = z.ceros(motor.vk.TAM_PhysicalDeviceMemoryProperties)
+    let _ = motor.nativo.Llama.a2(coge(gipa, inst, "vkGetPhysicalDeviceMemoryProperties", mut z)?, fis, mp)
+    let tipos: Vec<u32> = []
+    for i in 0..motor.nativo.lee_u32(mp).to_u64() {
+        tipos.push(motor.nativo.lee_u32(mp + 4 + i * 8))
+    }
+
+    // Dispositivo. La familia 0 de NVIDIA, AMD e Intel sabe calcular, copiar y construir.
+    let familia: u32 = 0
+    let uno = z.alinea(4)
+    z.f32(1.0)
+    let cq = z.st(motor.vk.ST_DEVICE_QUEUE_CREATE_INFO, 0)
+    z.u32(0)
+    z.u32(familia)
+    z.u32(1)
+    z.u64(uno)
+    let equipo = equipo_de(gipa, inst, fis, curvas, pedido, mut z)?
+    let barridas = equipo.barridas
+    let trazador_rayos = equipo.camino != .Calculo
+    let reordena = equipo.camino == .Ser
+    let previo: u64 = 0
+    if barridas {
+        let nv = z.st(ST_BARRIDAS, 0)
+        z.u32(0)
+        z.u32(1)
+        previo = z.st(ST_MANTENIMIENTO5, nv)
+        z.u32(1)
+    }
+    if reordena {
+        previo = z.st(ST_REORDENA_FUNCIONES, previo)
+        z.u32(1)
+    }
+    if trazador_rayos {
+        previo = z.st(ST_TUBERIA_RAYOS_FUNCIONES, previo)
+        z.u32(1)
+        z.u32(0)
+        z.u32(0)
+        z.u32(if equipo.indirecto { 1u32 } else { 0 })
+        z.u32(0)
+    }
+    let rq = z.st(motor.vk.ST_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR, previo)
+    z.u32(1)
+    let fa = z.st(motor.vk.ST_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR, rq)
+    z.u32(1)
+    z.u32(0)
+    z.u32(0)
+    z.u32(0)
+    z.u32(0)
+    let f12 = z.ceros(motor.vk.TAM_PhysicalDeviceVulkan12Features)
+    std.ffi.MutPtr.from_raw<u32>(f12).write(motor.vk.ST_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES)
+    std.ffi.MutPtr.from_raw<u64>(f12 + 8).write(fa)
+    std.ffi.MutPtr.from_raw<u32>(f12 + motor.vk.POS_PhysicalDeviceVulkan12Features_bufferDeviceAddress).write(1)
+    std.ffi.MutPtr.from_raw<u32>(f12 + motor.vk.POS_PhysicalDeviceVulkan12Features_scalarBlockLayout).write(1)
+    let f2 = z.ceros(motor.vk.TAM_PhysicalDeviceFeatures2)
+    std.ffi.MutPtr.from_raw<u32>(f2).write(motor.vk.ST_PHYSICAL_DEVICE_FEATURES_2)
+    std.ffi.MutPtr.from_raw<u64>(f2 + 8).write(f12)
+    std.ffi.MutPtr.from_raw<u32>(f2 + motor.vk.POS_shaderInt64).write(1)
+    let e1 = z.texto("VK_KHR_acceleration_structure")
+    let e2 = z.texto("VK_KHR_ray_query")
+    let e3 = z.texto("VK_KHR_deferred_host_operations")
+    let e4 = z.texto(if WINDOWS { "VK_KHR_external_memory_win32" } else { "VK_KHR_external_memory_fd" })
+    let e5 = if barridas || trazador_rayos { z.texto("VK_KHR_ray_tracing_pipeline") } else { 0 }
+    let e6 = if barridas { z.texto("VK_NV_ray_tracing_linear_swept_spheres") } else { 0 }
+    let e7 = if barridas { z.texto("VK_KHR_maintenance5") } else { 0 }
+    let e8 = if reordena { z.texto("VK_EXT_ray_tracing_invocation_reorder") } else { 0 }
+    let ext = z.alinea(8)
+    z.u64(e1)
+    z.u64(e2)
+    z.u64(e3)
+    z.u64(e4)
+    if barridas || trazador_rayos { z.u64(e5) }
+    if barridas { z.u64(e6); z.u64(e7) }
+    if reordena { z.u64(e8) }
+    let cd = z.st(motor.vk.ST_DEVICE_CREATE_INFO, f2)
+    z.u32(0)
+    z.u32(1)
+    z.u64(cq)
+    z.u32(0)
+    z.u64(0)
+    z.u32(4 + (if barridas || trazador_rayos { 1u32 } else { 0 }) + (if barridas { 2u32 } else { 0 }) + (if reordena { 1u32 } else { 0 }))
+    z.u64(ext)
+    z.u64(0)
+    assert z.alinea(8) - cd == motor.vk.TAM_DeviceCreateInfo
+    let crea_disp = coge(gipa, inst, "vkCreateDevice", mut z)?
+    let suelta_disp = coge(gipa, inst, "vkDestroyDevice", mut z)?
+    mira("vkCreateDevice", motor.nativo.Llama.a4(crea_disp, fis, cd, 0, sal))?
+    let disp = motor.nativo.lee_u64(sal)
+    errdefer suelta_raiz(suelta_disp, disp)
+
+    let g = coge(gipa, inst, "vkGetDeviceProcAddr", mut z)?
+    let f = Funciones {
+        consulta: g
+        cola_de: coge(g, disp, "vkGetDeviceQueue", mut z)?
+        crea_deposito: coge(g, disp, "vkCreateCommandPool", mut z)?
+        reparte_ordenes: coge(g, disp, "vkAllocateCommandBuffers", mut z)?
+        empieza: coge(g, disp, "vkBeginCommandBuffer", mut z)?
+        acaba: coge(g, disp, "vkEndCommandBuffer", mut z)?
+        envia: coge(g, disp, "vkQueueSubmit", mut z)?
+        crea_valla: coge(g, disp, "vkCreateFence", mut z)?
+        espera_valla: coge(g, disp, "vkWaitForFences", mut z)?
+        baja_valla: coge(g, disp, "vkResetFences", mut z)?
+        crea_bufer: coge(g, disp, "vkCreateBuffer", mut z)?
+        pide_bufer: coge(g, disp, "vkGetBufferMemoryRequirements", mut z)?
+        reserva: coge(g, disp, "vkAllocateMemory", mut z)?
+        une: coge(g, disp, "vkBindBufferMemory", mut z)?
+        mapea: coge(g, disp, "vkMapMemory", mut z)?
+        direccion: coge(g, disp, "vkGetBufferDeviceAddress", mut z)?
+        suelta_bufer: coge(g, disp, "vkDestroyBuffer", mut z)?
+        suelta_memoria: coge(g, disp, "vkFreeMemory", mut z)?
+        crea_modulo: coge(g, disp, "vkCreateShaderModule", mut z)?
+        suelta_modulo: coge(g, disp, "vkDestroyShaderModule", mut z)?
+        suelta_tuberia: coge(g, disp, "vkDestroyPipeline", mut z)?
+        crea_trazado: coge(g, disp, "vkCreatePipelineLayout", mut z)?
+        crea_tuberia: coge(g, disp, "vkCreateComputePipelines", mut z)?
+        crea_cache: coge(g, disp, "vkCreatePipelineCache", mut z)?
+        lee_cache: coge(g, disp, "vkGetPipelineCacheData", mut z)?
+        suelta_cache: coge(g, disp, "vkDestroyPipelineCache", mut z)?
+        usa_tuberia: coge(g, disp, "vkCmdBindPipeline", mut z)?
+        empuja: coge(g, disp, "vkCmdPushConstants", mut z)?
+        despacha: coge(g, disp, "vkCmdDispatch", mut z)?
+        despacha_ind: coge(g, disp, "vkCmdDispatchIndirect", mut z)?
+        rellena: coge(g, disp, "vkCmdFillBuffer", mut z)?
+        barrera: coge(g, disp, "vkCmdPipelineBarrier", mut z)?
+        copia: coge(g, disp, "vkCmdCopyBuffer", mut z)?
+        crea_as: coge(g, disp, "vkCreateAccelerationStructureKHR", mut z)?
+        mide_as: coge(g, disp, "vkGetAccelerationStructureBuildSizesKHR", mut z)?
+        construye_as: coge(g, disp, "vkCmdBuildAccelerationStructuresKHR", mut z)?
+        direccion_as: coge(g, disp, "vkGetAccelerationStructureDeviceAddressKHR", mut z)?
+        suelta_as: coge(g, disp, "vkDestroyAccelerationStructureKHR", mut z)?
+        asa: coge(g, disp, if WINDOWS { "vkGetMemoryWin32HandleKHR" } else { "vkGetMemoryFdKHR" }, mut z)?
+        crea_relojes: coge(g, disp, "vkCreateQueryPool", mut z)?
+        borra_relojes: coge(g, disp, "vkCmdResetQueryPool", mut z)?
+        marca_reloj: coge(g, disp, "vkCmdWriteTimestamp", mut z)?
+        lee_relojes: coge(g, disp, "vkGetQueryPoolResults", mut z)?
+        quieta: coge(g, disp, "vkDeviceWaitIdle", mut z)?
+        cola_quieta: coge(g, disp, "vkQueueWaitIdle", mut z)?
+        suelta_disp
+        suelta_deposito: coge(g, disp, "vkDestroyCommandPool", mut z)?
+        suelta_valla: coge(g, disp, "vkDestroyFence", mut z)?
+        suelta_relojes: coge(g, disp, "vkDestroyQueryPool", mut z)?
+        suelta_trazado: coge(g, disp, "vkDestroyPipelineLayout", mut z)?
+    }
+
+    let _ = motor.nativo.Llama.a4(f.cola_de, disp, familia.to_u64(), 0, sal)
+    let cola = motor.nativo.lee_u64(sal)
+    let rayos = if trazador_rayos {
+        FuncionesRayos {
+            equipo
+            crea: coge(g, disp, "vkCreateRayTracingPipelinesKHR", mut z)?
+            asas: coge(g, disp, "vkGetRayTracingShaderGroupHandlesKHR", mut z)?
+            lanza: coge(g, disp, "vkCmdTraceRaysKHR", mut z)?
+            lanza_ind: if equipo.indirecto { coge(g, disp, "vkCmdTraceRaysIndirectKHR", mut z)? } else { 0 }
+        }
+    } else { FuncionesRayos {} }
+    z.vacia()
+    Gpu { nombre, identidad, barridas, camino: equipo.camino, rayos, disp, inst, suelta_inst, familia, unica: std.cell.Cell.new(0u8), cola, ns_por_tic: periodo, tipos, f, z }
+}

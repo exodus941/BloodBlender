@@ -1,0 +1,404 @@
+// Lee escenas GLB (glTF 2.0): mallas, color por vértice, imágenes PNG y JPEG incrustadas,
+// huesos, expresiones y animación. No lee mallas comprimidas.
+namespace motor.glb
+
+pub struct Error { que: str }
+
+/// Colocación de un nodo respecto a su padre, por partes para poder animarlas.
+@derive(Copy)
+priv struct Colocacion { t: math.Vec3, r: math.Quat, s: math.Vec3 }
+
+priv struct Nodo {
+    nombre: str
+    padre: i64
+    c: Colocacion
+    matriz: Option<math.Transform>
+    /// Expresiones: cuánto de cada forma.
+    formas: Vec<f32>
+}
+
+priv struct Piel { huesos: Vec<u64>, inversas: Vec<math.Transform> }
+
+@derive(Copy, Eq)
+priv enum Parte { Sitio, Giro, Tam, Formas }
+
+priv struct Canal { nodo: u64, parte: Parte, tiempos: u64, valores: Vec<f32>, n: u64, escalon: bool, cubico: bool }
+
+@derive(Copy)
+priv struct Pieza { nodo: u64, objeto: u64, piel: i64, con_formas: bool }
+
+priv struct CamaraGlb { nodo: u64, nombre: str, fov: f32 }
+
+pub struct Glb {
+    nodos: Vec<Nodo>
+    /// Orden en que cada padre va antes que sus hijos.
+    orden: Vec<u64>
+    pieles: Vec<Piel>
+    tiempos: Vec<Vec<f32>>
+    canales: Vec<Canal>
+    piezas: Vec<Pieza>
+    camaras: Vec<CamaraGlb>
+    fuentes: Vec<Fuente>
+    mundo: Vec<math.Transform>
+    /// Nombre de cada material y su sitio en la escena.
+    pub materiales: Vec<str>
+    pub primer_material: u32
+    /// Pérdidas encontradas al abrir una escena en modo tolerante.
+    pub avisos: Vec<str>
+}
+
+/// Con `alfa_rugosidad`, el cuarto canal del color de los vértices se lee como rugosidad
+/// en materiales opacos. Con MASK y BLEND siempre es opacidad.
+pub fn Glb.lee(move archivo: Vec<u8>, mut e: motor.Escena, alfa_rugosidad: bool) -> Glb needs { std.tasks.Tasks } fails { Error } {
+    importa(move archivo, mut e, alfa_rugosidad, false, [])?
+}
+
+/// Para el programa de consola. Conserva las piezas sanas y da un aviso por cada omisión.
+/// Si la estructura está dañada no es seguro seguir leyendo y se devuelve un error.
+pub fn Glb.abre(move archivo: Vec<u8>, mut e: motor.Escena) -> Glb needs { std.tasks.Tasks } fails { Error } {
+    importa(move archivo, mut e, false, true, [])?
+}
+
+/// Como `abre`, pero en los materiales de `nombres` el color de los vértices no se usa: quien exporta ya lo ha metido en una imagen
+/// aparte, y para leerla hacen falta las UV.
+pub fn Glb.abre_con_mapas(move archivo: Vec<u8>, mut e: motor.Escena, nombres: Vec<str>) -> Glb needs { std.tasks.Tasks } fails { Error } {
+    importa(move archivo, mut e, false, true, nombres)?
+}
+
+priv struct Lectura { tolerante: bool, avisos: Vec<str> = [] }
+
+@derive(Copy)
+priv struct TareaParte { malla: u64, parte: u64, mat_k: u64, mat: u32, externo: bool }
+
+priv fn importa(move archivo: Vec<u8>, mut e: motor.Escena, alfa_rugosidad: bool, tolerante: bool, nombres: Vec<str>) -> Glb needs { std.tasks.Tasks } fails { Error } {
+    let l = Lectura { tolerante }
+    let b = archivo
+    let bv = b.view_of()
+    if b.len() < 28 || u32_en(bv, 0) != 0x4654_6C67 || u32_en(bv, 4) != 2 { fail Error { que: "no es un GLB versión 2" } }
+    let nj = u32_en(bv, 12).to_u64()
+    if 28 + nj > b.len() { fail Error { que: "archivo cortado" } }
+    let s = std.text.from_utf8_slice(bv[20..20 + nj]) catch { _ => fail Error { que: "el JSON no es UTF-8" } }
+    let j: JTodo = std.json.decode<JTodo>(s) catch { _ => fail Error { que: "JSON del GLB no válido" } }
+    let largo = u32_en(bv, 20 + nj).to_u64()
+    if u32_en(bv, 16) != 0x4E4F_534A || u32_en(bv, 24 + nj) != 0x004E_4942 || 28 + nj + largo > b.len() {
+        fail Error { que: "bloques JSON o BIN del GLB dañados" }
+    }
+    let cuantiza = false
+    if j.requeridas is .Some(lista) { for x in lista { if x == "KHR_mesh_quantization" { cuantiza = true } } }
+    if tolerante {
+        let usadas: Vec<str> = j.usadas ?? []
+        for x in usadas {
+            if x == "KHR_mesh_quantization" || x == "KHR_lights_punctual" || x == "KHR_materials_ior" ||
+               x == "KHR_materials_emissive_strength" || x == "KHR_materials_clearcoat" || x == "KHR_materials_sheen" ||
+               x == "KHR_materials_transmission" || x == "KHR_materials_specular" || x == "KHR_materials_volume" ||
+               x == "KHR_materials_diffuse_transmission" || x == "KHR_materials_diffuse_transmission" { continue }
+            l.avisos.push("Extensión GLB no admitida: $x")
+        }
+    }
+    let d = Datos { cuantiza, b, bin: 28 + nj, largo, accesos: j.accessors ?? [], vistas: j.vistas ?? [] }
+    let fotos: Vec<JImagen> = j.images ?? []
+    let cargadas: Vec<motor.Textura> = Vec.filled(fotos.len(), motor.Textura {})
+    let predec: Vec<Option<Result<image.Image, Error>>> = []
+    for _ in 0..fotos.len() { predec.push(.None) }
+    let im = Imagenes { fotos, cargadas, texturas: j.textures ?? [], muestreos: j.samplers ?? [], predec }
+
+    let primer_material = e.materiales.len().to_u32()
+    let materiales: Vec<str> = []
+    let externos: Vec<bool> = []
+    let jm: Vec<JMaterial> = j.materials ?? []
+    predescodifica_imagenes(d, jm.view_of(), mut im)
+    for m in jm {
+        let nombre = m.name.clone() ?? ""
+        let _ = e.nombra_material(nombre, e.materiales.len().to_u32())
+        let material = lee_material(m, d, mut im, mut e, mut l) catch {
+            Error { que } => {
+                if !tolerante { fail Error { que } }
+                l.avisos.push("Material $nombre: $que. Se usará el material predeterminado.")
+                motor.Material {}
+            }
+        }
+        let externo = false
+        for solicitado in nombres { if nombre == solicitado { externo = true; break } }
+        externos.push(externo)
+        materiales.push(nombre)
+        e.materiales.push(material)
+    }
+    lee_fibras(s, primer_material, mut e)?
+    materiales.push("(ninguno)")
+    externos.push(false)
+    e.materiales.push(motor.Material {})
+
+    let jn: Vec<JNodo> = j.nodes ?? []
+    let fuentes = lee_luces(j.extensions, jn)?
+    let nodos: Vec<Nodo> = []
+    for n in jn {
+        let c = Colocacion { t: math.Vec3.ZERO, r: math.Quat.IDENTITY, s: math.Vec3.ONE }
+        let matriz: Option<math.Transform> = .None
+        if n.matrix is .Some(v) {
+            if v.len() != 16 || f(v, 3) != 0.0 || f(v, 7) != 0.0 || f(v, 11) != 0.0 || f(v, 15) != 1.0 {
+                fail Error { que: "matriz de nodo no afín" }
+            }
+            if (n.translation is .Some(_)) || (n.rotation is .Some(_)) || (n.scale is .Some(_)) {
+                fail Error { que: "un nodo no puede mezclar matriz y transformación por partes" }
+            }
+            matriz = .Some(math.Transform.from_cols(
+                math.Vec3.new(f(v, 0), f(v, 1), f(v, 2)), math.Vec3.new(f(v, 4), f(v, 5), f(v, 6)),
+                math.Vec3.new(f(v, 8), f(v, 9), f(v, 10)), math.Vec3.new(f(v, 12), f(v, 13), f(v, 14))))
+        }
+        if n.translation is .Some(v) {
+            if v.len() != 3 { fail Error { que: "traslación de nodo incompleta" } }
+            c.t = math.Vec3.new(f(v, 0), f(v, 1), f(v, 2))
+        }
+        if n.rotation is .Some(v) {
+            if v.len() != 4 { fail Error { que: "giro de nodo incompleto" } }
+            c.r = math.Quat.from_xyzw(f(v, 0), f(v, 1), f(v, 2), f(v, 3))
+        }
+        if n.scale is .Some(v) {
+            if v.len() != 3 { fail Error { que: "escala de nodo incompleta" } }
+            c.s = math.Vec3.new(f(v, 0), f(v, 1), f(v, 2))
+        }
+        nodos.push(Nodo { nombre: n.name.clone() ?? "", padre: -1, c, matriz, formas: [] })
+    }
+    for i in 0..jn.len() {
+        if jn[i].children is .Some(h) {
+            for k in h {
+                if k >= jn.len() || nodos[k].padre >= 0 { fail Error { que: "hijo $k inexistente o repetido en el nodo $i" } }
+                nodos[k].padre = i.to_i64()
+            }
+        }
+    }
+    let orden: Vec<u64> = []
+    for i in 0..nodos.len() { if nodos[i].padre < 0 { orden.push(i) } }
+    let k: u64 = 0
+    while k < orden.len() {
+        if jn[orden[k]].children is .Some(h) { for x in h { orden.push(x) } }
+        k += 1
+    }
+    if orden.len() != nodos.len() { fail Error { que: "jerarquía de nodos rota" } }
+
+    let pieles: Vec<Piel> = []
+    let js: Vec<JPiel> = j.skins ?? []
+    for p in js {
+        for x in p.joints { if x >= jn.len() { fail Error { que: "hueso con nodo $x inexistente" } } }
+        let inversas: Vec<math.Transform> = []
+        if p.inversas is .Some(a) {
+            let m = decimales(d, a)?
+            if m.len() != 16 * p.joints.len() { fail Error { que: "el número de matrices inversas no coincide con los huesos" } }
+            for i in 0..p.joints.len() {
+                let q = i * 16
+                inversas.push(math.Transform.from_cols(vec3_en(m, q), vec3_en(m, q + 4), vec3_en(m, q + 8), vec3_en(m, q + 12)))
+            }
+        } else {
+            for _ in 0..p.joints.len() { inversas.push(math.Transform.IDENTITY) }
+        }
+        pieles.push(Piel { huesos: p.joints.clone(), inversas })
+    }
+
+    // Cada parte de cada malla se guarda una vez aunque la usen varios nodos
+    let jmallas: Vec<JMalla> = j.meshes ?? []
+    for m in jmallas {
+        for p in m.primitives {
+            if !triangulable(p.mode ?? 4) && !((p.mode ?? 4) == 1 && (p.attributes.radio is .Some(_))) { continue }
+            if p.material is .Some(i) {
+                if i >= materiales.len() - 1 { fail Error { que: "material $i inexistente" } }
+            }
+            let k = p.material ?? (materiales.len() - 1)
+            if !externos[k] && triangulable(p.mode ?? 4) && (p.attributes.c is .Some(_)) { e.materiales[primer_material.to_u64() + k].patron = .Vertices }
+        }
+    }
+    let sitios: Vec<Vec<(u64, u32)>> = []
+    let tareas: Vec<TareaParte> = []
+    for mi in 0..jmallas.len() {
+        sitios.push([])
+        let m = jmallas[mi]
+        for pi in 0..m.primitives.len() {
+            let p = m.primitives[pi]
+            let hebras = (p.mode ?? 4) == 1 && (p.attributes.radio is .Some(_))
+            if !triangulable(p.mode ?? 4) && !hebras {
+                if tolerante {
+                    let nombre = match m.name { .Some(s) => s, .None => "(sin nombre)" }
+                    let modo = p.mode ?? 4
+                    l.avisos.push("Malla $nombre: se omite la primitiva de modo $modo")
+                }
+                continue
+            }
+            let k = p.material ?? (materiales.len() - 1)
+            let mat = primer_material + k.to_u32()
+            tareas.push(TareaParte { malla: mi, parte: pi, mat_k: k, mat, externo: externos[k] })
+        }
+    }
+    let costes: Vec<u64> = Vec.with_capacity(tareas.len())
+    for t in tareas { costes.push(bytes_parte(d, jmallas[t.malla].primitives[t.parte])) }
+    let tope = tope_tanda(d.b.len())
+    let ini: u64 = 0
+    while ini < tareas.len() {
+        let fin = fin_tanda(costes.view_of(), ini, tope)
+        let bloque = if fin - ini > 512 { (fin - ini) / 64 } else { 1 }
+        let hechas = std.tasks.par_map_dynamic(tareas.view_of()[ini..fin], bloque, { t =>
+            try lee_parte(d, jmallas[t.malla].primitives[t.parte], e.materiales[t.mat.to_u64()], alfa_rugosidad, t.externo)
+        })
+        for ti in ini..fin {
+            let t = tareas[ti]
+            let item = std.mem.replace(mut hechas[ti - ini], .Err(Error { que: "" }))
+            match move item {
+                .Ok(malla) => { sitios[t.malla].push((e.malla(move malla), t.mat)) }
+                .Err(Error { que }) => {
+                    let nombre = jmallas[t.malla].name.clone() ?? "(sin nombre)"
+                    let motivo = "$que (malla $nombre, material ${materiales[t.mat_k]})"
+                    if !tolerante { fail Error { que: motivo } }
+                    l.avisos.push("Se omite una primitiva: $motivo")
+                }
+            }
+        }
+        ini = fin
+    }
+    let piezas: Vec<Pieza> = []
+    let camaras: Vec<CamaraGlb> = []
+    let jc: Vec<JCamara> = j.cameras ?? []
+    for i in 0..jn.len() {
+        if jn[i].camera is .Some(c) {
+            if c >= jc.len() { fail Error { que: "cámara inexistente en el nodo ${nodos[i].nombre}" } }
+            if jc[c].perspective is .Some(p) {
+                camaras.push(CamaraGlb { nodo: i, nombre: jc[c].name.clone() ?? "", fov: (p.yfov * 57.29577951308232).to_f32() })
+            }
+        }
+        if jn[i].mesh is .Some(m) {
+            if m >= jmallas.len() { fail Error { que: "malla $m inexistente en el nodo ${nodos[i].nombre}" } }
+            let pesos: Vec<f64> = jn[i].weights ?? (jmallas[m].weights ?? [])
+            for x in pesos { nodos[i].formas.push(x.to_f32()) }
+            if pesos.len() == 0 && sitios[m].len() > 0 {
+                let (primera, _) = sitios[m][0]
+                nodos[i].formas = Vec.filled(e.mallas[primera].n_formas.to_u64(), 0.0)
+            }
+            for par in sitios[m] {
+                let (malla, mat) = par
+                let o = e.objeto(malla, mat, math.Transform.IDENTITY)
+                let piel: i64 = if jn[i].skin is .Some(q) { q.to_i64() } else { -1 }
+                if piel >= pieles.len().to_i64() { fail Error { que: "piel $piel inexistente en el nodo ${nodos[i].nombre}" } }
+                if piel >= 0 { e.objetos[o].huesos = Vec.filled(pieles[piel.to_u64()].huesos.len(), math.Transform.IDENTITY) }
+                e.objetos[o].pesos_formas = nodos[i].formas.clone()
+                piezas.push(Pieza { nodo: i, objeto: o, piel, con_formas: nodos[i].formas.len() > 0 })
+            }
+        }
+    }
+
+    // Animación: todas las del archivo suenan a la vez
+    let tiempos: Vec<Vec<f32>> = []
+    let de_acceso: Vec<i64> = Vec.filled(d.accesos.len(), -1)
+    let canales: Vec<Canal> = []
+    let ja: Vec<JAnimacion> = j.animations ?? []
+    for a in ja {
+        for c in a.channels {
+            let nodo = match c.target.node { .Some(x) => x, .None => continue }
+            if nodo >= nodos.len() || (nodos[nodo].matriz is .Some(_)) {
+                fail Error { que: "la animación apunta a un nodo inexistente o con matriz fija" }
+            }
+            let nombre = nodos[nodo].nombre.clone()
+            if c.sampler >= a.samplers.len() { fail Error { que: "canal sin muestreador en $nombre" } }
+            let q = a.samplers[c.sampler]
+            let modo = q.interpolation ?? "LINEAR"
+            let cubico = modo == "CUBICSPLINE"
+            if !cubico && modo != "LINEAR" && modo != "STEP" {
+                if !tolerante { fail Error { que: "interpolación $modo no admitida en $nombre" } }
+                l.avisos.push("Se omite el canal $modo de $nombre")
+                continue
+            }
+            if q.input >= de_acceso.len() { fail Error { que: "canal sin tiempos en $nombre" } }
+            if de_acceso[q.input] < 0 {
+                let t = decimales(d, q.input)?
+                if d.accesos[q.input].forma != "SCALAR" || t.len() == 0 { fail Error { que: "tiempos no válidos en $nombre" } }
+                for i in 0..t.len() {
+                    if !std.f32.is_finite(t[i]) || (i > 0 && t[i] <= t[i - 1]) {
+                        fail Error { que: "tiempos no crecientes en $nombre" }
+                    }
+                }
+                de_acceso[q.input] = tiempos.len().to_i64()
+                tiempos.push(t)
+            }
+            let ti = de_acceso[q.input].to_u64()
+            let valores = decimales(d, q.output)?
+            let parte: Parte = match c.target.path {
+                "translation" => .Sitio
+                "rotation" => .Giro
+                "scale" => .Tam
+                "weights" => .Formas
+                _ => {
+                    if !tolerante { fail Error { que: "canal de animación desconocido en $nombre" } }
+                    l.avisos.push("Se omite el canal ${c.target.path} de $nombre")
+                    continue
+                }
+            }
+            let n: u64 = match parte {
+                .Formas => nodos[nodo].formas.len()
+                .Giro => 4
+                _ => 3
+            }
+            let por_clave = if cubico { 3 * n } else { n }
+            let forma = match parte { .Formas => "SCALAR", .Giro => "VEC4", _ => "VEC3" }
+            if d.accesos[q.output].forma != forma || n == 0 || valores.len() != tiempos[ti].len() * por_clave {
+                if !tolerante { fail Error { que: "tamaño de canal incorrecto en $nombre" } }
+                l.avisos.push("Se omite el canal incompleto de $nombre")
+                continue
+            }
+            canales.push(Canal { nodo, parte, tiempos: ti, valores, n, escalon: modo == "STEP", cubico })
+        }
+    }
+    let mundo: Vec<math.Transform> = Vec.filled(nodos.len(), math.Transform.IDENTITY)
+    // Blender puede colgar la malla de un nodo con el nombre del objeto: valen los dos
+    for z in piezas {
+        let _ = e.nombra(nodos[z.nodo].nombre, z.objeto)
+        let p = nodos[z.nodo].padre
+        if p >= 0 && nodos[p.to_u64()].nombre != nodos[z.nodo].nombre { let _ = e.nombra(nodos[p.to_u64()].nombre, z.objeto) }
+    }
+    let g = Glb { nodos, orden, pieles, tiempos, canales, piezas, camaras, fuentes, mundo, materiales, primer_material, avisos: l.avisos }
+    g.pose(mut e, 0.0)
+    g
+}
+
+/// Sitio en la escena del material llamado así.
+pub fn Glb.material(g: Glb, nombre: str) -> Option<u64> {
+    for i in 0..g.materiales.len() { if g.materiales[i] == nombre { return .Some(g.primer_material.to_u64() + i) } }
+    .None
+}
+
+// Blender puede colgar la cámara o la malla de un nodo con el nombre del objeto.
+priv fn se_llama(g: Glb, nodo: u64, nombre: str) -> bool {
+    let p = g.nodos[nodo].padre
+    g.nodos[nodo].nombre == nombre || (p >= 0 && g.nodos[p.to_u64()].nombre == nombre)
+}
+
+/// Muestra u oculta todas las primitivas de la pieza. La pose no altera esta elección.
+pub fn Glb.ve(g: Glb, mut e: motor.Escena, nombre: str, ve: bool) -> bool {
+    let existe = false
+    for z in g.piezas {
+        if se_llama(g, z.nodo, nombre) {
+            e.objetos[z.objeto].visible = ve
+            existe = true
+        }
+    }
+    existe
+}
+
+/// Pone la cámara de la escena donde está la del archivo con ese nombre. Conserva lente y foco.
+pub fn Glb.camara(g: Glb, mut e: motor.Escena, nombre: str) -> bool {
+    for c in g.camaras {
+        if nombre != "" && nombre != c.nombre && !se_llama(g, c.nodo, nombre) { continue }
+        let m = g.mundo[c.nodo]
+        let frente = m.z_axis.normalize_or_zero().neg()
+        let lado = motor.lado_camara(frente)
+        let alto = lado.cross(frente)
+        let x = m.x_axis.normalize_or_zero()
+        e.camara.ojo = m.translation
+        e.camara.mira = m.translation.add(frente)
+        e.camara.giro = std.f32.atan2(x.dot(alto), x.dot(lado))
+        e.camara.fov = c.fov
+        return true
+    }
+    false
+}
+
+/// Dónde está ahora mismo un nodo o un hueso, en la escena. Para colgar cosas de él.
+pub fn Glb.sitio(g: Glb, nombre: str) -> Option<math.Transform> {
+    for i in 0..g.nodos.len() { if g.nodos[i].nombre == nombre { return .Some(g.mundo[i]) } }
+    .None
+}

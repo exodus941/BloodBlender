@@ -1,0 +1,102 @@
+// Evaluación de los canales de animación, los huesos y las expresiones de un GLB.
+namespace motor.glb
+
+// Las tangentes son derivadas por segundo. Su peso depende de la duración
+// del tramo. En glTF cada clave cúbica guarda entrada, valor y salida.
+priv fn hermite(c: Canal, k: u64, j: u64, x: u64, f: f32, dt: f32) -> f32 {
+    let a = (k * 3 + 1) * c.n + x
+    let b = (j * 3 + 1) * c.n + x
+    let q = 1.0 - f
+    q*q*((1.0 + 2.0*f)*c.valores[a] + f*dt*c.valores[a + c.n]) +
+        f*f*((1.0 + 2.0*q)*c.valores[b] - q*dt*c.valores[b - c.n])
+}
+
+/// Duración en segundos de la animación más larga del GLB; 0 si no trae ninguna.
+pub fn Glb.duracion(g: Glb) -> f32 {
+    let d: f32 = 0.0
+    // El lector tolerante puede haber leído los tiempos de un canal que luego descartó.
+    for c in g.canales {
+        let v = g.tiempos[c.tiempos]
+        d = std.num.max(d, v[v.len() - 1])
+    }
+    d
+}
+
+/// Coloca todo como está en el segundo `t` de la animación.
+pub fn Glb.pose(mut g: Glb, mut e: motor.Escena, t: f32) {
+    // En qué tramo de cada lista de tiempos cae `t`
+    let tramo: Vec<(u64, f32)> = []
+    for v in g.tiempos {
+        let a: u64 = 0
+        let b = v.len() - 1
+        if t <= v[0] || b == 0 {
+            tramo.push((0, 0.0))
+            continue
+        }
+        if t >= v[b] {
+            tramo.push((b - 1, 1.0))
+            continue
+        }
+        while b - a > 1 {
+            let m = (a + b) / 2
+            if v[m] <= t { a = m } else { b = m }
+        }
+        tramo.push((a, (t - v[a]) / (v[a + 1] - v[a])))
+    }
+    for c in g.canales {
+        let (i, f0) = tramo[c.tiempos]
+        let ultimo = g.tiempos[c.tiempos].len() - 1
+        let i1 = std.num.min(i + 1, ultimo)
+        let f = if c.escalon && f0 < 1.0 { 0.0f32 } else { f0 }
+        if c.cubico {
+            let dt = g.tiempos[c.tiempos][i1] - g.tiempos[c.tiempos][i]
+            if c.parte == .Formas {
+                for x in 0..c.n { g.nodos[c.nodo].formas[x] = hermite(c, i, i1, x, f, dt) }
+            } else {
+                let x = hermite(c, i, i1, 0, f, dt)
+                let y = hermite(c, i, i1, 1, f, dt)
+                let z = hermite(c, i, i1, 2, f, dt)
+                if c.parte == .Giro {
+                    let w = hermite(c, i, i1, 3, f, dt)
+                    let largo = std.f32.sqrt(x*x + y*y + z*z + w*w)
+                    g.nodos[c.nodo].c.r = if largo > 1.0e-12 { math.Quat.from_xyzw(x/largo, y/largo, z/largo, w/largo) } else { math.Quat.IDENTITY }
+                } else if c.parte == .Sitio { g.nodos[c.nodo].c.t = math.Vec3.new(x, y, z) }
+                else { g.nodos[c.nodo].c.s = math.Vec3.new(x, y, z) }
+            }
+            continue
+        }
+        let p = i * c.n
+        let q = i1 * c.n
+        match c.parte {
+            .Sitio => { g.nodos[c.nodo].c.t = vec3_en(c.valores, p).lerp(vec3_en(c.valores, q), f) }
+            .Tam => { g.nodos[c.nodo].c.s = vec3_en(c.valores, p).lerp(vec3_en(c.valores, q), f) }
+            .Giro => {
+                let a = math.Quat.from_xyzw(c.valores[p], c.valores[p + 1], c.valores[p + 2], c.valores[p + 3])
+                let b = math.Quat.from_xyzw(c.valores[q], c.valores[q + 1], c.valores[q + 2], c.valores[q + 3])
+                g.nodos[c.nodo].c.r = a.slerp(b, f)
+            }
+            .Formas => {
+                for x in 0..std.num.min(c.n, g.nodos[c.nodo].formas.len()) {
+                    g.nodos[c.nodo].formas[x] = c.valores[p + x] * (1.0 - f) + c.valores[q + x] * f
+                }
+            }
+        }
+    }
+    for i in g.orden {
+        let c = g.nodos[i].c
+        let l = g.nodos[i].matriz ?? math.Transform.from_scale_rotation_translation(c.s, c.r, c.t)
+        let p = g.nodos[i].padre
+        g.mundo[i] = if p < 0 { l } else { g.mundo[p.to_u64()].mul(l) }
+    }
+    for z in g.piezas {
+        if z.piel < 0 {
+            e.objetos[z.objeto].t = g.mundo[z.nodo]
+        } else {
+            let k = z.piel.to_u64()
+            for h in 0..g.pieles[k].huesos.len() {
+                e.objetos[z.objeto].huesos[h] = g.mundo[g.pieles[k].huesos[h]].mul(g.pieles[k].inversas[h])
+            }
+        }
+        if z.con_formas { for x in 0..g.nodos[z.nodo].formas.len() { e.objetos[z.objeto].pesos_formas[x] = g.nodos[z.nodo].formas[x] } }
+    }
+}

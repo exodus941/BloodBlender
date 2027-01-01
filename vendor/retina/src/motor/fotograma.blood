@@ -1,0 +1,335 @@
+// Recorrido del obturador, limpieza y revelado de un fotograma.
+namespace motor
+
+priv fn ms_desde(t: u64) -> f32 { (std.perf.now_ns() - t).to_f32() / 1.0e6 }
+
+/// Traza el fotograma `n`. `pose` coloca la escena en un instante, en segundos.
+/// Con `motor.lote` puede ahorrarse vecinos de otro plano en los extremos de un trabajo independiente.
+pub fn Render.fotograma(mut r: Render, mut e: Escena, n: u32, pose: (f32, mut Escena) -> (), lote: Option<Lote> = .None) -> Tiempos
+needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama } fails { motor.gpu.Error } {
+    let t0 = std.perf.now_ns()
+    if r.solo_lectura {
+        fail motor.gpu.Error { donde: "captura de solo lectura. Usa revela_crudo o vacia_crudos antes de volver a trazar", codigo: 0 }
+    }
+    r.limpio = NADIE
+    r.mostrado = NADIE
+    if r.a.trozos == 0 { fail motor.gpu.Error { donde: "hace falta al menos un instante por fotograma", codigo: 0 } }
+    r.cuenta.envios = 0
+    r.cuenta.envio_mayor = 0.0
+    let _ = r.firma_viva()
+    if r.estable.radio > 0 {
+        let (t, v) = fotograma_estable(mut r, mut e, n, pose, lote)?
+        let revelado = revela(mut r, v, n)?
+        r.mostrado = n.to_u64()
+        return Tiempos { revelado, total: ms_desde(t0), ..t }
+    }
+    let (trazado, luces) = traza(mut r, mut e, n, pose)?
+    let t1 = std.perf.now_ns()
+    if r.limpiador is .Some(l) { if r.a.prisa >= 2 && r.a.veloz { l.pasa_veloz()? } else { l.pasa(usa_nitidos(r, e))? } }
+    let limpieza = ms_desde(t1)
+    if r.claves is .Some(_) { r.limpio = n.to_u64() }
+    let revelado = if r.a.sin_revelar { 0.0f32 } else { revela(mut r, e.revelado, n)? }
+    r.mostrado = n.to_u64()
+    Tiempos { trazado, limpieza, revelado, total: ms_desde(t0), luces }
+}
+
+/// Deja en los planos la luz, el color y las normales del fotograma, sin limpiar. Devuelve lo que ha tardado y las luces.
+priv fn traza(mut r: Render, mut e: Escena, n: u32, pose: (f32, mut Escena) -> ()) -> (f32, u32)
+needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama } fails { motor.gpu.Error } {
+    let crudo: Option<u64> = if r.crudos.len() > 0 { .Some(n.to_u64() % r.crudos.len()) } else { .None }
+    let que: Que = .Todo
+    let firma = r.firma_viva()
+    if crudo is .Some(c) {
+        if r.crudos[c].n == n.to_u64() {
+            if r.zona is .Some(z) {
+                que = .Trozo(z)
+                if r.crudos[c].firma != firma { r.crudos[c].a_trozos = true }
+                r.cuenta.trozos += 1
+            } else if r.crudos[c].firma == firma && !r.crudos[c].a_trozos {
+                r.cuenta.rescatados += 1
+                return rescata(mut r, mut e, n, c, pose)?
+            }
+        }
+        if que is .Todo {
+            r.crudos[c].n = NADIE
+            if r.zona is .Some(z) && r.a.trozos > APOYO { que = .Nuevo(z); r.cuenta.trozos += 1 }
+        }
+    }
+    if que is .Todo { r.cuenta.enteros += 1 }
+    let m = Marcha {}
+    let luces: u32 = 0
+    let subidas: [motor.gpu.Bufer; 2] = [r.subida, r.subida2]
+    let clave = Clave {}
+    let archiva = r.claves is .Some(_) && !(que is .Nuevo(_))
+    let (fases, cam_prev, fin) = abre_obturador(mut r, mut e, n, pose)
+    let reloj = Ajustes { trozos: r.a.trozos * fases, ..r.a }
+    let h = n.to_u64() % (2 * r.estable.radio + 1)
+    let local = fases > 1 && r.paso.baldosas.len() > 0
+    let mapa = 0u64
+    if local {
+        let desde = r.estable.subida.tam - (h + 1) * bytes_paso(r.a)
+        let _ = motor.nativo.Win.copia_u32(r.estable.subida.mapa + desde, r.paso.baldosas, 4 * r.paso.baldosas.len())
+        mapa = r.estable.posturas.dir + desde
+    }
+    // Dentro de la zona se alternan los subpíxeles. Fuera se trazan los
+    // cuatro en el centro exacto del trozo original, también con su cámara.
+    let turnos = if local { fases + 1 } else { fases }
+    let total = r.a.trozos * turnos
+    let comienzo = cam_prev
+    let vecinas = 0u32
+    // Si algo falla, para volver a intentarlo las dos subidas deben seguir separadas.
+    errdefer {
+        r.subida = subidas[0]
+        r.g.usa_ranura(0)
+    }
+    for envio in 0..total {
+        let trozo = envio / turnos
+        let fuera = envio % turnos == fases
+        let k = trozo * fases + envio % turnos
+        // Cada zona compara con los vecinos en su propio instante central.
+        // Con un número impar de trozos, los dos centros pueden ir seguidos.
+        // Hay dos subidas de escena, pero solo una para las posturas vecinas.
+        let central = r.estable.radio > 0 && (if fuera { trozo == r.a.trozos / 2 } else { k == reloj.trozos / 2 })
+        // Un instante puede llevar varios envíos, pero su subida solo la lee el primero. Con dos en marcha como mucho,
+        // al llegar aquí el que leyó la subida que toca ya está retirado.
+        while m.enviados - m.retirados >= 2 || (central && m.retirados < vecinas) { retira(mut r, mut m)? }
+        r.subida = subidas[(envio & 1).to_u64()]
+        let t = if fuera { segundo_de(r.a, n, trozo) } else { segundo_de(reloj, n, k) }
+        if envio % turnos == 0 { comienzo = cam_prev }
+        let (cam_mov, sig_cam) = if fuera { camara_tramo(r.a, mut e, n, trozo, comienzo, pose, cam_prev) }
+            else { camara_tramo(reloj, mut e, n, k, cam_prev, pose, if k + 1 == fases { fin } else { .None }) }
+        cam_prev = sig_cam
+        let hueco: Option<u64> = .None
+        if central {
+            hueco = .Some(h)
+            r.estable.fases[h] = fases
+            r.estable.mapas_paso[h] = mapa
+            r.estable.vivos[h] = escribe_vecinas(r, mut e, n, t, pose)
+            if r.estable.vivos[h] { prepara_vivos(mut r)? }
+        }
+        pose(t, mut e)
+        if envio == 0 { situa_ritmo(mut r, n, e.camara.toma, firma) } else { sigue_toma(mut r, mut m, e.camara.toma)? }
+        // Cada subpíxel sigue recibiendo un turno por trozo, con la misma semilla y el mismo peso.
+        luces = escribe_instante(mut r, e, semilla_de(r.a, n), trozo, t, cam_mov) catch { err => {
+            // Si se corrige la escena y se vuelve a intentar, el envío anterior ha de estar retirado.
+            if m.enviados > m.retirados { retira(mut r, mut m)? }
+            fail err
+        } }
+        if archiva { suma_instante(mut clave, r.subida.mapa, r.r, e, r.estable.n_huesos, r.estable.n_pesos, luces) }
+        toma_ranura(mut r, mut m)?
+        envia_instante(mut r, mut m, e, envio, luces, hueco, que, crudo, fases, mapa)?
+        if central { vecinas = m.enviados }
+    }
+    while m.retirados < m.enviados { retira(mut r, mut m)? }
+    // Un trozo puede conservar píxeles de otra postura fuera de su zona.
+    r.ancho_escena = r.a.ancho
+    r.alto_escena = r.a.alto
+    r.en_escena = if que is .Todo { n.to_u64() } else { NADIE }
+    r.cuenta.envios += m.enviados
+    r.cuenta.envio_mayor = std.num.max(r.cuenta.envio_mayor, m.mayor)
+    r.subida = subidas[0]
+    r.g.usa_ranura(0)
+    if crudo is .Some(c) {
+        match que {
+            .Todo => { r.crudos[c] = Crudo { planos: r.crudos[c].planos, n: n.to_u64(), firma } }
+            .Nuevo(_) => { r.crudos[c] = Crudo { planos: r.crudos[c].planos, n: n.to_u64(), firma, a_trozos: true } }
+            _ => {}
+        }
+        if archiva && !r.crudos[c].a_trozos { anota_crudo(mut r, e, n, c, clave.valor) }
+    }
+    (m.trazado, luces)
+}
+
+/// Las posturas del fotograma anterior y del siguiente, vistas desde el segundo `t` del fotograma `n`. Dice si algo se mueve delante de una
+/// cámara quieta: solo entonces puede cambiar un reflejo sin que se mueva nada en la superficie donde se ve.
+priv fn escribe_vecinas(r: Render, mut e: Escena, n: u32, t: f32, pose: (f32, mut Escena) -> ()) -> bool needs { std.Unsafe } {
+    let paso = 1.0 / r.a.fps
+    pose(t, mut e)
+    let ahora = e.camara
+    let aqui = postura_inicial(e)
+    // antes del primer fotograma no hay nada: `pose` no tiene por qué admitir tiempos negativos
+    if n > 0 { pose(t - paso, mut e) }
+    let antes = e.camara.toma == ahora.toma
+    if antes { escribe_postura(r, e, 0) }
+    let quieta = !antes || camara_igual(ahora, e.camara)
+    let algo = antes && algo_se_mueve(e, aqui)
+    pose(t + paso, mut e)
+    let despues = e.camara.toma == ahora.toma
+    if despues { escribe_postura(r, e, 1) }
+    quieta = quieta && (!despues || camara_igual(ahora, e.camara))
+    algo = algo || (despues && algo_se_mueve(e, aqui))
+    if antes && despues { return quieta && algo && hay_reflejos(e.materiales.view_of()) }
+    // Al otro lado de un corte cada pieza está donde la pone el otro plano: ese salto no es de nada que se mueva. Se supone que todo
+    // sigue al paso que lleva en este.
+    pose(t, mut e)
+    if (antes && n > 0) || despues {
+        pose(if despues { t + paso } else { t - paso }, mut e)
+        refleja(mut e, aqui, ahora)
+    }
+    if !antes { escribe_postura(r, e, 0) }
+    if !despues { escribe_postura(r, e, 1) }
+    quieta && algo && hay_reflejos(e.materiales.view_of())
+}
+
+priv fn algo_se_mueve(e: Escena, aqui: PosturaInicial) -> bool {
+    for p in aqui.piezas { if !misma_pose(aqui, p, e.objetos[p.indice]) { return true } }
+    false
+}
+
+/// El número del que salen los azares del fotograma `n`. En un mismo fotograma, dos semillas nunca dan el mismo.
+/// Por debajo de 65536 es `n + semilla * 65536`. De ahí en adelante, la mitad alta de la semilla no cabe en su sitio y pasa
+/// abajo; también revuelve la otra mitad, o la semilla 65536 sería la 0 con un fotograma de adelanto. La suma da la vuelta.
+priv fn semilla_de(a: Ajustes, n: u32) -> u32 {
+    if a.semilla_fija { return 0 }
+    let alta = a.semilla >> 16
+    n.wrapping_add((a.semilla ^ alta.wrapping_mul(0x9E3779B1)) << 16 | alta)
+}
+
+/// En qué segundo cae el borde `borde` (0..trozos) del obturador del fotograma `n`.
+priv fn borde_de(a: Ajustes, n: u32, borde: u32) -> f32 {
+    let dentro = borde.to_f32() / a.trozos.to_f32() * a.obturador
+    (n.to_f32() + dentro) / a.fps
+}
+
+/// Cámara al inicio y al final del tramo `k`. Si el obturador es cero o la cámara no se mueve, devuelve `.None`.
+/// Si entre los dos cae un corte, ir de una a otra sería un barrido de plano a plano: se queda en el plano del centro del tramo,
+/// que es el que se traza. Pasa en cada corte con el obturador abierto del todo, que se cierra justo donde empieza el plano siguiente.
+priv fn camara_tramo(a: Ajustes, mut e: Escena, n: u32, k: u32, prev: Option<Camara>, pose: (f32, mut Escena) -> (), fin: Option<Camara> = .None) -> (Option<(Camara, Camara)>, Option<Camara>) {
+    if a.obturador <= 0.0 { return (.None, .None) }
+    let c0 = match prev {
+        .Some(c) => c
+        .None => {
+            pose(borde_de(a, n, k), mut e)
+            e.camara
+        }
+    }
+    let c1 = match fin {
+        .Some(c) => c
+        .None => {
+            pose(borde_de(a, n, k + 1), mut e)
+            e.camara
+        }
+    }
+    if c0.toma == c1.toma {
+        return (if camara_igual(c0, c1) { .None } else { .Some((c0, c1)) }, .Some(c1))
+    }
+    pose(segundo_de(a, n, k), mut e)
+    let (d0, d1) = sin_corte(c0, e.camara, c1)
+    (if camara_igual(d0, d1) { .None } else { .Some((d0, d1)) }, .Some(c1))
+}
+
+/// Las dos puntas de un tramo con un corte dentro y con `m` en el centro: la del otro plano pasa a ser la que lleva el paso de este.
+priv fn sin_corte(c0: Camara, m: Camara, c1: Camara) -> (Camara, Camara) {
+    if c0.toma == m.toma { return (c0, camara_al_otro_lado(m, c0)) }
+    if c1.toma == m.toma { return (camara_al_otro_lado(m, c1), c1) }
+    (m, m)
+}
+
+priv fn permite_nitidos(a: Ajustes) -> bool {
+    a.auxiliares_nitidos && a.limpiar && a.obturador == 0.0 && a.estabiliza == 0 && !a.archivar
+}
+
+/// El trazador y OIDN deben tomar la misma decisión. Los crudos pueden activarse después de abrir la escena.
+priv fn usa_nitidos(r: Render, e: Escena) -> bool {
+    (r.r.opciones & NORMAL_CENTRAL) != 0 && auxiliares_nitidos(r.a, e, r.crudos.len())
+}
+
+priv fn auxiliares_nitidos(a: Ajustes, e: Escena, crudos: u64 = 0) -> bool {
+    if !permite_nitidos(a) || crudos > 0 || e.camara.lente > 0.0 || e.humos.len() > 0 || e.bruma.densidad > 0.0 { return false }
+    for m in e.mallas { if m.curvas { return false } }
+    for m in e.materiales {
+        if m.usa_alfa() || m.cristal > 0.0 || m.fino || m.llama || m.reflejo_fresnel is .Some(_) { return false }
+        if m.mapa_metal_rugosidad.imagen != 0 { return false }
+        // El patrón puede bajar la rugosidad hasta convertir el metal en espejo.
+        if m.metal > 0.5 && (m.rugosidad < 0.1 || m.patron is .Vertices || m.patron is .MetalUsado || m.patron is .Madera) { return false }
+    }
+    true
+}
+
+/// En qué segundo cae el instante `k` del fotograma `n`.
+priv fn segundo_de(a: Ajustes, n: u32, k: u32) -> f32 {
+    let dentro = (k.to_f32() + 0.5) / a.trozos.to_f32() * a.obturador
+    (n.to_f32() + dentro) / a.fps
+}
+
+// El plano 2 empieza en el segundo 1, muy lejos del 1; los dos avanzan a su paso.
+priv fn dos_planos(t: f32, mut e: Escena) {
+    e.camara = if t < 1.0 { Camara { ojo: math.Vec3.new(t, 0.0, 4.0), mira: math.Vec3.ZERO, toma: 1 } }
+        else { Camara { ojo: math.Vec3.new(50.0 + 2.0 * t, 0.0, 9.0), mira: math.Vec3.ZERO, fov: 12.0, lente: 0.1, toma: 2 } }
+}
+
+test "un tramo del obturador no va de un plano a otro" {
+    let e = Escena.nueva()
+    let a = Ajustes { ancho: 64, alto: 64, trozos: 4, obturador: 1.0, fps: 8.0 }
+    // El último tramo del 7 acaba justo en el corte
+    let (mov, sig) = camara_tramo(a, mut e, 7, 3, .None, { t, mut x => dos_planos(t, mut x) })
+    let nada = Camara { ojo: math.Vec3.ZERO, mira: math.Vec3.ZERO }
+    let (c0, c1) = mov ?? (nada, nada)
+    assert c0.toma == 1 && c1.toma == 1 && std.f32.abs(c0.ojo.x - 0.96875) < 1.0e-5 && std.f32.abs(c1.ojo.x - 1.0) < 1.0e-5
+    assert c1.ojo.z == 4.0 && c1.fov == c0.fov && c1.lente == 0.0
+    // El siguiente tramo empieza ya en el otro plano
+    let s = sig ?? nada
+    assert s.toma == 2 && s.ojo.x == 52.0
+    // Un corte en medio de un tramo: manda el plano del centro
+    let uno = Camara { ojo: math.Vec3.new(1.0, 0.0, 4.0), mira: math.Vec3.ZERO, toma: 1 }
+    let dos = Camara { ojo: math.Vec3.new(8.0, 0.0, 4.0), mira: math.Vec3.ZERO, toma: 2 }
+    let (d0, d1) = sin_corte(uno, Camara { ojo: math.Vec3.new(7.5, 0.0, 4.0), ..dos }, dos)
+    assert d0.toma == 2 && d0.ojo.x == 7.0 && d1.ojo.x == 8.0
+    // El plano cercano sigue avanzando hasta el corte, en los dos sentidos.
+    let medio = Camara { cerca: 3.0, ..uno }
+    let (_, fin) = sin_corte(Camara { cerca: 2.0, ..uno }, medio, dos)
+    assert fin.cerca == 4.0
+    let (inicio, _) = sin_corte(dos, medio, Camara { cerca: 4.0, ..uno })
+    assert inicio.cerca == 2.0
+    // El siguiente plano puede empezar exactamente donde arrancó este, con el recorte de nuevo a cero.
+    let (cruce, _) = camara_tramo(Ajustes { fps: 1.0, trozos: 1, ..a }, mut e, 0, 0, .None, { t, mut x =>
+        x.camara = if t < 1.0 { Camara { cerca: t * 2.0, ..uno } } else { Camara { toma: 2, ..uno } }
+    })
+    let (a0, a1) = cruce ?? (nada, nada)
+    assert a0.toma == 1 && a1.toma == 1 && a0.cerca == 0.0 && a1.cerca == 2.0
+    // Y una cámara quieta sigue sin moverse
+    let (q0, q1) = sin_corte(uno, uno, dos)
+    assert camara_igual(q0, uno) && camara_igual(q1, uno)
+}
+
+test "auxiliares nítidos solo en escenas estenopeicas opacas sin movimiento ni pelo" {
+    let e = Escena.nueva()
+    let _ = e.material(Material { base: math.Vec3.splat(0.7), rugosidad: 0.8 })
+    let foto = Ajustes { ancho: 64, alto: 64, obturador: 0.0 }
+    assert !auxiliares_nitidos(foto, e)
+    let a = Ajustes { auxiliares_nitidos: true, ..foto }
+    assert auxiliares_nitidos(a, e)
+    assert !auxiliares_nitidos(Ajustes { limpiar: false, ..a }, e)
+    assert !auxiliares_nitidos(Ajustes { archivar: true, ..a }, e)
+    assert !auxiliares_nitidos(Ajustes { estabiliza: 1, ..a }, e)
+    assert !auxiliares_nitidos(a, e, 1)
+    assert !auxiliares_nitidos(Ajustes { obturador: 0.5, ..a }, e)
+    e.camara.lente = 0.01
+    assert !auxiliares_nitidos(a, e)
+    e.camara.lente = 0.0
+    e.bruma.densidad = 0.01
+    assert !auxiliares_nitidos(a, e)
+    e.bruma.densidad = 0.0
+    e.materiales[0].opacidad = 0.5
+    assert !auxiliares_nitidos(a, e)
+    e.materiales[0].opacidad = 1.0
+    e.materiales[0].cristal = 1.0
+    assert !auxiliares_nitidos(a, e)
+    e.materiales[0].cristal = 0.0
+    e.materiales[0].metal = 1.0
+    e.materiales[0].rugosidad = 0.05
+    assert !auxiliares_nitidos(a, e)
+    e.materiales[0].rugosidad = 0.5
+    assert auxiliares_nitidos(a, e)
+    e.materiales[0].patron = .Vertices
+    assert !auxiliares_nitidos(a, e)
+    e.materiales[0].patron = .MetalUsado
+    assert !auxiliares_nitidos(a, e)
+    e.materiales[0].patron = .Madera
+    assert !auxiliares_nitidos(a, e)
+    e.materiales[0].patron = .Liso
+    let pelo = Malla.vacia()
+    pelo.curvas = true
+    let _ = e.malla(pelo)
+    assert !auxiliares_nitidos(a, e)
+}

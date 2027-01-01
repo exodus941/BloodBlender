@@ -1,0 +1,309 @@
+namespace motor
+
+test "dos hebras no tienen un tramo entre ellas y se estrechan según la distancia" {
+    let m = Malla.vacia()
+    let a = m.hebra([math.Vec3.ZERO, math.Vec3.Y, math.Vec3.Y.scale(4.0)], 0.1, 0.02)
+    let b = m.hebra([math.Vec3.Z, math.Vec3.Z.add(math.Vec3.X)], 0.05, 0.05)
+    assert a == 0 && b == 3 && m.curvas && m.n_tramos() == 3 && m.n_triangulos() == 0
+    assert m.indices[0] == 0 && m.indices[1] == 1 && m.indices[2] == 3
+    assert m.vertices[3] == 0.1 && std.f32.abs(m.vertices[11] - 0.08) < 1e-6
+    assert m.vertices[19] == 0.02 && m.vertices[23] < 0.0 && m.vertices[31] == 0.0
+    comprueba_hebras(m)?
+}
+
+test "unir mechones conserva las dos expresiones y los pesos sin conectar las hebras" {
+    let m = Malla.vacia()
+    let a = Malla.vacia()
+    let _ = a.hebra([math.Vec3.ZERO, math.Vec3.Y], 0.02, 0.01)
+    a.huesos = [0, 1]
+    a.pesos = [255, 255]
+    a.n_formas = 2
+    a.formas = [1, 0, 0, 2, 0, 0, 3, 0, 0, 4, 0, 0]
+    formas.une(mut m, a)
+    formas.une(mut m, a)
+    comprueba_hebras(m)?
+    assert m.curvas && m.n_tramos() == 2 && m.indices[1] == 2
+    assert m.pesos.len() == 4 && m.huesos[3] == 1
+    assert m.formas.len() == 24 && m.formas[6] == 1 && m.formas[12] == 3 && m.formas[21] == 4
+}
+
+test "el tubo comparte el centro, los pesos y las expresiones de cada anillo" {
+    let m = Malla.vacia()
+    let _ = m.hebra([math.Vec3.ZERO, math.Vec3.X, math.Vec3.X.add(math.Vec3.Y)], 0.02, 0.01)
+    m.huesos = [0, 1, 2]
+    m.pesos = [255, 255, 255]
+    m.n_formas = 1
+    m.formas = [1, 0, 0, 2, 0, 0, 3, 0, 0]
+    comprueba_hebras(m)?
+    let t = provide { std.tasks.PoolTasks } { tubos(m) }
+    let s = LADOS_PELO.to_u64()
+    assert t.n_vertices() == 3 * (s + 1) && t.n_triangulos() == 6 * s
+    assert t.huesos.len() == t.n_vertices() && t.formas.len() == 3 * t.n_vertices()
+    for i in 0..3 {
+        let centro = (s + 1) * i
+        assert t.punto(centro).distance(m.punto(i)) < 1.0e-6
+        for j in 1..=s {
+            let k = centro + j
+            assert std.f32.abs(t.punto(k).distance(m.punto(i)) - m.vertices[i * 8 + 3]) < 1.0e-6
+            assert t.huesos[k] == i.to_u32() && t.pesos[k] == 255 && t.formas[3 * k] == i.to_u32() + 1
+        }
+    }
+    for k in t.indices { assert k.to_u64() < t.n_vertices() }
+}
+
+test "absorción por melanina, por color y en ausencia de pigmento" {
+    let claro = datos_de_pelo(Pelo { melanina: 0.0 })
+    assert claro.base2.length() == 0.0 && claro.base.distance(math.Vec3.ONE) == 0.0
+    let rubio = datos_de_pelo(Pelo { melanina: 0.08 })
+    let negro = datos_de_pelo(Pelo { melanina: 0.92 })
+    assert rubio.base.x > negro.base.x && rubio.base2.z > rubio.base2.x
+    let rojo = datos_de_pelo(Pelo { melanina: 0.08, rojizo: 1.0 })
+    assert rojo.base.x > rubio.base.x
+    let directo = datos_de_pelo(Pelo { color: rubio.base })
+    assert directo.base2.distance(rubio.base2) < 1.0e-5
+    let mate = datos_de_pelo(Pelo { rugosidad: 0.6 })
+    assert mate.rugosidad > claro.rugosidad && mate.alcance.x == claro.alcance.x
+    let ancho = datos_de_pelo(Pelo { rugosidad_transversal: 0.8 })
+    assert ancho.rugosidad == claro.rugosidad && ancho.alcance.x > claro.alcance.x
+}
+
+test "el barniz solo se compila si alguien lo lleva" {
+    assert (funciones_de(Material { metal: 1.0 }) & BARNIZ) == 0
+    assert (funciones_de(Material { barniz: 0.2 }) & BARNIZ) != 0
+    // Este patrón pone barniz aunque el material no lo traiga
+    assert (funciones_de(Material { patron: .Mosca }) & BARNIZ) != 0
+    assert (BARNIZ & ADAPTABLES) != 0
+}
+
+test "el metal rugoso solo se compila si alguien lo lleva" {
+    let e = Escena.nueva()
+    let metal = e.material(Material { metal: 1.0, rugosidad: 0.55 })
+    let _ = e.material(Material { rugosidad: 1.0 })
+    assert (funciones(e) & METAL_RUGOSO) == 0
+    // Este patrón sube la rugosidad del material
+    e.materiales[metal.to_u64()].patron = .Manchas
+    assert (funciones(e) & METAL_RUGOSO) != 0
+    e.materiales[metal.to_u64()].patron = .Liso
+    e.materiales[metal.to_u64()].rugosidad = 0.56
+    assert funciones(e) == METAL_RUGOSO
+    // Un metal puede volverse rugoso con la escena abierta: no es de lo que hay que pedir antes de Render.nuevo
+    assert funciones_de(e.materiales[metal.to_u64()]) == 0
+    assert opciones_adaptadas(ALFA, funciones(e)) == (ALFA | METAL_RUGOSO)
+}
+
+test "la luz por dentro solo se compila si alguien la lleva" {
+    assert (funciones_de(Material { hoja: 0.5 }) & DENTRO) == 0
+    assert (funciones_de(Material { translucido: 0.2 }) & DENTRO) != 0
+    assert (DENTRO & ADAPTABLES) != 0
+}
+
+test "un material que gana barniz o luz interior solo añade eso al trazador" {
+    let mate = Material {}
+    assert con_capas(HUMO, [mate, Material { tela: math.Vec3.ONE }]) == HUMO
+    assert con_capas(HUMO, [mate, Material { barniz: 0.2 }]) == (HUMO | BARNIZ)
+    assert con_capas(HUMO, [Material { translucido: 0.2, tela: math.Vec3.ONE }, mate]) == (HUMO | DENTRO)
+    // Lo que ya llevaba no se quita
+    assert con_capas(BARNIZ | DENTRO, [mate]) == (BARNIZ | DENTRO)
+}
+
+test "el pelo, las texturas y el humo solo activan los bits que usan" {
+    let e = Escena.nueva()
+    assert funciones(e) == 0
+    let _ = e.material(Material { opacidad: 0.5 })
+    assert funciones(e) == ALFA
+    e.bruma.densidad = 0.08
+    assert funciones(e) == (ALFA | HUMO)
+    let m = Malla.vacia()
+    let _ = m.hebra([math.Vec3.ZERO, math.Vec3.Y], 0.01, 0.0)
+    let _ = e.malla(m)
+    let _ = e.pelo(Pelo {})
+    assert funciones(e) == (ALFA | HUMO | PELO)
+    let _ = e.material(Material { patron: .Suelo, mapa_base: Textura { imagen: 1 } })
+    assert funciones(e) == (ALFA | HUMO | PELO | IMAGENES | SUELO)
+    let _ = e.material(Material { tela: math.Vec3.ONE })
+    assert funciones(e) == (ALFA | HUMO | PELO | IMAGENES | SUELO | TELA)
+    e.humos.push(Humo { centro: math.Vec3.ZERO, medio: math.Vec3.ONE, densidad: 0.5, color: math.Vec3.ONE })
+    assert funciones(e) == (ALFA | HUMO | PELO | IMAGENES | SUELO | TELA | CAJAS)
+    assert Patron.Suelo.numero() == 13
+}
+
+test "patrones, llama y mapa de emisión solo activan los bits que usan" {
+    assert funciones_de(Material {}) == 0
+    assert funciones_de(Material { patron: .Madera }) == PATRONES_BASE
+    assert funciones_de(Material { relieve: 0.1 }) == PATRONES_BASE
+    assert funciones_de(Material { fino: true }) == FINO_LLAMA && funciones_de(Material { llama: true }) == FINO_LLAMA
+    assert funciones_de(Material { mapa_emision: Textura { imagen: 1 } }) == (IMAGENES | EMISION_MAPA)
+}
+
+test "la córnea usa máscara salvo cuando comparte objeto con otras caras" {
+    let e = Escena.nueva()
+    let k = e.material(Material { cristal: 1.0, sin_sombra: true })
+    let m = e.malla(formas.suelo(1.0, 1.0))
+    assert funciones(e) == SIN_SOMBRA
+    e.mallas[m].mats = [k, k]
+    assert funciones(e) == (SIN_SOMBRA | CORNEA_MIXTA)
+}
+
+test "una malla con un material por cara sigue los cambios de sus materiales" {
+    let e = Escena.nueva()
+    let mate = e.material(Material {})
+    let cristal = e.material(Material { cristal: 1.0 })
+    let suelta = e.malla(Malla { ..Malla.vacia() })
+    let mixta = e.malla(Malla { mats: [mate, cristal, mate, cristal], ..Malla.vacia() })
+    let igual = e.malla(Malla { mats: [mate, mate], ..Malla.vacia() })
+    let por_caras = materiales_por_caras(e)
+    assert [suelta, mixta, igual] == [0, 1, 2]
+    assert por_caras[0].len() == 0 && por_caras[1] == [mate, cristal] && por_caras[2] == [mate]
+    assert mira_caras(por_caras.view_of(), e.materiales.view_of()) == [Caras {}, Caras {}, Caras {}]
+    e.materiales[cristal.to_u64()].sin_sombra = true
+    assert mira_caras(por_caras.view_of(), e.materiales.view_of()) == [Caras {}, Caras { transparente: true }, Caras {}]
+    e.materiales[cristal.to_u64()].sin_sombra = false
+    e.materiales[mate.to_u64()].translucido = 0.5
+    assert mira_caras(por_caras.view_of(), e.materiales.view_of()) == [Caras {}, Caras { translucido: true }, Caras { translucido: true }]
+}
+
+test "un tramo inválido se rechaza antes de construir la aceleración" {
+    let m = Malla.vacia()
+    let _ = m.hebra([math.Vec3.ZERO, math.Vec3.Y], 0.02, 0.01)
+    m.indices[0] = 1
+    let mal = try { comprueba_hebras(m)?; false } catch { gpu.Error { .. } => true }
+    assert mal
+    m.indices[0] = 0
+    m.vertices[3] = -1.0
+    let radio = try { comprueba_hebras(m)?; false } catch { gpu.Error { .. } => true }
+    assert radio
+    m.vertices[3] = 0.02
+    m.vertices[7] = 1.0
+    assert try { comprueba_hebras(m)?; false } catch { gpu.Error { .. } => true }
+    m.vertices[7] = 0.0
+    m.vertices[15] = 1.0
+    assert try { comprueba_hebras(m)?; false } catch { gpu.Error { .. } => true }
+}
+
+test "las hebras rechazan huesos ausentes y materiales de triángulo" {
+    let m = Malla.vacia()
+    let _ = m.hebra([math.Vec3.ZERO, math.Vec3.Y], 0.02, 0.01)
+    m.huesos = [0, 0x100]
+    m.pesos = [255, 255]
+    let o = Objeto { malla: 0, material: 0, huesos: [math.Transform.IDENTITY] }
+    assert try { comprueba_postura(m, o)?; false } catch { gpu.Error { .. } => true }
+    o.huesos.push(math.Transform.IDENTITY)
+    comprueba_postura(m, o)?
+    let f = Material { pelo: .Some(Pelo {}) }
+    comprueba_fibra(f, true)?
+    assert try { comprueba_fibra(f, false)?; false } catch { gpu.Error { .. } => true }
+    assert try { comprueba_fibra(Material {}, true)?; false } catch { gpu.Error { .. } => true }
+    f.opacidad = 0.4
+    assert try { comprueba_fibra(f, true)?; false } catch { gpu.Error { .. } => true }
+}
+
+test "los tubos paralelos coinciden bit a bit con el tramo en serie al cruzar bloques" {
+    let m = Malla.vacia()
+    // 700 hebras de 7 puntos = 4900 vértices (>= 4096), cruza el corte de bloque a mitad de hebra
+    for s in 0..700u32 {
+        let a = s.to_f32() * 0.1
+        let pts: Vec<math.Vec3> = []
+        for k in 0..7u32 {
+            let t = k.to_f32() * 0.15
+            pts.push(math.Vec3.new(a + std.f32.sin(t + a) * 0.2, t, std.f32.cos(t * 2.0 + a) * 0.2))
+        }
+        let _ = m.hebra(pts, 0.02, 0.005)
+    }
+    let nv = m.n_vertices()
+    m.huesos = Vec.with_capacity(nv)
+    m.pesos = Vec.with_capacity(nv)
+    for i in 0..nv { m.huesos.push((i & 7).to_u32()); m.pesos.push(255) }
+    comprueba_hebras(m)?
+    let par = provide { std.tasks.PoolTasks } { tubos(m) }
+    let cs: [f32; 6] = [
+        std.f32.cos(0.0), std.f32.cos(6.2831853 * 1.0 / 6.0), std.f32.cos(6.2831853 * 2.0 / 6.0),
+        std.f32.cos(6.2831853 * 3.0 / 6.0), std.f32.cos(6.2831853 * 4.0 / 6.0), std.f32.cos(6.2831853 * 5.0 / 6.0)
+    ]
+    let sn: [f32; 6] = [
+        std.f32.sin(0.0), std.f32.sin(6.2831853 * 1.0 / 6.0), std.f32.sin(6.2831853 * 2.0 / 6.0),
+        std.f32.sin(6.2831853 * 3.0 / 6.0), std.f32.sin(6.2831853 * 4.0 / 6.0), std.f32.sin(6.2831853 * 5.0 / 6.0)
+    ]
+    let serie_v: Vec<f32> = Vec.filled(nv * 7 * 8, 0.0)
+    tubos_vertices_tramo(m.vertices.view_of(), 0, nv, cs, sn, mut serie_v)
+    assert par.vertices.len() == serie_v.len()
+    for i in 0..serie_v.len() { assert std.f32.to_bits(par.vertices[i]) == std.f32.to_bits(serie_v[i]) }
+    assert par.huesos.len() == nv * 7 && par.pesos.len() == nv * 7
+    for i in 0..nv {
+        for j in 0..7u64 {
+            assert par.huesos[i * 7 + j] == m.huesos[i] && par.pesos[i * 7 + j] == m.pesos[i]
+        }
+    }
+}
+
+priv fn suma(h: u64, v: u32) -> u64 { (h ^ v.to_u64()).wrapping_mul(0x100000001B3) }
+
+test "los tubos salen como con el código en serie de a8b18c8, con hebras de 2, 7 y 1500 puntos" {
+    let h: u64 = 0xCBF29CE484222325
+    for largo in [2u32, 7, 1500] {
+        let m = Malla.vacia()
+        for s in 0..9000 / largo {
+            let pts: Vec<math.Vec3> = []
+            for k in 0..largo {
+                let y = if s % 3 == 0 { k.to_f32() * 0.125 } else { ((k * 3) % 8).to_f32() * 0.125 }
+                pts.push(math.Vec3.new(((k * 5 + s) % 16).to_f32() * 0.0625, y, ((k * k + s) % 32).to_f32() * 0.03125))
+            }
+            let _ = m.hebra(pts, 0.02, 0.005)
+        }
+        for i in 0..m.n_vertices() { m.huesos.push(i.to_u32()); m.pesos.push((i * 3).to_u32()) }
+        let a = provide { std.tasks.PoolTasks } { tubos(m) }
+        for x in a.vertices { h = suma(h, std.f32.to_bits(x)) }
+        for x in a.indices { h = suma(h, x) }
+        for x in a.huesos { h = suma(h, x) }
+        for x in a.pesos { h = suma(h, x) }
+    }
+    assert h == 1367062668172727347
+}
+
+test "los índices de tubos se comparten solo entre hebras de igual largo y hasta la última tapa" {
+    let e = Escena.nueva()
+    for largos in [[3u32, 3], [2, 4], [4, 2], [3, 3], [2, 3], [2, 2]] {
+        let m = Malla.vacia()
+        for n in largos {
+            let puntos: Vec<math.Vec3> = [math.Vec3.Y.scale(k.to_f32()) for k in 0..n]
+            let _ = m.hebra(puntos, 0.02, 0.01)
+        }
+        comprueba_hebras(m)?
+        let _ = e.malla(m)
+    }
+    let m = Malla.vacia()
+    for _ in 0..3 { let _ = m.hebra([math.Vec3.ZERO, math.Vec3.X, math.Vec3.Y], 0.05, 0.0) }
+    let _ = e.malla(m)
+    let _ = e.malla(formas.suelo(1.0, 1.0))
+    let modelos = modelos_tubos(e.mallas.view_of())
+    assert modelos == [6, 1, 2, 6, 4, 5, 6, 7]
+    for i in 0..7u64 {
+        let propios = indices_tubos(e.mallas[i])
+        let todos = indices_tubos(e.mallas[modelos[i]])
+        assert propios.len() == n_indices_tubos(e.mallas[i]) && propios.len() <= todos.len()
+        for j in 0..propios.len() { assert propios[j] == todos[j] }
+    }
+}
+
+test "el centro y los seis lados usan los pesos y las expresiones de su anillo" {
+    let m = Malla.vacia()
+    let _ = m.hebra([math.Vec3.ZERO, math.Vec3.Y], 0.02, 0.01)
+    let _ = m.hebra([math.Vec3.X, math.Vec3.Z, math.Vec3.Y], 0.03, 0.0)
+    let nv = m.n_vertices()
+    for i in 0..nv { m.huesos.push(i.to_u32()); m.pesos.push((255 - i).to_u32()) }
+    m.n_formas = 3
+    for i in 0..3 * nv * m.n_formas.to_u64() { m.formas.push((i + 1).to_u32()) }
+    comprueba_hebras(m)?
+    let a = provide { std.tasks.PoolTasks } { tubos_sin_indices(m) }
+    let v = provide { std.tasks.PoolTasks } { vertices_tubos(m) }
+    let anillo = (LADOS_PELO + 1).to_u64()
+    assert v == a.vertices && a.n_vertices() == nv * anillo
+    for i in 0..a.n_vertices() {
+        let punto = i / anillo
+        assert a.huesos[i] == m.huesos[punto] && a.pesos[i] == m.pesos[punto]
+        for k in 0..m.n_formas.to_u64() {
+            for j in 0..3u64 {
+                assert a.formas[3 * (k * a.n_vertices() + i) + j] == m.formas[3 * (k * nv + punto) + j]
+            }
+        }
+    }
+}

@@ -10,26 +10,54 @@ pub fn tools_said() -> str needs { std.sys.Host } { "${state_folder()}\\tools.tx
 
 priv fn tools_url() -> str needs { std.sys.Host } { std.sys.Env.var("BLOODBLENDER_TOOLS_URL") ?? "https://github.com/exodus941/BloodBlender/releases/download/tools-$TOOLS/tools-$TOOLS.bin" }
 
-/// `BloodBlender --tools`: fetches, looks whether it is the right file, unpacks it, and only then says that it is whole.
+/// `BloodBlender --tools`: fetches them, unless they are there.
 pub fn get_tools() -> u8 needs { Web, std.sys.Host } {
-    let folder = tools_folder()
-    if here("$folder\\whole.txt") { return 0u8 }
-    let _ = try { std.sys.Fs.make_dir_all(state_folder())? }
-    let done = try {
-        let packed = fetch(tools_url(), 400000000)?
-        if sha(packed) != TOOLS_SHA { fail Trouble.Broken("What came is not what was made") }
-        let all_ = std.compress.zstd.decompress(packed, 900000000) catch { _ => fail Trouble.Broken("It could not be unpacked") }
-        for (name, bytes) in unpacked(all_) {
-            // Names are ours, yet none may lead out of the folder.
-            if name.contains("..") || name.contains(":") || name.starts_with("/") || name.starts_with("\\") { fail Trouble.Broken("It has a name that leads elsewhere") }
-            let path = "$folder\\${name.replace("/", "\\")}"
-            let wrote = try { std.sys.Fs.make_dir_all(folder_of(path))?; std.sys.Fs.write(path, bytes)? }
-            if wrote is .Err(_) { fail Trouble.Broken("There may be no room for it: it takes 400 MB") }
-        }
-        let marked = try { std.sys.Fs.write("$folder\\whole.txt", std.bytes.of_str(TOOLS_SHA))? }
-        if marked is .Err(_) { fail Trouble.Broken("It could not be written down") }
-    }
-    let words = match done { .Ok(_) => "", .Err(t) => t.words() }
+    if here("${tools_folder()}\\whole.txt") { return 0u8 }
+    let words = match try { get_pack(tools_url(), TOOLS_SHA, tools_folder(), "", 400000000, "400 MB")? } { .Ok(_) => "", .Err(t) => t.words() }
     let _ = try { std.sys.Fs.write(tools_said(), std.bytes.of_str(words))? }
     if words == "" { 0u8 } else { 1u8 }
+}
+
+/// Fetches a file of ours, looks whether it is the right one, unpacks it, and only then says that it is whole. With `keep` the
+/// file itself stays there too.
+priv fn get_pack(url: str, want: str, folder: str, keep: str, most_: u64, room: str) needs { Web, std.sys.Host } fails { Trouble } {
+    let _ = try { std.sys.Fs.make_dir_all(state_folder())? }
+    let packed = fetch(url, most_)?
+    if sha(packed) != want { fail Trouble.Broken("What came is not what was made") }
+    lay_pack(packed, want, folder, room)?
+    if keep != "" { let _ = try { std.sys.Fs.write(keep, packed)? } }
+}
+
+priv fn lay_pack(packed: [u8], want: str, folder: str, room: str) needs { std.sys.Host } fails { Trouble } {
+    let all_ = std.compress.zstd.decompress(packed, 900000000) catch { _ => fail Trouble.Broken("It could not be unpacked") }
+    for (name, bytes) in unpacked(all_) {
+        // Names are ours, yet none may lead out of the folder.
+        if name.contains("..") || name.contains(":") || name.starts_with("/") || name.starts_with("\\") { fail Trouble.Broken("It has a name that leads elsewhere") }
+        let path = "$folder\\${name.replace("/", "\\")}"
+        let wrote = try { std.sys.Fs.make_dir_all(folder_of(path))?; std.sys.Fs.write(path, bytes)? }
+        if wrote is .Err(_) { fail Trouble.Broken("There may be no room for it: it takes $room") }
+    }
+    let marked = try { std.sys.Fs.write("$folder\\whole.txt", std.bytes.of_str(want))? }
+    if marked is .Err(_) { fail Trouble.Broken("It could not be written down") }
+}
+
+// ── Retina ──────────────────────────────────────────────────────────────────
+
+/// What the file with our build of Retina has to be. `python tools/release.py --retina` makes it and writes this.
+pub const RETINA_SHA: str = "d82a1b60a3d148460796bae50c785ddb250667847e31bb31b233d1fb89e77d32"
+
+/// The file as it came, for EXEs to carry.
+pub fn retina_file() -> str needs { std.sys.Host } { "${state_folder()}\\retina-$RETINA.bin" }
+priv fn retina_url() -> str needs { std.sys.Host } { std.sys.Env.var("BLOODBLENDER_RETINA_URL") ?? "https://github.com/exodus941/BloodBlender/releases/download/retina-$RETINA/retina-$RETINA.bin" }
+
+/// `BloodBlender --retina`: fetches Retina, unless it is there. Nothing depends on it, so nobody is told if it fails.
+pub fn get_retina() -> u8 needs { Web, std.sys.Host } {
+    if here("${retina_folder()}\\whole.txt") { return 0u8 }
+    match try { get_pack(retina_url(), RETINA_SHA, retina_folder(), retina_file(), 200000000, "60 MB")? } { .Ok(_) => 0u8, .Err(_) => 1u8 }
+}
+
+/// Lays out the Retina that an EXE carries, on a computer that has none.
+pub fn unpack_retina(packed: [u8]) needs { std.sys.Host } {
+    if packed.len == 0 || here("${retina_folder()}\\whole.txt") || sha(packed) != RETINA_SHA { return }
+    let _ = try { lay_pack(packed, RETINA_SHA, retina_folder(), "60 MB")? }
 }

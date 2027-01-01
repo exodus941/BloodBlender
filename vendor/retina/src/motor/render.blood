@@ -1,0 +1,254 @@
+// El render: prepara la escena en la gráfica, traza cada fotograma y lo revela.
+//
+// Cada fotograma se reparte en `trozos` instantes. En cada uno se vuelve a colocar todo, se doblan
+// las mallas en la propia gráfica y se reajusta su índice. Así el movimiento sale borroso de verdad,
+// como en una cámara, sin guardar varias copias de la escena.
+namespace motor
+
+/// Render.nuevo elige los vecinos previos cuando ya conoce el modo de la toma.
+pub const PREVIOS_AUTO: u32 = 0xFFFF_FFFF
+
+@derive(Copy)
+pub struct Ajustes {
+    /// Automático elige rayos con reordenación, rayos o cálculo, en ese orden.
+    pub camino: motor.gpu.Camino = .Automatico
+    /// Para cambiar los bordes de una textura durante la toma, elige .Directo.
+    pub filtro_imagenes: FiltroImagenes = .Automatico
+    /// Automático usa esferas barridas si Vulkan las admite. Tubos fuerza el camino portátil.
+    pub hebras: GeometriaPelo = .Automatico
+    pub ancho: u32 = 1920
+    pub alto: u32 = 1080
+    pub fps: f32 = 24.0
+    /// Instantes por fotograma y muestras por píxel en cada uno. Con más de 16 muestras y 2 millones en total (ancho × alto ×
+    /// muestras) van en tandas (losas.blood). La luz media es la misma que de una vez, pero algún píxel cambia un nivel de 255 o algo más.
+    pub trozos: u32 = 16
+    pub muestras: u32 = 4
+    pub rebotes: u32 = 12
+    /// Choques dentro del humo tras los que se sigue rebotando. Con 0, después del primero solo cuenta el cielo o la
+    /// luz que se vea desde ahí, como «Volume bounces» en Blender: más rápido y con el polvo algo más oscuro.
+    pub rebotes_humo: u32 = 1000
+    /// Manda un rayo de más hacia lo que destaca en la foto del cielo (un sol, una ventana). Quita ruido en exteriores.
+    pub busca_cielo: bool = true
+    /// En prueba. Sigue los rebotes con más o menos empeño según de dónde venga el ruido de cada zona. No cambia la imagen media.
+    /// Medida en cinco escenas ya limpias, a igual tiempo deja un 3 % más de error: solo gana con muchas luces.
+    pub ruleta: bool = false
+    /// En prueba. Cada zona de la imagen aprende de qué dirección le llega la luz y manda allí más rebotes. En interiores quita
+    /// ruido (a la mitad de varianza con luz de ventana), pero cuesta entre un 15 y un 60 % más de tiempo.
+    pub guia: bool = false
+    /// Los rebotes leen la luz que otros caminos del mismo fotograma ya han encontrado en ese sitio de la escena, en vez de volver a
+    /// buscarla: menos ruido y menos tiempo en interiores. Es el lado de cada sitio, en píxeles; 0 lo apaga. No la usan el modo
+    /// exacto ni `archivar`, donde rehacer un trozo tiene que dar lo mismo que el fotograma entero.
+    pub cache: u32 = 16
+    /// En prueba. Fotones por instante para las cáusticas de cristal macizo. Cero lo apaga. En modo exacto no se usa.
+    pub causticas: u32 = 0
+    /// Tope de brillo de la luz rebotada: corta los puntos sueltos muy brillantes. Bajarlo quita ruido, pero también luz de verdad:
+    /// con 12, los reflejos de un metal o el sol que pasa por un cristal salían apagados (hasta un 60 % más de error).
+    /// El sol tras un vidrio o en un reflejo llega hasta tres veces más arriba si `Cielo.sol_en_cristal` agranda bastante el disco.
+    pub tope: f32 = 100.0
+    /// Mismo relieve en cada impacto y sin recortar caminos ni luces indirectas para ahorrar trabajo.
+    pub exacto: bool = false
+    pub filtro_pixel: FiltroPixel = .Original
+    pub ancho_filtro: f32 = 1.5
+    /// Parte del fotograma con el obturador abierto.
+    pub obturador: f32 = 0.5
+    /// Pasa el limpiador. En `exacto` se rebajan antes los puntos sueltos (puntos.glsl), y eso ya va en lo que dan `vuelca` y
+    /// `guarda_crudo`. Para la luz tal como se trazó, apágalo: lo guardado de una forma no se abre de la otra.
+    pub limpiar: bool = true
+    /// Para fotos opacas con lente y obturador cerrados. Mezcla a partes iguales la normal media con la del
+    /// centro del píxel y omite el prefiltro de normales. Puede añadir ruido y parpadeo. Se desactiva con crudos o vecinos.
+    pub auxiliares_nitidos: bool = false
+    /// Veces más grande que la salida, por lado, se traza y se limpia antes de reducir. Con 2, el pelo y la hierba más finos
+    /// que un píxel llegan al limpiador ya separados y salen nítidos. Con 2 y la cuarta parte de `muestras` cuesta lo mismo.
+    /// La memoria sí crece: con 2, los planos y los vecinos ocupan cuatro veces más.
+    pub detalle: u32 = 1
+    /// Con detalle 2 y menos de 16 instantes, reparte los cuatro subpíxeles en el tiempo
+    /// cuando la silueta de una pieza da saltos. Si lo pide el pelo, se aplica solo a las
+    /// zonas que barre. Conserva los rayos por píxel. En exacto se apaga.
+    pub entrelazar: bool = true
+    /// Fotogramas vecinos de cada lado que se juntan con cada uno, hasta 4. Quita el temblor de las animaciones.
+    pub estabiliza: u32 = 0
+    /// Vecinos por lado que se juntan antes de limpiar. PREVIOS_AUTO elige uno en modo normal
+    /// y cero en exacto para conservar los reflejos móviles. Se puede pedir otra cifra.
+    /// Solo cuenta con `estabiliza` y sin `archivar`. Entre ambos se admiten cuatro por lado.
+    /// Al usar previos, cada fotograma guardado ocupa 12 bytes más por píxel.
+    pub previos: u32 = PREVIOS_AUTO
+    /// Veces más muestras donde la cámara mira a un cristal macizo. Sus brillos pequeños se encuentran por casualidad y,
+    /// con pocas muestras, bailan de un fotograma a otro.
+    pub cristal: u32 = 1
+    /// Hasta cuántas veces más muestras reciben los píxeles con más ruido (el pelo a contraluz, una sombra lejana). Los tres
+    /// primeros instantes exploran; con menos de ocho no compensa. 1 lo apaga.
+    pub reparto: u32 = 1
+    /// Ruido que se da por bueno en un píxel sin limpiar, en partes de blanco ya revelado.
+    pub fallo: f32 = 0.03
+    /// Guarda y reutiliza las tuberías compiladas de Vulkan en disco (`RETINA_CACHE_TUBERIAS=0` la apaga).
+    pub cache_tuberias: bool = true
+    /// Calcula las claves y reserva un crudo por fotograma de la ventana para guardarlos en disco.
+    pub archivar: bool = false
+    /// 0 limpia con la calidad más alta, 1 deprisa, 2 deprisa y sin limpiar antes los auxiliares.
+    pub prisa: u32 = 0
+    /// Con `prisa` 2 hay dos limpiadores. Este fotograma lleva el rápido, o el bueno.
+    pub veloz: bool = true
+    /// No revela la imagen: quien llama solo quiere la luz.
+    pub sin_revelar: bool = false
+    pub validar: bool = false
+    /// Solo para pruebas: lado en píxeles de los trozos en que se reparte cada instante, uno por envío. Con 0 se decide solo: lo
+    /// que cabe en un envío corto va entero y lo que puede tardar demasiado se parte. La imagen es la misma.
+    pub losa: u32 = 0
+    /// Solo para pruebas: todos los fotogramas con los mismos números al azar.
+    pub semilla_fija: bool = false
+    /// Solo para pruebas: otros números al azar para los mismos fotogramas. Vale cualquiera de 32 bits.
+    pub semilla: u32 = 0
+}
+
+/// El trazador numera con 32 bits todas las muestras de un píxel, también las de más que dan `cristal` y `reparto`.
+priv fn caben_muestras(a: Ajustes) -> bool {
+    let juntas = a.trozos.to_u64() * a.muestras.to_u64()
+    juntas <= 0xFFFF_FFFF && juntas * std.num.max(std.num.max(a.cristal, a.reparto), 1).to_u64() <= 0xFFFF_FFFF
+}
+
+test "las muestras de un píxel se cuentan sin pasar de 32 bits" {
+    assert caben_muestras(Ajustes {})
+    assert caben_muestras(Ajustes { trozos: 65536, muestras: 65535 })
+    assert !caben_muestras(Ajustes { trozos: 65536, muestras: 65536 })
+    assert !caben_muestras(Ajustes { trozos: 65536, muestras: 4096, cristal: 16 })
+    assert !caben_muestras(Ajustes { trozos: 65536, muestras: 4096, reparto: 16 })
+    assert !caben_muestras(Ajustes { trozos: 0xFFFF_FFFF, muestras: 0xFFFF_FFFF, cristal: 0xFFFF_FFFF })
+}
+
+priv fn previos_de(a: Ajustes) -> u32 {
+    if a.previos != PREVIOS_AUTO { return a.previos }
+    if a.exacto { 0 } else { 1 }
+}
+
+test "el modo solo decide los vecinos previos si no se han pedido" {
+    assert previos_de(Ajustes {}) == 1
+    assert previos_de(Ajustes { exacto: true }) == 0
+    assert previos_de(Ajustes { previos: 0 }) == 0
+    assert previos_de(Ajustes { exacto: true, previos: 1 }) == 1
+    assert previos_de(Ajustes { exacto: true, previos: 2 }) == 2
+}
+
+/// En qué se ha ido el tiempo de un fotograma, en milisegundos.
+@derive(Copy)
+pub struct Tiempos {
+    pub trazado: f32
+    pub limpieza: f32
+    pub revelado: f32
+    pub total: f32
+    pub luces: u32
+}
+
+/// Cuántos fotogramas se han trazado enteros, cuántos solo en parte y cuántos se han sacado de `crudos`.
+@derive(Copy)
+pub struct Cuenta {
+    pub enteros: u32 = 0
+    pub trozos: u32 = 0
+    pub rescatados: u32 = 0
+    /// Lo que se ha tardado en rehacer el trazador para que admita algo nuevo.
+    pub adapta_ms: f32 = 0.0
+    /// Cuántas veces se ha mandado trabajo a la gráfica para trazar el último fotograma, y los milisegundos del envío más largo.
+    pub envios: u32 = 0
+    pub envio_mayor: f32 = 0.0
+}
+
+pub struct Render {
+    /// Lo que parece un despiste en la escena pero no impide trazarla. Las sesiones abiertas los dan al empezar; desde un
+    /// programa, míralos tú. Los que salen al trazar se suman aquí y los da `avisos_nuevos`.
+    pub avisos: Vec<str> = []
+    pub g: motor.gpu.Gpu
+    pub a: Ajustes
+    filtro: Vec<f32>
+    trazador: motor.gpu.Tuberia
+    // Las otras dos variantes posibles del rebote final, solo si una pose las ha usado.
+    alternos: Vec<VarianteTrazador> = []
+    variantes_nuevas: bool = false
+    /// Los programas sin especializar, para rehacer el trazador si un cambio pide algo que no lleva.
+    spv: Shaders
+    piel: motor.gpu.Tuberia
+    revelador: motor.gpu.Tuberia
+    repartidor: Option<motor.gpu.Tuberia> = .None
+    /// Render.primero la crea cuando hace falta, con las opciones de `primero_de`. Si el trazador cambia de opciones, se rehace.
+    primero: Option<motor.gpu.Tuberia> = .None
+    primero_de: u64 = 0
+    ruleta: Option<motor.gpu.Tuberia> = .None
+    /// Por bloque de 8×8: cuatro sumas y el empeño con que se siguen los rebotes (ruleta.comp)
+    empeno: motor.gpu.Bufer
+    /// Por bloque de 16×16: la tabla para sortear direcciones y las sumas de las que sale (guia.comp)
+    guia: Option<motor.gpu.Tuberia> = .None
+    zonas: motor.gpu.Bufer
+    /// La luz que sale de cada sitio de la escena (cache.glsl)
+    cache: Option<motor.gpu.Tuberia> = .None
+    sitios: motor.gpu.Bufer
+    /// Cuántas casillas tiene, como potencia de dos. Se fija al crearlo: después se pueden cambiar las muestras y la tabla es la misma.
+    casillas: u32
+    causticas: Option<Causticas> = .None
+    n_cristales: u32 = 0
+    cola_reparto: motor.gpu.Bufer
+    cola_paso: u64 = 0
+    almacen: motor.gpu.Almacen = motor.gpu.Almacen {}
+    mallas: Vec<MallaGpu>
+    /// Los materiales de cada malla que lleva uno por cara
+    por_caras: Vec<Vec<u32>>
+    imagenes: Vec<ImagenGpu>
+    banco: motor.gpu.BancoFoto
+    objetos: Vec<ObjetoGpu>
+    escena_acel: motor.gpu.Acel
+    r: Reparto
+    subida: motor.gpu.Bufer
+    subida2: motor.gpu.Bufer
+    escena: motor.gpu.Bufer
+    panorama: u64
+    taller: motor.gpu.Bufer
+    planos: motor.gpu.Bufer
+    /// Dirección de los humos simulados (volumen.glsl), o cero.
+    nieblas: u64 = 0
+    brillo: motor.gpu.Bufer
+    salida: motor.gpu.Bufer
+    limpiador: Option<motor.limpia.Limpiador>
+    estable: Estable
+    paso: PlanPaso = PlanPaso {}
+    cache_tub: CacheDisco = CacheDisco {}
+    /// Lo trazado de los últimos fotogramas, para rehacer solo un trozo o volver a limpiar sin trazar. Vacío si no se reserva.
+    crudos: Vec<Crudo>
+    claves: Option<Claves> = .None
+    solo_lectura: bool = false
+    /// Imagen sin estabilizar ya limpia en planos. Repetir el revelado no vuelve a pasar OIDN.
+    limpio: u64 = NADIE
+    /// Fotograma cuyo último instante está entero en la gráfica, con su escena subida y su estructura de rayos construida.
+    /// NADIE desde que se empieza a subir otro hasta que termina, y si falla a medias.
+    en_escena: u64 = NADIE
+    /// Resolución de la última Toma subida. La consulta debe reservar espacio para esa imagen exacta.
+    ancho_escena: u32 = 0
+    alto_escena: u32 = 0
+    /// Fotograma que `fotograma` ha dejado en la imagen y en los planos. NADIE si falló o si lo mostrado sale de una captura.
+    mostrado: u64 = NADIE
+    /// Trozo que hay que rehacer en los fotogramas que ya están en `crudos`.
+    zona: Option<Caja> = .None
+    /// El último trozo rehecho: dentro de él, lo que ya está limpio sigue valiendo.
+    al_dia: Option<Caja> = .None
+    /// Resume la escena tal como está ahora. La cambia quien cambia la escena.
+    firma: u64 = 0
+    pub cuenta: Cuenta = Cuenta {}
+    ritmo: Ritmo = Ritmo {}
+    /// Cuántos de los avisos se han dado ya. Los de la escena cuentan como dados: están desde el principio.
+    avisados: u64 = 0
+    /// Imagen terminada, RGBA de 8 bits.
+    pub imagen: Vec<u8>
+}
+
+/// Si `fotograma` ha terminado de revelar la imagen y se pueden leer sus planos.
+pub fn Render.hay_fotograma(r: Render) -> bool { r.mostrado != NADIE }
+
+/// Ancho y alto de la imagen terminada. Dentro se trabaja a `detalle` veces ese tamaño, que es lo que dice `r.a`.
+pub fn Render.mide(r: Render) -> (u32, u32) { (r.a.ancho / r.a.detalle, r.a.alto / r.a.detalle) }
+
+/// Cierra la escena y devuelve a la gráfica toda su memoria. Lo más cómodo es escribir `defer r.cierra()` justo después de
+/// `Render.nuevo`: se cierra al salir de ese bloque, también si algo falla. Si no se llama, la memoria sigue ocupada hasta que
+/// acabe el programa. Cerrar dos veces, o usar `r` después, no compila.
+pub fn Render.cierra(move r: Render) needs { motor.nativo.Win, motor.nativo.Llama } { motor.gpu.Gpu.cierra(move r.g) }
+
+/// La imagen terminada como PNG.
+pub fn Render.png(r: Render) -> Vec<u8> fails { image.Error } {
+    let (w, h) = r.mide()
+    motor.png.codifica_rgb(w, h, r.imagen.view_of())?
+}

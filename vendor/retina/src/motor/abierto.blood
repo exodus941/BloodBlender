@@ -1,0 +1,181 @@
+// El motor abierto: una escena ya cargada en la gráfica que recibe órdenes y contesta.
+//
+// Está pensado para que un agente pruebe un cambio en segundos: cargar la escena cuesta mucho más que hacer una imagen.
+// Cada orden es una línea de JSON por la entrada estándar, y cada respuesta, otra por la salida. Lo que se cambia se pone
+// encima de la animación en cada instante, sin tocar el programa del corto, y se puede deshacer.
+//
+//   {"orden":"lista"}                                         nombres de las piezas y los materiales
+//   {"orden":"mira","material":"vidrio"}                      sus valores
+//   {"orden":"cambia","material":{"vidrio":{"rugosidad":0.1}},"camara":{"fov":20}}
+//   {"orden":"deshaz"}                                        quita todos los cambios
+//   {"orden":"imagen","n":30,"sale":"a.png","objeto":"frasco","calidad":"prueba"}
+//
+//   {"orden":"tira","n":30,"cuantos":5,"sale":"t.png","objeto":"frasco"}   cuánto tiemblan varios fotogramas seguidos
+//
+// Con `objeto` o `zona` solo se traza ese trozo a toda calidad y se vuelve a limpiar todo. La respuesta dice `aproximada`
+// cuando lo de fuera es un boceto o es de antes del cambio (su sombra o su reflejo en otra parte). `"entera":true` lo rehace
+// todo. Cambiar el revelado no cuesta ningún rayo.
+//
+//   {"orden":"guarda","n":30,"sale":"f30.crudo"}      lo trazado de un fotograma entero, para otro día
+//   {"orden":"recupera","n":30,"de":"f30.crudo"}      lo vuelve a poner sin trazarlo, si la escena es la misma
+//
+// `tira` trabaja en calidad `final` si no se dice otra. Contesta con el temblor, dónde es peor y el que tenía esa misma tira
+// la última vez, y guarda los fotogramas en fila con lo que salta debajo.
+//   {"orden":"sal"}
+//
+// `herramientas/retina.mjs` lo deja abierto entre una llamada y otra.
+namespace motor
+
+priv struct Queja { que: str }
+
+/// Olvida los fotogramas guardados y elige con cuánta calidad se hacen los siguientes. No pasa de los vecinos reservados.
+pub fn Render.calidad(mut r: Render, trozos: u32, muestras: u32, cristal: u32, estabiliza: u32) {
+    r.a.trozos = std.num.max(trozos, 1)
+    r.a.muestras = std.num.max(muestras, 1)
+    r.a.cristal = cristal
+    let caben = (std.num.max(r.estable.huecos.len(), 1) - 1) / 2
+    let tras = std.num.min(estabiliza.to_u64(), caben - std.num.min(caben, r.estable.previos))
+    r.estable.radio = if tras > 0 { tras + r.estable.previos } else { 0 }
+    for i in 0..r.crudos.len() { r.crudos[i].n = NADIE }
+    r.olvida()
+}
+
+/// Lo ya limpiado no vale: ha cambiado la escena. Lo trazado se conserva para rehacer solo un trozo.
+fn Render.olvida(mut r: Render) { for i in 0..r.estable.tiene.len() { r.estable.tiene[i] = NADIE } }
+
+/// Espera a que nadie más use la gráfica (el mismo archivo que `gpu.ps1`). Devuelve el asa que hay que cerrar.
+priv fn coge_turno(ruta: str) -> u64 needs { std.Unsafe, motor.nativo.Win } fails { Queja } {
+    if ruta.len() == 0 { return 0 }
+    let veces: u32 = 0
+    loop {
+        let h = provide { std.mem.Arena } {
+            try { motor.nativo.Win.abre_archivo(std.ffi.CStr.from_str(ruta)?, 0xC000_0000, 0, 0, 4, 128, 0) } catch { std.Malformed { .. } => fail Queja { que: "la ruta del turno no vale" } }
+        }
+        if h != NADIE { return h }
+        if veces > 7200 { fail Queja { que: "la gráfica sigue ocupada tras media hora" } }
+        motor.nativo.Win.duerme(250)
+        veces += 1
+    }
+}
+
+/// Atiende órdenes hasta que se acaben o llegue `sal`. `pose` es la del corto. `turno` es el archivo que reparte la gráfica;
+/// vacío, no espera a nadie.
+pub fn atiende(mut r: Render, mut e: Escena, turno: str, pose: (f32, mut Escena) -> ())
+needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let antes = original(e)
+    let serie = r.a
+    // Si no cabe, se trabaja igual pero trazando siempre la imagen entera
+    r.guarda_crudos(2 * (serie.estabiliza + serie.previos) + 2) catch { motor.gpu.Error { .. } => {} }
+    let cambios: Vec<Retoque> = []
+    let recuerdos: Vec<Recuerdo> = []
+    let medidos: Vec<Medido> = []
+    let entrada = std.io.StdinLineReader.new(std.io.Options.bounded(1048576))
+    di("{\"ok\":true,\"listo\":true,\"grafica\":${cita(r.g.nombre)},\"ancho\":${r.mide().0},\"alto\":${r.mide().1},\"detalle\":${serie.detalle},\"fps\":${serie.fps},\"instantes\":${serie.trozos},\"muestras\":${serie.muestras},\"cristal\":${serie.cristal},\"estabiliza\":${serie.estabiliza},\"mb\":${r.g.reservado / 1048576},\"avisos\":${std.json.encode(r.avisos)}}")?
+    loop {
+        let linea = match (entrada.next_line() catch { _ => .None }) { .Some(l) => l, .None => break }
+        if linea.trim().len() == 0 { continue }
+        let contesta = try {
+            let orden = std.json.Cursor.new(std.bytes.of_str(linea).view_of())
+            let cual = orden.str_or("orden", "")?
+            if cual == "sal" { break }
+            if cual == "lista" {
+                "{\"ok\":true,\"objetos\":${lista(e.nombres_objeto, e.objetos.len())},\"materiales\":${lista(e.nombres_material, e.materiales.len())}}"
+            } else if cual == "mira" {
+                mira(e, orden)?
+            } else if cual == "cambia" {
+                edita(mut e, orden, antes, mut cambios)?
+                r.firma = firma_de(cambios)
+                r.olvida()
+                "{\"ok\":true,\"cambios\":${cambios.len()}}"
+            } else if cual == "deshaz" {
+                let n = cambios.len()
+                cambios.clear()
+                restaura(antes, mut e)
+                r.firma = firma_de(cambios)
+                r.olvida()
+                "{\"ok\":true,\"quitados\":$n}"
+            } else if cual == "imagen" || cual == "tira" {
+                let llega = std.perf.now_ns()
+                let h = coge_turno(turno)?
+                let cola = ms_desde(llega)
+                let sale = try {
+                    if cual == "imagen" { imagen(mut r, mut e, orden, serie, antes, cambios, mut recuerdos, cola, { s, mut x => pose(s, mut x) })? }
+                    else { mide_tira(mut r, mut e, orden, serie, antes, cambios, mut medidos, cola, { s, mut x => pose(s, mut x) })? }
+                } catch { err => {
+                    suelta_turno(h)
+                    fail err
+                } }
+                suelta_turno(h)
+                sale
+            } else if cual == "guarda" || cual == "recupera" {
+                let n = cifra(orden, "n", 0, ULTIMO)?
+                let ruta = orden.str_or(if cual == "guarda" { "sale" } else { "de" }, "")?
+                if ruta.len() == 0 { fail Queja { que: "falta el archivo: guarda lleva «sale» y recupera, «de»" } }
+                let h = coge_turno(turno)?
+                let t0 = std.perf.now_ns()
+                let s = try {
+                    if cual == "guarda" {
+                        let bytes = r.guarda_crudo(n, ruta, if orden.bool_or("comprime", true)? { .Zstd } else { .Directo })?
+                        "\"sale\":${cita(ruta)},\"bytes\":$bytes"
+                    } else {
+                        r.abre_crudo_vivo(mut e, n, ruta, { s, mut x => {
+                            for c in cambios { repon(antes, mut x, c) }
+                            pose(s, mut x)
+                            for c in cambios { let _ = aplica(mut x, c) }
+                        } })?
+                        "\"n\":$n"
+                    }
+                } catch { err => {
+                    suelta_turno(h)
+                    fail err
+                } }
+                suelta_turno(h)
+                "{\"ok\":true,$s,\"todo_ms\":${ms_desde(t0)}}"
+            } else {
+                fail Queja { que: "no conozco la orden «$cual». Hay: lista, mira, cambia, deshaz, imagen, tira, guarda, recupera, sal" }
+            }
+        } catch {
+            Queja { que } => "{\"ok\":false,\"error\":${cita(que)}}"
+            ErrorCrudo { que } => "{\"ok\":false,\"error\":${cita(que)}}"
+            std.json.Bad { .. } => "{\"ok\":false,\"error\":\"JSON mal escrito\"}"
+            motor.gpu.Error { donde, codigo } => "{\"ok\":false,\"error\":${cita(donde)},\"codigo\":$codigo}"
+            std.sys.IoError { .. } => "{\"ok\":false,\"error\":\"no se ha podido escribir el archivo\"}"
+            _ => "{\"ok\":false,\"error\":\"no se ha podido codificar el PNG\"}"
+        }
+        di(contesta)?
+        for aviso in r.avisos_nuevos() { std.sys.Stdio.eprintln("Aviso: $aviso") }
+    }
+}
+
+priv fn di(linea: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$linea\n")? }
+
+priv fn suelta_turno(h: u64) needs { motor.nativo.Win } { if h != 0 { let _ = motor.nativo.Win.cierra(h) } }
+
+/// Hace el fotograma `n` con los cambios puestos, tal como ha quedado `prepara`.
+priv fn hace(mut r: Render, mut e: Escena, n: u32, antes: Original, cambios: Vec<Retoque>, pose: (f32, mut Escena) -> ()) -> Tiempos
+needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama } fails { motor.gpu.Error } {
+    // Lo ya limpiado de los vecinos puede ser de una vez en que solo se rehízo un trozo: fuera de él no vale
+    let parches = false
+    for c in r.crudos { if c.a_trozos && c.n != NADIE { parches = true } }
+    if parches && !(r.zona is .Some(q) && r.al_dia is .Some(v) && junta(q, v) == v) { r.olvida() }
+    r.al_dia = r.zona
+    r.fotograma(mut e, n, { s, mut x => {
+        for c in cambios { repon(antes, mut x, c) }
+        pose(s, mut x)
+        for c in cambios { let _ = aplica(mut x, c) }
+    } })?
+}
+
+/// Valida toda la orden antes de reemplazar los retoques anteriores.
+priv fn edita(mut e: Escena, orden: std.json.Cursor, antes: Original, mut cambios: Vec<Retoque>) fails { Queja, std.json.Bad } {
+    let nuevos = lee_cambios(mut e, orden) catch { err => {
+        // lo leído hasta el fallo se ha probado sobre la escena: se quita
+        restaura(antes, mut e)
+        fail err
+    } }
+    restaura(antes, mut e)
+    for n in nuevos {
+        cambios.retain({ c => !(c.donde == n.donde && c.que == n.que && c.campo == n.campo) })
+        cambios.push(Retoque { donde: n.donde, que: n.que, campo: n.campo.clone(), v: n.v })
+    }
+}

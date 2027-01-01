@@ -1,0 +1,755 @@
+diff --git a/shaders/comun.glsl b/shaders/comun.glsl
+index 9a469f3..a16b522 100644
+--- a/shaders/comun.glsl
++++ b/shaders/comun.glsl
+@@ -93,7 +93,7 @@ layout(buffer_reference, scalar) readonly buffer Toma {
+   uint64_t humos; uint n_humos; vec3 bruma; float bruma_densidad; uint rebotes_humo;
+   uint64_t faroles; uint n_faroles; float sol_cos_cristal; uint cristal; uint reparto; float blanco, fallo;
+   uint64_t cam_mov; float cerca; uint tandas_mas;   // cerca: la cámara no ve lo que queda antes, medido sobre su eje; tandas_mas: cuántas tandas lleva cada instante, sin contar la primera (losas.blood)
+-  vec2 desvio; vec2 _fin;   // desvio: desplazamiento de la lente, en tangentes (Camara.desvio_x y desvio_y)
++  vec2 desvio; uint64_t nieblas;   // desvio: desplazamiento de la lente, en tangentes (Camara.desvio_x y desvio_y)
+ };
+ // Por dónde empieza lo que ve la cámara en un rayo suyo: `d` es su dirección, de largo 1, y `eje` hacia donde mira la cámara. El plano
+ // cercano va medido sobre el eje, y todos los rayos de la cámara (trazador, movimiento, cristal, faroles) cortan aquí, por el mismo
+diff --git a/shaders/luz_directa.glsl b/shaders/luz_directa.glsl
+index 41cbf94..9eee819 100644
+--- a/shaders/luz_directa.glsl
++++ b/shaders/luz_directa.glsl
+@@ -46,6 +46,7 @@ vec3 paso(vec3 o, vec3 d, float t) {
+   }
+   if (rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionNoneEXT) return vec3(0.);
+   if (CON_CAJAS && lum(v) > 0.) v *= cruza_humo(o, d, t);
++  if (T_.nieblas != 0ul && !g_sin_niebla && lum(v) > 0.) v *= niebla_paso(o, d, t);
+   return v;
+ }
+ 
+@@ -222,7 +223,7 @@ vec3 luz_directa(vec3 p, vec3 ng, mat3 B, vec3 wo, Capas c, int modo, float sin_
+ #ifdef LUCES_BLENDER
+     LamparaG l = lampara(i);
+     if (L_TOPES && !recibe_lampara(l.tipo, g_rebote_luz)) continue;
+-    vec3 luz = toma_lampara_blender(l, p, d, t, pl);
++    vec3 luz = toma_lampara_blender(l, p, d, t, pl); g_sin_niebla = L_DIRECTAS && (l.tipo & L_SIN_MIS) != 0u;
+ #else
+     vec3 luz = toma_lampara(lampara(i), p, d, t, pl);
+ #endif
+@@ -240,6 +241,7 @@ vec3 luz_directa(vec3 p, vec3 ng, mat3 B, vec3 wo, Capas c, int modo, float sin_
+ #endif
+     if (lum(f) > 0.) L += f * luz * peso_luz(pl, pb) * paso(inicio_sombra(modo, p, ng, d), d, t);
+   }
++  g_sin_niebla = false;
+   if (lum(T_.sol_color) > 0.) {
+     vec2 u = azar2(); float z = 1. - u.x * (1. - T_.sol_cos), r = sqrt(max(0., 1. - z * z)); vec3 d = base(T_.sol_dir) * vec3(r * cos(2. * PI * u.y), r * sin(2. * PI * u.y), z);
+     float pb; vec3 f = CON_PELO && modo == 3 ? evalua_fibra(h, d, pb, true) : modo == 2 ? vec3(fase(-dot(wo, d), entra)) : modo == 1 ? devuelve(d, wo, o, B, c, 1, 0., 0., h, pb) : EXACTO && modo == 4 ? evalua_vidrio(c, o, d * B, pb) : evalua(c, o, d * B, sin_difuso, pb);
+diff --git a/shaders/revelado.comp b/shaders/revelado.comp
+index ae7ce42..dc84087 100644
+--- a/shaders/revelado.comp
++++ b/shaders/revelado.comp
+@@ -27,6 +27,13 @@ vec3 agx(vec3 v) {
+ void main() {
+   if (pc.modo == 4u) { puntos_mide(); return; }   // antes que nada: dentro se esperan unos a otros
+   uvec2 p = gl_GlobalInvocationID.xy; if (any(greaterThanEqual(p, pc.ra))) return; uint k = p.y * pc.ra.x + p.x; vec2 uv = (vec2(p) + .5) / vec2(pc.ra), t = 1. / vec2(pc.rde);
++  if (pc.modo == 6u) {   // BloodBlender: the clean light in four bytes, nine bits a colour and five for the strength they share. A little chance hides the steps.
++    vec3 c = clamp(Vec3s(pc.de).d[k], vec3(0.), vec3(65000.)); float m = max(c.x, max(c.y, c.z));
++    int e = m < 1e-9 ? 0 : clamp(int(floor(log2(m))) + 16, 0, 31); if (m * exp2(float(24 - e)) >= 511.5) e = min(e + 1, 31);
++    uint r = (p.x * 1664525u + p.y * 1013904223u + pc.semilla * 2654435761u); r = (r ^ (r >> 15)) * 2246822519u; r ^= r >> 13;
++    uvec3 q = uvec3(min(c * exp2(float(24 - e)) + float(r >> 8) / 16777216., vec3(511.)));
++    Pixeles(pc.a).d[k] = q.x | (q.y << 9) | (q.z << 18) | (uint(e) << 27); return;
++  }
+   if (pc.modo == 3u) {   // antes de limpiar, un hilo por píxel de salida
+     // En el cuadrado de 2 × 2, cada diagonal vio una postura distinta.
+     // Si sus intervalos se solapan puede ser una pendiente real. Si quedan
+diff --git a/shaders/trazador.comp b/shaders/trazador.comp
+index dbb6ed6..d11fe66 100644
+--- a/shaders/trazador.comp
++++ b/shaders/trazador.comp
+@@ -205,6 +205,7 @@ vec3 camino(vec3 o, vec3 d, float t0, out vec3 alb, out vec3 nor) {
+         continue;
+       }
+     }
++    if (T_.nieblas != 0ul && !(recto && reb == 0u)) { vec4 g = niebla(o, d, largo, !difuso); if (!conexion) L += recorta(T * g.rgb, reb); T *= g.w; }
+     if (al_cielo) {
+       if (conexion && !CON_BUSCA_CIELO) break;
+       vec3 c = cielo(d), sol = vec3(0.); if (pdf < 0. && caustica != 2u) sol = disco_sol(d, recto && reb == 0u ? T_.sol_cos : T_.sol_cos_cristal);
+diff --git a/shaders/volumen.glsl b/shaders/volumen.glsl
+index afbe327..b906415 100644
+--- a/shaders/volumen.glsl
++++ b/shaders/volumen.glsl
+@@ -35,6 +35,59 @@ float cuerda(HumoG h, vec3 o, vec3 d, inout vec2 c) {
+   c = vec2(max(c.x, centro - mitad), min(c.y, centro + mitad));
+   return min(1., sm(sqrt(r2), 1., .4) + .00001);   // margen de redondeo
+ }
++// BloodBlender: smoke and flames that a simulation worked out, as cells in a box. What the camera sees of them directly is drawn
++// elsewhere; here they are in reflections, behind glass, and in the way of light.
++struct NieblaG {
++  vec4 a, b, c;        // three rows that take a point to its place in the box, 0 to 1
++  uvec4 n;             // cells each way, and where they start, in words of 32 bits
++  vec4 cuerpo;         // what it scatters of what it stops, and how much a metre of its thickest stops
++  vec4 ambiente;       // the light that falls on it, more or less; w the width of a cell
++  vec4 brillo[32];     // what a metre of flame gives off, from the coolest to the hottest
++};
++layout(buffer_reference, scalar) readonly buffer Nieblas { uvec4 cuantas; NieblaG d[]; };
++bool g_sin_niebla = false;
++vec2 niebla_celda(uint desde, uvec3 n, uvec3 c) {
++  uint i = (min(c.z, n.z - 1u) * n.y + min(c.y, n.y - 1u)) * n.x + min(c.x, n.x - 1u), w = Uints(T_.nieblas).d[desde + i / 2u] >> ((i & 1u) * 16u);
++  return vec2(w & 255u, (w >> 8) & 255u) / 255.;
++}
++vec2 niebla_en(uint k, vec3 x) {
++  Nieblas N = Nieblas(T_.nieblas); vec4 p = vec4(x, 1.); vec3 u = vec3(dot(N.d[k].a, p), dot(N.d[k].b, p), dot(N.d[k].c, p));
++  if (any(lessThan(u, vec3(0.))) || any(greaterThan(u, vec3(1.)))) return vec2(0.);
++  // One of the eight cells around, each as likely as it is near: on average the same as all eight.
++  uvec4 n = N.d[k].n; return niebla_celda(n.w, n.xyz, uvec3(max(u * vec3(n.xyz) - .5 + vec3(azar(), azar(), azar()), vec3(0.))));
++}
++vec2 niebla_corte(uint k, vec3 o, vec3 d, float t) {
++  Nieblas N = Nieblas(T_.nieblas); vec4 p = vec4(o, 1.);
++  vec3 u = vec3(dot(N.d[k].a, p), dot(N.d[k].b, p), dot(N.d[k].c, p)), w = vec3(dot(N.d[k].a.xyz, d), dot(N.d[k].b.xyz, d), dot(N.d[k].c.xyz, d));
++  w = mix(w, vec3(1e-9), lessThan(abs(w), vec3(1e-9))); vec3 a = -u / w, b = (1. - u) / w, lo = min(a, b), hi = max(a, b);
++  return vec2(max(max(lo.x, max(lo.y, lo.z)), 0.), min(min(hi.x, min(hi.y, hi.z)), t));
++}
++// How much light gets through, for shadows.
++float niebla_paso(vec3 o, vec3 d, float t) {
++  Nieblas N = Nieblas(T_.nieblas); float s = 0.;
++  for (uint k = 0u; k < N.cuantas.x; k++) {
++    vec2 c = niebla_corte(k, o, d, t); if (c.y <= c.x) continue;
++    float n = clamp(ceil((c.y - c.x) / N.d[k].ambiente.w * .15), 2., 6.), h = (c.y - c.x) / n, u = azar(), m = 0.;
++    for (float i = 0.; i < n; i++) m += niebla_en(k, o + d * (c.x + (i + u) * h)).x;
++    s += m * h * N.d[k].cuerpo.w;
++  }
++  return exp(-s);
++}
++// What a ray picks up on its way, and in w how much of what is behind still shows.
++vec4 niebla(vec3 o, vec3 d, float t, bool llamas) {
++  Nieblas N = Nieblas(T_.nieblas); vec3 L = vec3(0.); float paso = 1.;
++  for (uint k = 0u; k < N.cuantas.x; k++) {
++    vec2 c = niebla_corte(k, o, d, t); if (c.y <= c.x) continue;
++    float n = clamp(ceil((c.y - c.x) / N.d[k].ambiente.w * .3), 4., 12.), h = (c.y - c.x) / n, u = azar();
++    for (float i = 0.; i < n && paso > .004; i++) {
++      vec2 x = niebla_en(k, o + d * (c.x + (i + u) * h)); if (x.x + x.y <= 0.) continue;
++      float para = x.x * N.d[k].cuerpo.w, queda = exp(-para * h); vec3 da = vec3(0.);
++      if (llamas && x.y > .002) { float q = x.y * 31.; uint j = uint(min(q, 30.)); da = mix(N.d[k].brillo[j].rgb, N.d[k].brillo[j + 1u].rgb, q - float(j)) * h; }
++      L += paso * (da + N.d[k].cuerpo.rgb * N.d[k].ambiente.rgb * (1. - queda)); paso *= queda;
++    }
++  }
++  return vec4(L, paso);
++}
+ const uint PASOS_HUMO = 4096u;   // solo por seguridad
+ // Primer choque con una mota antes de `t`, o -1. Hasta el primer intento se
+ // reparten juntos la distancia óptica y el sorteo de la mota. Si se acaba una
+diff --git a/src/bloodblender/main.blood b/src/bloodblender/main.blood
+new file mode 100644
+index 0000000..62d51b0
+--- /dev/null
++++ b/src/bloodblender/main.blood
+@@ -0,0 +1,319 @@
++/// Retina as the light of BloodBlender's window. A program of its own: the window lets no library in that Microsoft did not
++/// sign, and a scene that takes a second to load must not hold it up.
++///
++///     retina NAME SHADERS PARENT
++///
++/// NAME names a piece of shared memory and two events, which the window made. Both sides know the order of what lies in there:
++/// here it is in `Mesa`, there in `viewer/retina.blood`. All numbers are 32 bits.
++namespace bloodblender
++
++pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
++    let args = std.os.args()
++    if args.len() != 3 { std.sys.Stdio.eprintln("This program belongs to BloodBlender, which starts it by itself."); return 2 }
++    let parent = std.num.parse_u64(args[2]) catch { _ => return 2 }
++    provide { std.Unsafe, std.tasks.PoolTasks } { provide { motor.nativo.Win, motor.nativo.Llama } { motor.sirve_ventana(args[0], args[1], parent) } }
++}
++
++namespace motor
++
++priv const VERSION: u32 = 1
++/// Words of the table that both sides write on.
++priv const M_VERSION: u64 = 0
++priv const M_STOP: u64 = 1
++/// Which scene is wanted, and how many bytes its memory has.
++priv const M_SCENE: u64 = 2
++priv const M_SCENE_SIZE: u64 = 3
++/// Which memory the light goes into, and its size in bytes.
++priv const M_LIGHT: u64 = 4
++priv const M_LIGHT_SIZE: u64 = 5
++priv const M_WIDE: u64 = 6
++priv const M_HIGH: u64 = 7
++priv const M_EACH: u64 = 8
++priv const M_BOUNCES: u64 = 9
++priv const M_HASTE: u64 = 10
++priv const M_SEED: u64 = 11
++/// 1 to draw, 0 to take the scene in only.
++priv const M_DRAW: u64 = 12
++/// 1 for three whole numbers a pixel, 0 for all three in one.
++priv const M_WHOLE: u64 = 13
++/// What comes back: the scene that is in, what went wrong (0 nothing, 1 the card, 2 the scene has to be taken in again),
++/// three times in milliseconds, and words.
++priv const M_IN: u64 = 32
++priv const M_TROUBLE: u64 = 33
++priv const M_TIMES: u64 = 34
++priv const M_WORDS: u64 = 40
++priv const TABLE: u64 = 4096
++
++priv struct Fuente { base: u64, uso: u64 = 0, tam: u64 }
++priv fn Fuente.u(mut f: Fuente) -> u32 needs { std.Unsafe } { assert f.uso + 4 <= f.tam; let x = motor.nativo.lee_u32(f.base + f.uso); f.uso += 4; x }
++priv fn Fuente.f(mut f: Fuente) -> f32 needs { std.Unsafe } { std.f32.from_bits(f.u()) }
++priv fn Fuente.v(mut f: Fuente) -> math.Vec3 needs { std.Unsafe } { let (x, y, z) = (f.f(), f.f(), f.f()); math.Vec3.new(x, y, z) }
++priv fn Fuente.fs(mut f: Fuente, n: u64) -> Vec<f32> needs { motor.nativo.Win } {
++    assert f.uso + n * 4 <= f.tam
++    let v: Vec<f32> = Vec.filled(n, 0.0)
++    if n > 0 { let _ = motor.nativo.Win.trae_f32(mut v, f.base + f.uso, n * 4) }
++    f.uso += n * 4
++    v
++}
++priv fn Fuente.us(mut f: Fuente, n: u64) -> Vec<u32> needs { motor.nativo.Win } {
++    assert f.uso + n * 4 <= f.tam
++    let v: Vec<u32> = Vec.filled(n, 0)
++    if n > 0 { let _ = motor.nativo.Win.trae_u32(mut v, f.base + f.uso, n * 4) }
++    f.uso += n * 4
++    v
++}
++
++/// The scene that is in, and what it takes to change it.
++priv struct Escenario {
++    e: Escena
++    r: Vec<Render> = []
++    /// Where the part that changes with every picture begins.
++    desde: u64 = 0
++    tam_nieblas: u64 = 0
++    nieblas: Vec<motor.gpu.Bufer> = []
++    subidor: Vec<Subidor> = []
++    lectura: Vec<motor.gpu.Bufer> = []
++}
++
++priv struct Mesa { base: u64, kernel: u64, mapa: u64, ve: u64, suelta: u64 }
++
++priv fn Mesa.pon(m: Mesa, k: u64, x: u32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u32>(m.base + k * 4).write(x) }
++priv fn Mesa.lee(m: Mesa, k: u64) -> u32 needs { std.Unsafe } { motor.nativo.lee_u32(m.base + k * 4) }
++priv fn Mesa.palabras(m: Mesa, s: str) needs { motor.nativo.Win } {
++    let b: [u8] = s
++    let n = std.num.min(b.len(), 400)
++    let _ = motor.nativo.Win.rellena(m.base + M_WORDS * 4, 0, 408)
++    let _ = motor.nativo.Win.copia_u8(m.base + M_WORDS * 4, b[0..n], n)
++}
++/// Opens a piece of shared memory by its name. The answer is where it is, or 0.
++priv fn Mesa.abre(m: Mesa, nombre: str) -> u64 needs { motor.nativo.Win, motor.nativo.Llama } {
++    let z = motor.nativo.Zona.nueva(512)
++    defer z.cierra()
++    // `FILE_MAP_ALL_ACCESS`. The handle may go at once: the view keeps the memory.
++    let asa = motor.nativo.Llama.r3(m.mapa, 0xF001F, 0, z.texto(nombre))
++    if asa == 0 { return 0 }
++    let donde = motor.nativo.Llama.r5(m.ve, asa, 0xF001F, 0, 0, 0)
++    let _ = motor.nativo.Win.cierra(asa)
++    donde
++}
++
++priv fn material_ventana(d: [f32], n: u64) -> Option<Material> {
++    let m = material_c(d, n)?
++    // Embers: they shine, but each is too small and there are too many to be looked for as lamps.
++    if d[C_MATERIAL_THIN] == 2.0 { m.fino = false; m.adorno = true }
++    .Some(m)
++}
++
++/// Takes the scene in, all but the card's part.
++priv fn lee_escenario(mut f: Fuente) -> Option<Escenario> needs { std.Unsafe, motor.nativo.Win } {
++    let cab = f.us(16)
++    let (nm, ni, pw, ph) = (cab[0].to_u64(), cab[1].to_u64(), cab[2], cab[3])
++    let (malla_n, no, nl) = (cab[4].to_u64(), cab[5].to_u64(), cab[6].to_u64())
++    let e = Escena.nueva()
++    let fichas = f.fs(nm * C_MATERIAL_FLOATS)
++    for _ in 0..ni {
++        let (w, h) = (f.u(), f.u())
++        let px = f.us(w.to_u64() * h.to_u64())
++        let b: Vec<u8> = Vec.with_capacity(px.len() * 4)
++        for x in px { b.push((x & 255).to_u8()); b.push(((x >> 8) & 255).to_u8()); b.push(((x >> 16) & 255).to_u8()); b.push((x >> 24).to_u8()) }
++        let _ = e.imagen(image.Image { w, h, pixels: b })
++    }
++    for i in 0..nm {
++        let m = material_ventana(fichas[i * C_MATERIAL_FLOATS..(i + 1) * C_MATERIAL_FLOATS], ni) ?? return .None
++        let _ = e.material(m)
++    }
++    if pw > 0 { e.panorama = Panorama { ancho: pw, alto: ph, pixeles: f.us(pw.to_u64() * ph.to_u64()) } }
++    for _ in 0..malla_n {
++        let (nv, marcas) = (f.u().to_u64(), f.u())
++        let m = Malla.vacia()
++        m.vertices = f.fs(nv * 8)
++        m.indices = [i.to_u32() for i in 0..nv]
++        if (marcas & 2) != 0 { m.mats = f.us(nv / 3) }
++        // A mesh that bends: Retina puts every corner anew for each picture, from the ones it has at that time.
++        if (marcas & 1) != 0 { m.n_formas = 1; m.formas = Vec.filled(nv, 0) }
++        let _ = e.malla(m)
++    }
++    for _ in 0..no {
++        let malla = f.u().to_u64()
++        let material = f.u()
++        if malla >= e.mallas.len() || material.to_u64() >= nm { return .None }
++        let i = e.objeto(malla, material, math.Transform.IDENTITY)
++        if e.mallas[malla].n_formas > 0 { e.objetos[i].pesos_formas = [0.0] }
++    }
++    for _ in 0..nl { e.lamparas.push(Lampara { tipo: .Punto, luz: math.Vec3.ZERO, radio: 0.01, sin_mis: cab[7] != 0 }) }
++    e.cielo.luz_sol = math.Vec3.ZERO
++    .Some(Escenario { e, desde: f.uso, tam_nieblas: cab[8].to_u64() })
++}
++
++/// What is different in this picture. False if the scene has to be taken in again.
++priv fn lee_imagen(mut s: Escenario, mut f: Fuente) -> bool needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama, std.sys.Fs } fails { motor.gpu.Error } {
++    f.uso = s.desde
++    let (ojo, mira) = (f.v(), f.v())
++    let (fov, lente, foco, dx, dy, cerca) = (f.f(), f.f(), f.f(), f.f(), f.f(), f.f())
++    let giro = f.f()
++    s.e.camara = Camara { ojo, mira, giro, fov, lente, foco, desvio_x: dx, desvio_y: dy, cerca, ..s.e.camara }
++    s.e.cielo.cenit = f.v()
++    s.e.cielo.horizonte = f.v()
++    s.e.cielo.suelo = f.v()
++    s.e.cielo.sol = f.v()
++    s.e.cielo.luz_sol = f.v()
++    s.e.cielo.radio_sol = f.f()
++    let doblan = f.u().to_u64()
++    let bytes_nieblas = f.u().to_u64()
++    let adapta = false
++    for i in 0..s.e.materiales.len() {
++        let m = material_ventana(f.fs(C_MATERIAL_FLOATS).view_of(), s.e.imagenes.len()) ?? return false
++        if s.r.len() > 0 { match cabe(s.r[0].r.opciones, m) { .Ya => {}, .Adaptando => { adapta = true }, .No => { return false } } }
++        s.e.materiales[i] = m
++    }
++    for i in 0..s.e.objetos.len() {
++        s.e.objetos[i].t = transform_c(f.fs(12).view_of()) ?? return false
++        s.e.objetos[i].material = f.u()
++        // 1 if it is there at all, and 2 more if the window draws it itself where the camera sees it.
++        let como = f.u()
++        s.e.objetos[i].visible = como != 0
++        s.e.objetos[i].en_camara = como != 3
++    }
++    for i in 0..s.e.lamparas.len() {
++        let (tipo, marcas) = (f.u(), f.u())
++        let l = lampara_c(tipo, f.fs(C_LAMP_FLOATS).view_of()) ?? return false
++        l.sin_mis = (marcas & 1) != 0
++        s.e.lamparas[i] = l
++    }
++    if s.r.len() == 0 { return true }
++    if adapta { s.r[0].adapta(s.e)? }
++    let aqui = f.uso
++    if s.nieblas.len() > 0 && bytes_nieblas > 0 { let _ = motor.nativo.Win.copia(s.nieblas[0].mapa, f.base + aqui, std.num.min(bytes_nieblas, s.tam_nieblas)) }
++    s.r[0].nieblas = if s.nieblas.len() > 0 && bytes_nieblas > 0 { s.nieblas[0].dir } else { 0 }
++    f.uso = aqui + s.tam_nieblas
++    for _ in 0..doblan {
++        let m = f.u().to_u64()
++        if m >= s.e.mallas.len() { return false }
++        let n = s.e.mallas[m].vertices.len()
++        let datos = f.us(n)
++        if s.subidor.len() == 0 { s.subidor.push(subidor_nuevo(mut s.r[0].g, n * 4)?) }
++        let tr = s.r[0].mallas[m].vertices
++        subidor_sube_u32_en(mut s.subidor[0], mut s.r[0].g, tr.bufer, tr.inicio, datos.view_of())?
++        if s.r[0].mallas[m].mats_en is .Some(caras) {
++            let por_cara = f.us(n / 24)
++            subidor_sube_u32_en(mut s.subidor[0], mut s.r[0].g, caras.bufer, caras.inicio, por_cara.view_of())?
++        }
++    }
++    if s.subidor.len() > 0 { subidor_vacia(mut s.subidor[0], mut s.r[0].g)? }
++    true
++}
++
++priv fn cierra_escenario(mut s: Escenario) needs { motor.nativo.Win, motor.nativo.Llama } {
++    let r = s.r.pop() catch { std.NotFound { .. } => return }
++    s.nieblas = []
++    s.subidor = []
++    s.lectura = []
++    (move r).cierra()
++}
++
++priv fn abre_escenario(mut s: Escenario, m: Mesa, sombras: str) needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama, std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { motor.gpu.Error } {
++    cierra_escenario(mut s)
++    let a = Ajustes {
++        ancho: m.lee(M_WIDE), alto: m.lee(M_HIGH), trozos: 1, muestras: m.lee(M_EACH), rebotes: m.lee(M_BOUNCES), prisa: 2
++        exacto: true, obturador: 0.0, sin_revelar: true, estabiliza: 0, cache: 0
++    }
++    let spv = Shaders.lee_para(sombras, s.e.luces_blender()) catch { _ => fail motor.gpu.Error { donde: "the shaders are not there", codigo: 0 } }
++    s.r.push(Render.nuevo(a, s.e, spv)?)
++    s.lectura.push(s.r[0].g.bufer(a.ancho.to_u64() * a.alto.to_u64() * 12, .Lectura)?)
++    if s.tam_nieblas > 0 { s.nieblas.push(s.r[0].g.bufer(s.tam_nieblas, .Subida)?) }
++}
++
++/// One picture's light, straight into the shared memory.
++priv fn da_luz(mut s: Escenario, m: Mesa, luz: u64) needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama } fails { motor.gpu.Error } {
++    s.r[0].a.muestras = m.lee(M_EACH)
++    s.r[0].a.rebotes = m.lee(M_BOUNCES)
++    s.r[0].a.veloz = m.lee(M_HASTE) != 0
++    let w = s.r[0].fotograma(mut s.e, m.lee(M_SEED), { s, mut x => {} })?
++    let t0 = std.perf.now_ns()
++    let n = s.r[0].a.ancho.to_u64() * s.r[0].a.alto.to_u64() * 12
++    if m.lee(M_WHOLE) == 0 {
++        // For a window: a third of the bytes, straight from where the card put them.
++        empaqueta(mut s.r[0], m.lee(M_SEED))?
++        let _ = motor.nativo.Win.copia(luz, s.r[0].salida.mapa, n / 3)
++        let ms = [w.trazado, w.limpieza, ms_desde(t0)]
++        for i in 0..3u64 { m.pon(M_TIMES + i, std.f32.to_bits(ms[i])) }
++        return
++    }
++    s.r[0].g.empieza()?
++    let (planos, lectura) = (s.r[0].planos, s.lectura[0])
++    s.r[0].g.copia_desde(planos, 3 * n, lectura, n)
++    s.r[0].g.barrera_lectura()
++    s.r[0].g.lanza()?
++    let _ = s.r[0].g.espera()?
++    let _ = motor.nativo.Win.copia(luz, s.lectura[0].mapa, n)
++    let ms = [w.trazado, w.limpieza, ms_desde(t0)]
++    for i in 0..3u64 { m.pon(M_TIMES + i, std.f32.to_bits(ms[i])) }
++}
++
++pub fn sirve_ventana(nombre: str, sombras: str, padre: u64) -> u8 needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama, std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
++    let k = motor.nativo.Win.carga_dll(c"kernel32.dll")
++    let m = Mesa { base: 0, kernel: k, mapa: motor.nativo.Win.busca(k, c"OpenFileMappingA"), ve: motor.nativo.Win.busca(k, c"MapViewOfFile"), suelta: motor.nativo.Win.busca(k, c"UnmapViewOfFile") }
++    m.base = m.abre(nombre)
++    if m.base == 0 { return 3 }
++    let z = motor.nativo.Zona.nueva(1024)
++    defer z.cierra()
++    let abre_suceso = motor.nativo.Win.busca(k, c"OpenEventA")
++    // `EVENT_ALL_ACCESS`; and for the window's process `SYNCHRONIZE`, to hear when it ends.
++    let pide = motor.nativo.Llama.r3(abre_suceso, 0x1F0003, 0, z.texto("$nombre-go"))
++    let hecho = motor.nativo.Llama.r3(abre_suceso, 0x1F0003, 0, z.texto("$nombre-done"))
++    let ventana = motor.nativo.Llama.r3(motor.nativo.Win.busca(k, c"OpenProcess"), 0x100000, 0, padre)
++    if pide == 0 || hecho == 0 || ventana == 0 { return 4 }
++    let avisa = motor.nativo.Win.busca(k, c"SetEvent")
++    let espera = motor.nativo.Win.busca(k, c"WaitForMultipleObjects")
++    let dos = z.alinea(8)
++    z.u64(pide)
++    z.u64(ventana)
++    m.pon(M_VERSION, VERSION)
++    let s: Vec<Escenario> = []
++    let (escena, dentro, luz, cual): (u64, u32, u64, u32) = (0, 0, 0, 0)
++    loop {
++        if motor.nativo.Llama.a4(espera, 2, dos, 0, 0xFFFF_FFFF) != 0 || m.lee(M_STOP) != 0 { break }
++        m.pon(M_TROUBLE, 0)
++        try {
++            if m.lee(M_LIGHT) != cual {
++                if luz != 0 { let _ = motor.nativo.Llama.a1(m.suelta, luz) }
++                cual = m.lee(M_LIGHT)
++                luz = m.abre("$nombre-light-$cual")
++                if luz == 0 { fail motor.gpu.Error { donde: "the memory for the light is not there", codigo: 0 } }
++            }
++            let quiere = m.lee(M_SCENE)
++            let tam = m.lee(M_SCENE_SIZE).to_u64() * 4
++            let otra = s.len() > 0 && s[0].r.len() > 0 && (s[0].r[0].a.ancho != m.lee(M_WIDE) || s[0].r[0].a.alto != m.lee(M_HIGH))
++            if quiere != dentro || otra {
++                if quiere != dentro {
++                    if s.len() > 0 { cierra_escenario(mut s[0]) }
++                    s = []
++                    if escena != 0 { let _ = motor.nativo.Llama.a1(m.suelta, escena) }
++                    dentro = 0
++                    escena = m.abre("$nombre-scene-$quiere")
++                    if escena == 0 { fail motor.gpu.Error { donde: "the memory with the scene is not there", codigo: 0 } }
++                    let f = Fuente { base: escena, tam }
++                    s.push(lee_escenario(mut f) ?? fail motor.gpu.Error { donde: "the scene has a number that is none", codigo: 0 })
++                }
++                let f = Fuente { base: escena, tam }
++                let _ = lee_imagen(mut s[0], mut f)?
++                abre_escenario(mut s[0], m, sombras)?
++                dentro = quiere
++            }
++            if m.lee(M_DRAW) != 0 {
++                let f = Fuente { base: escena, tam }
++                if lee_imagen(mut s[0], mut f)? { da_luz(mut s[0], m, luz)? } else { dentro = 0; m.pon(M_TROUBLE, 2) }
++            }
++        } catch { motor.gpu.Error { donde, codigo } => {
++            m.palabras("$donde ($codigo)")
++            m.pon(M_TROUBLE, 1)
++            dentro = 0
++            if s.len() > 0 { cierra_escenario(mut s[0]) }
++            s = []
++        } }
++        m.pon(M_IN, dentro)
++        let _ = motor.nativo.Llama.a1(avisa, hecho)
++    }
++    if s.len() > 0 { cierra_escenario(mut s[0]) }
++    0
++}
+diff --git a/src/motor/c_api.blood b/src/motor/c_api.blood
+index 28f5a9c..31fb5a0 100644
+--- a/src/motor/c_api.blood
++++ b/src/motor/c_api.blood
+@@ -169,6 +169,7 @@ priv struct Motor {
+     r: Vec<Render> = []
+     /// A material has turned on something the open tracer was built without.
+     adapta: bool = false
++    tiempos: [f32; 3] = [0.0, 0.0, 0.0]
+     fallo: str = ""
+     codigo: i32 = 0
+ }
+@@ -598,7 +599,8 @@ priv fn traza_c(mut m: Motor, n: u32) -> i32 needs { std.Unsafe, motor.nativo.Wi
+             m.r[0].adapta(m.e)?
+             m.adapta = false
+         }
+-        let _ = m.r[0].fotograma(mut m.e, n, { s, mut x => {} })?
++        let w = m.r[0].fotograma(mut m.e, n, { s, mut x => {} })?
++        m.tiempos = [w.trazado, w.limpieza, w.revelado]
+     } catch { motor.gpu.Error { donde, codigo } => {
+         // Adapting the tracer can fail before fotograma has invalidated the previous picture.
+         m.r[0].mostrado = NADIE
+@@ -632,8 +634,8 @@ pub fn c_read_rgba8(h: u64, mut pixeles: [u8]) -> i32 {
+ 
+ priv fn lee_plano(mut m: Motor, plano: u32, mut sale: [f32]) -> i32 needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama } {
+     if !trazado(m) { return C_BAD_STATE }
+-    if plano > C_PLANE_NORMAL || sale.len() != m.r[0].a.ancho.to_u64() * m.r[0].a.alto.to_u64() * 3 { return C_BAD_ARGUMENT }
+-    let v = m.r[0].plano(if plano == C_PLANE_LIGHT { .Luz } else if plano == C_PLANE_ALBEDO { .Albedo } else { .Normal }) catch { motor.gpu.Error { donde, codigo } => {
++    if plano > 3u32 || sale.len() != m.r[0].a.ancho.to_u64() * m.r[0].a.alto.to_u64() * 3 { return C_BAD_ARGUMENT }
++    let v = m.r[0].plano(if plano == C_PLANE_LIGHT { .Luz } else if plano == C_PLANE_ALBEDO { .Albedo } else if plano == 3u32 { .Limpia } else { .Normal }) catch { motor.gpu.Error { donde, codigo } => {
+         m.fallo = donde.clone()
+         m.codigo = codigo
+         return C_GPU
+@@ -672,6 +674,26 @@ pub fn c_read_first_hit(h: u64, mut lejos: [f32], mut objetos: [u32], mut triang
+     provide { std.Unsafe } { provide { motor.nativo.Win, motor.nativo.Llama } { con(h, { mut m => lee_primero(mut m, mut lejos, mut objetos, mut triangulos) }) } }
+ }
+ 
++/// How much care the denoiser takes: 0 all of it, 1 quick, 2 quick and without cleaning its helpers first. Fixed by retina_open.
++@export("retina_set_haste")
++pub fn c_set_haste(h: u64, prisa: u32) -> i32 {
++    con(h, { mut m =>
++        if m.r.len() != 0 { return C_BAD_STATE }
++        m.a = Ajustes { prisa, ..m.a }
++        C_OK
++    })
++}
++
++/// Milliseconds of the last render: tracing, denoising and revealing.
++@export("retina_read_times")
++pub fn c_read_times(h: u64, mut valores: [f32]) -> i32 {
++    con(h, { mut m =>
++        if valores.len() != 3 { return C_BAD_ARGUMENT }
++        for i in 0..3u64 { valores[i] = m.tiempos[i] }
++        C_OK
++    })
++}
++
+ /// One of the traced planes: `ancho` × `alto` × 3 floats in linear RGB, first row on top.
+ @export("retina_read_plane")
+ pub fn c_read_plane(h: u64, plano: u32, mut valores: [f32]) -> i32 {
+diff --git a/src/motor/carga.blood b/src/motor/carga.blood
+index 0de7904..3be95d4 100644
+--- a/src/motor/carga.blood
++++ b/src/motor/carga.blood
+@@ -7,6 +7,8 @@ priv struct MallaGpu {
+     indices: motor.gpu.Trozo
+     uv: u64
+     mats: u64
++    /// Dónde está esa lista, para cambiarla (src/bloodblender).
++    mats_en: Option<motor.gpu.Trozo> = .None
+     pesos: u64
+     formas: u64
+     n_formas: u32
+@@ -504,7 +506,7 @@ needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama, std.sys.Fs, std.sys.En
+     } else { .None }
+     let cola_reparto = g.bufer(if cola_paso > 0 { cola_paso * 2 } else { 16 }, .Grafica)?
+     let limpiador: Option<motor.limpia.Limpiador> = .None
+-    if a.limpiar { limpiador = .Some(motor.limpia.Limpiador.abre(mut g, planos, a.ancho, a.alto)?) }
++    if a.limpiar { limpiador = .Some(motor.limpia.Limpiador.abre(mut g, planos, a.ancho, a.alto, a.prisa)?) }
+     let imagen: Vec<u8> = Vec.filled(sale * 4, 0)
+     let estable = prepara_estable(mut g, mut almacen, a, spv, opciones, mallas, objetos, e, n_huesos.to_u64(), n_pesos.to_u64())?
+     if estable.radio > 0 && hay_reflejos(e.materiales.view_of()) { crea_vivos(mut g, programas, opciones, a.detalle, mut estable)? }
+@@ -585,7 +587,8 @@ needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama, std.tasks.Tasks } fail
+         if m.uv.len() != m.n_vertices() * 2 { fail motor.gpu.Error { donde: "faltan coordenadas de textura en la malla", codigo: 0 } }
+         uv = subidor_sube_f32(mut sub, mut g, mut al, m.uv.view_of())?.dir
+     }
+-    let mats = if m.mats.len() > 0 { subidor_sube_u32(mut sub, mut g, mut al, m.mats.view_of())?.dir } else { 0 }
++    let mats_en: Option<motor.gpu.Trozo> = if m.mats.len() > 0 { .Some(subidor_sube_u32(mut sub, mut g, mut al, m.mats.view_of())?) } else { .None }
++    let mats: u64 = if mats_en is .Some(tr) { tr.dir } else { 0 }
+     let pesos: u64 = if m.con_huesos() { subidor_sube_pares_u32(mut sub, mut g, mut al, m.huesos.view_of(), m.pesos.view_of())?.dir } else { 0 }
+     let formas: u64 = if m.n_formas > 0 { subidor_sube_u32(mut sub, mut g, mut al, m.formas.view_of())?.dir } else { 0 }
+     let puntos_tubo = if compactar { m.n_vertices().to_u32() } else { 0u32 }
+@@ -594,5 +597,5 @@ needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama, std.tasks.Tasks } fail
+     let acel = if m.cambia() { motor.gpu.SIN_ACEL }
+                else if m.curvas { g.acel_curvas_en(mut al, v.dir, 32, n, i.dir, primitivas, false)? }
+                else { g.acel_malla_en(mut al, v.dir, 32, n, i.dir, primitivas, false)? }
+-    MallaGpu { vertices: v, indices: i, uv, mats, pesos, formas, n_formas: m.n_formas, escala_formas: m.escala_formas, acel, n, puntos_tubo, primitivas }
++    MallaGpu { vertices: v, indices: i, uv, mats, mats_en, pesos, formas, n_formas: m.n_formas, escala_formas: m.escala_formas, acel, n, puntos_tubo, primitivas }
+ }
+diff --git a/src/motor/crudos.blood b/src/motor/crudos.blood
+index 269f888..98fe94f 100644
+--- a/src/motor/crudos.blood
++++ b/src/motor/crudos.blood
+@@ -88,7 +88,7 @@ needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama } fails { motor.gpu.Err
+     r.plano_en(.Luz, x0, y0, lado)?
+ }
+ 
+-pub enum Plano { Luz, Albedo, Normal }
++pub enum Plano { Luz, Albedo, Normal, Limpia }
+ 
+ /// Si la escena de la gráfica corresponde al fotograma mostrado. Al recuperar un crudo sin trazar, solo vale si su propia
+ /// escena sigue en la gráfica. No vale al abrir una captura, tras rehacer solo una zona o si el estabilizador dejó un vecino.
+@@ -142,7 +142,7 @@ needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama } fails { motor.gpu.Err
+     let n = r.a.ancho.to_u64() * r.a.alto.to_u64() * 12
+     let b = r.g.bufer(n, .Lectura)?
+     r.g.empieza()?
+-    let inicio = match plano { .Luz => 0u64, .Albedo => n, .Normal => 2 * n }
++    let inicio = match plano { .Luz => 0u64, .Albedo => n, .Normal => 2 * n, .Limpia => 3 * n }
+     r.g.copia_desde(r.planos, inicio, b, n)
+     r.g.barrera()
+     r.g.lanza()?
+diff --git a/src/motor/fotograma.blood b/src/motor/fotograma.blood
+index 3a5585f..feb7450 100644
+--- a/src/motor/fotograma.blood
++++ b/src/motor/fotograma.blood
+@@ -25,10 +25,10 @@ needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama } fails { motor.gpu.Err
+     }
+     let (trazado, luces) = traza(mut r, mut e, n, pose)?
+     let t1 = std.perf.now_ns()
+-    if r.limpiador is .Some(l) { l.pasa(usa_nitidos(r, e))? }
++    if r.limpiador is .Some(l) { if r.a.prisa >= 2 && r.a.veloz { l.pasa_veloz()? } else { l.pasa(usa_nitidos(r, e))? } }
+     let limpieza = ms_desde(t1)
+     if r.claves is .Some(_) { r.limpio = n.to_u64() }
+-    let revelado = revela(mut r, e.revelado, n)?
++    let revelado = if r.a.sin_revelar { 0.0f32 } else { revela(mut r, e.revelado, n)? }
+     r.mostrado = n.to_u64()
+     Tiempos { trazado, limpieza, revelado, total: ms_desde(t0), luces }
+ }
+diff --git a/src/motor/instante.blood b/src/motor/instante.blood
+index 0439657..50ca827 100644
+--- a/src/motor/instante.blood
++++ b/src/motor/instante.blood
+@@ -503,7 +503,7 @@ needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama } fails { motor.gpu.Err
+     z.u32(partes - 1)
+     z.f32(desvio_seguro(c.desvio_x))
+     z.f32(desvio_seguro(c.desvio_y))
+-    z.u64(0)
++    z.u64(r.nieblas)
+     assert z.uso == TAM_TOMA
+     if r.a.causticas > 0 {
+         let desde = inicio_cristales(r.r.cam_mov)
+diff --git a/src/motor/limpia.blood b/src/motor/limpia.blood
+index f8ce839..a477b80 100644
+--- a/src/motor/limpia.blood
++++ b/src/motor/limpia.blood
+@@ -9,6 +9,9 @@ pub struct Limpiador {
+     filtro: u64
+     ejecuta: u64
+     error: u64
++    sin_antes: bool = false
++    /// El mismo filtro deprisa y con los auxiliares tal cual, para quien elige en cada fotograma (`pasa_veloz`).
++    veloz: u64 = 0
+ }
+ 
+ priv fn mira(l: Limpiador, donde: str) needs { std.Unsafe, motor.nativo.Llama } fails { motor.gpu.Error } {
+@@ -18,7 +21,7 @@ priv fn mira(l: Limpiador, donde: str) needs { std.Unsafe, motor.nativo.Llama }
+ 
+ /// Monta los filtros sobre un búfer exportable con cuatro planos seguidos de `ancho*alto`
+ /// colores: imagen, albedo, normal y resultado.
+-pub fn Limpiador.abre(mut g: motor.gpu.Gpu, b: motor.gpu.Bufer, ancho: u32, alto: u32) -> Limpiador
++pub fn Limpiador.abre(mut g: motor.gpu.Gpu, b: motor.gpu.Bufer, ancho: u32, alto: u32, prisa: u32 = 0) -> Limpiador
+ needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama } fails { motor.gpu.Error } {
+     let windows = std.os.target() is .Windows
+     let dll = motor.nativo.Win.carga_dll(if windows { c"OpenImageDenoise.dll" } else { c"libOpenImageDenoise.so.2" })
+@@ -79,14 +82,32 @@ needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama } fails { motor.gpu.Err
+     let _ = motor.nativo.Llama.a9(pon, l.filtro, normal, mem, 3, w, h, plano * 2, 0, 0)
+     let _ = motor.nativo.Llama.a9(pon, l.filtro, output, mem, 3, w, h, plano * 3, 0, 0)
+     let _ = motor.nativo.Llama.a3(bool_f, l.filtro, hdr, 1)
+-    let _ = motor.nativo.Llama.a3(bool_f, l.filtro, limpio, 1)
+-    let _ = motor.nativo.Llama.a3(int_f, l.filtro, calidad, 6)
++    let _ = motor.nativo.Llama.a3(bool_f, l.filtro, limpio, if prisa >= 2 { 0u64 } else { 1u64 })
++    let _ = motor.nativo.Llama.a3(int_f, l.filtro, calidad, if prisa > 0 { 4u64 } else { 6u64 })
+     let _ = motor.nativo.Llama.a1(listo, l.filtro)
++    if prisa >= 2 {
++        l.veloz = l.filtro
++        l.filtro = motor.nativo.Llama.r2(filtro_f, disp, rt)
++        g.apunta_ajeno(suelta_filtro, l.filtro)
++        let _ = motor.nativo.Llama.a9(pon, l.filtro, color, mem, 3, w, h, 0, 0, 0)
++        let _ = motor.nativo.Llama.a9(pon, l.filtro, albedo, mem, 3, w, h, plano, 0, 0)
++        let _ = motor.nativo.Llama.a9(pon, l.filtro, normal, mem, 3, w, h, plano * 2, 0, 0)
++        let _ = motor.nativo.Llama.a9(pon, l.filtro, output, mem, 3, w, h, plano * 3, 0, 0)
++        let _ = motor.nativo.Llama.a3(bool_f, l.filtro, hdr, 1)
++        let _ = motor.nativo.Llama.a3(bool_f, l.filtro, limpio, 1)
++        let _ = motor.nativo.Llama.a3(int_f, l.filtro, calidad, 6)
++        let _ = motor.nativo.Llama.a1(listo, l.filtro)
++    }
+     mira(l, "preparar filtros")?
+     l
+ }
+ 
+ /// Limpia la imagen. Devuelve el control cuando el resultado ya está en la gráfica.
++pub fn Limpiador.pasa_veloz(l: Limpiador) needs { std.Unsafe, motor.nativo.Llama } fails { motor.gpu.Error } {
++    let _ = motor.nativo.Llama.a1(l.ejecuta, if l.veloz != 0 { l.veloz } else { l.filtro })
++    mira(l, "limpiar deprisa")?
++}
++
+ pub fn Limpiador.pasa(l: Limpiador, normal_limpia: bool = false) needs { std.Unsafe, motor.nativo.Llama } fails { motor.gpu.Error } {
+     l.pasa_auxiliares(normal_limpia)?
+     l.pasa_luz()?
+@@ -94,6 +115,7 @@ pub fn Limpiador.pasa(l: Limpiador, normal_limpia: bool = false) needs { std.Uns
+ 
+ /// Limpia el albedo y las normales en su sitio.
+ pub fn Limpiador.pasa_auxiliares(l: Limpiador, normal_limpia: bool = false) needs { std.Unsafe, motor.nativo.Llama } fails { motor.gpu.Error } {
++    if l.sin_antes { return () }
+     let _ = motor.nativo.Llama.a1(l.ejecuta, l.pre_albedo)
+     // La normal se ha reforzado con un rayo al centro. El albedo aún necesita su prefiltro.
+     if !normal_limpia { let _ = motor.nativo.Llama.a1(l.ejecuta, l.pre_normal) }
+diff --git a/src/motor/nativo.blood b/src/motor/nativo.blood
+index 2dd6132..24dc71f 100644
+--- a/src/motor/nativo.blood
++++ b/src/motor/nativo.blood
+@@ -14,6 +14,7 @@ pub extern service Win {
+     fn trae_u8(@ptr mut a: [u8], de: u64, n: u64) -> u64 = "memcpy";
+     fn trae_f32(@ptr mut a: [f32], de: u64, n: u64) -> u64 = "memcpy";
+     fn trae_u32(@ptr mut a: [u32], de: u64, n: u64) -> u64 = "memcpy";
++    fn copia(a: u64, de: u64, n: u64) -> u64 = "memcpy";
+     fn rellena(a: u64, valor: i32, n: u64) -> u64 = "memset";
+     fn abre_archivo(ruta: std.ffi.CStr, acceso: u32, comparte: u32, seguridad: u64, modo: u32, marcas: u32, plantilla: u64) -> u64 = "CreateFileA";
+     fn cierra(asa: u64) -> i32 = "CloseHandle";
+@@ -36,6 +37,7 @@ pub extern service Llama {
+     @indirect fn a10(f: u64, a: u64, b: u64, c: u64, d: u64, e: u64, g: u64, h: u64, i: u64, j: u64, k: u64) -> i32;
+     @indirect fn r1(f: u64, a: u64) -> u64;
+     @indirect fn r2(f: u64, a: u64, b: u64) -> u64;
++    @indirect fn r3(f: u64, a: u64, b: u64, c: u64) -> u64;
+     @indirect fn r5(f: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> u64;
+ }
+ 
+diff --git a/src/motor/render.blood b/src/motor/render.blood
+index bc8ec75..bbfef99 100644
+--- a/src/motor/render.blood
++++ b/src/motor/render.blood
+@@ -84,6 +84,12 @@ pub struct Ajustes {
+     pub cache_tuberias: bool = true
+     /// Calcula las claves y reserva un crudo por fotograma de la ventana para guardarlos en disco.
+     pub archivar: bool = false
++    /// 0 limpia con la calidad más alta, 1 deprisa, 2 deprisa y sin limpiar antes los auxiliares.
++    pub prisa: u32 = 0
++    /// Con `prisa` 2 hay dos limpiadores. Este fotograma lleva el rápido, o el bueno.
++    pub veloz: bool = true
++    /// No revela la imagen: quien llama solo quiere la luz.
++    pub sin_revelar: bool = false
+     pub validar: bool = false
+     /// Solo para pruebas: lado en píxeles de los trozos en que se reparte cada instante, uno por envío. Con 0 se decide solo: lo
+     /// que cabe en un envío corto va entero y lo que puede tardar demasiado se parte. La imagen es la misma.
+@@ -194,6 +200,8 @@ pub struct Render {
+     panorama: u64
+     taller: motor.gpu.Bufer
+     planos: motor.gpu.Bufer
++    /// Dirección de los humos simulados (volumen.glsl), o cero.
++    nieblas: u64 = 0
+     brillo: motor.gpu.Bufer
+     salida: motor.gpu.Bufer
+     limpiador: Option<motor.limpia.Limpiador>
+diff --git a/src/motor/revela.blood b/src/motor/revela.blood
+index f8a6320..d04f491 100644
+--- a/src/motor/revela.blood
++++ b/src/motor/revela.blood
+@@ -1,6 +1,26 @@
+ // Revelado: del brillo calculado a la imagen final (resplandor, exposición, contraste, viñeta y grano).
+ namespace motor
+ 
++/// BloodBlender: the clean light in four bytes a pixel, where the finished picture would be (mode 6 of revelado.comp).
++priv fn empaqueta(mut r: Render, semilla: u32) needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama } fails { motor.gpu.Error } {
++    let (w, h) = (r.a.ancho, r.a.alto)
++    r.g.empieza()?
++    let d: Vec<u32> = Vec.with_capacity(25)
++    let limpia = if r.limpiador is .Some(_) { r.planos.dir + w.to_u64() * h.to_u64() * 36 } else { r.planos.dir }
++    par(mut d, limpia)
++    par(mut d, r.salida.dir)
++    par(mut d, limpia)
++    for x in [w, h, w, h, 6u32] { d.push(x) }
++    for _ in 0..6u64 { d.push(0u32) }
++    d.push(semilla)
++    for _ in 0..4u64 { d.push(0u32) }
++    d.push(1u32)
++    r.g.despacha(r.revelador, d, (w + 7) / 8, (h + 7) / 8)
++    r.g.barrera_lectura()
++    r.g.lanza()?
++    let _ = r.g.espera()?
++}
++
+ priv fn revela(mut r: Render, v: Revelado, fotograma: u32) -> f32
+ needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama } fails { motor.gpu.Error } {
+     let w = r.a.ancho

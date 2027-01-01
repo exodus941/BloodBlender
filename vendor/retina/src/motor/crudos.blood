@@ -1,0 +1,168 @@
+// Reserva, recuperación y lectura de los planos sin limpiar.
+namespace motor
+
+/// Rectángulo en píxeles; el borde final queda fuera.
+@derive(Copy, Eq)
+priv struct Caja { x0: u32, y0: u32, x1: u32, y1: u32 }
+
+/// Los tres planos de un fotograma antes de limpiarlos: luz, color y normales.
+@derive(Copy)
+priv struct Crudo {
+    planos: motor.gpu.Bufer
+    /// Qué fotograma es, o NADIE.
+    n: u64 = NADIE
+    /// Con qué escena se trazó entero.
+    firma: u64 = 0
+    /// Si solo vale un trozo: lo de fuera es un boceto o es de antes de un cambio.
+    a_trozos: bool = false
+    ficha: Option<FichaCrudo> = .None
+}
+
+/// Qué parte de la imagen hay que trazar. `Trozo` conserva lo que ya había fuera; `Nuevo` no tiene nada, y fuera hace un boceto.
+@derive(Copy)
+priv enum Que { Todo, Nada, Trozo(Caja), Nuevo(Caja) }
+
+/// Instantes que se trazan enteros cuando solo interesa un trozo: bastan para el resplandor y para que el limpiador acierte el tono.
+priv const APOYO: u32 = 2
+
+/// La firma de la escena junto con la semilla: con otra semilla sale otro ruido y lo guardado no vale.
+/// De abajo arriba: 33 bits de `firma_de`, los 16 bajos de la semilla, uno para `semilla_fija` y 14 de los altos. Los dos que
+/// no caben van sobre el principio de la firma. Con la misma escena, dos semillas nunca dan la misma.
+/// Si se rebajan los puntos sueltos cambia el tercer bit, que ninguna semilla toca: lo guardado así no vale para lo que no se limpia.
+priv fn con_semilla(escena: u64, a: Ajustes) -> u64 {
+    let firma = if limpia_puntos(a) { escena ^ 4 } else { escena }
+    if a.semilla_fija { return firma ^ (1u64 << 49) }
+    let s = a.semilla.to_u64()
+    firma ^ ((s & 65535) << 33) ^ ((s >> 16) << 50) ^ (s >> 30)
+}
+
+/// Olvida lo ya limpiado si es de otra semilla y devuelve la firma con la que se guarda lo que se trace ahora.
+fn Render.firma_viva(mut r: Render) -> u64 {
+    let firma = con_semilla(r.firma, r.a)
+    if r.estable.firma != firma {
+        r.olvida()
+        r.estable.firma = firma
+    }
+    firma
+}
+
+/// Lo mismo que `traza`, sin un solo rayo de luz: los planos salen de la ranura `c`.
+priv fn rescata(mut r: Render, mut e: Escena, n: u32, c: u64, pose: (f32, mut Escena) -> ()) -> (f32, u32)
+needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama } fails { motor.gpu.Error } {
+    let ms: f32 = 0.0
+    let luces: u32 = 0
+    if r.estable.radio > 0 {
+        let k = r.a.trozos / 2
+        let t = segundo_de(r.a, n, k)
+        let h = n.to_u64() % (2 * r.estable.radio + 1)
+        r.estable.vivos[h] = escribe_vecinas(r, mut e, n, t, pose)
+        if r.estable.vivos[h] { prepara_vivos(mut r)? }
+        pose(t, mut e)
+        luces = escribe_instante(mut r, e, semilla_de(r.a, n), 0, t)?
+        envia_instante(mut r, mut Marcha {}, e, 0, luces, .Some(n.to_u64() % (2 * r.estable.radio + 1)), .Nada, .Some(c))?
+        ms = r.g.espera()?
+    } else {
+        r.g.empieza()?
+        r.g.copia(r.crudos[c].planos, r.planos, r.a.ancho.to_u64() * r.a.alto.to_u64() * 36)
+        r.g.barrera()
+        r.g.lanza()?
+        ms = r.g.espera()?
+    }
+    // el revelado y la toma se leen de la escena tal como queda en el último instante
+    pose(segundo_de(r.a, n, r.a.trozos - 1), mut e)
+    (ms, luces)
+}
+
+/// Reserva sitio para lo trazado de `cuantos` fotogramas seguidos: 36 bytes por píxel cada uno.
+pub fn Render.guarda_crudos(mut r: Render, cuantos: u32) needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama } fails { motor.gpu.Error } {
+    // Al cambiar el divisor, n ya no cae en la misma ranura.
+    if cuantos.to_u64() > r.crudos.len() && r.crudos.len() != 0 { r.vacia_crudos() }
+    while r.crudos.len() < cuantos.to_u64() {
+        r.crudos.push(Crudo { planos: r.g.bufer(r.a.ancho.to_u64() * r.a.alto.to_u64() * 36, .Grafica)? })
+    }
+}
+
+/// Luz media de una ventana de la imagen trazada, antes de limpiar y revelar. Para comprobaciones.
+pub fn Render.luz_en(mut r: Render, x0: u32, y0: u32, lado: u32) -> math.Vec3
+needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama } fails { motor.gpu.Error } {
+    r.plano_en(.Luz, x0, y0, lado)?
+}
+
+pub enum Plano { Luz, Albedo, Normal, Limpia }
+
+/// Si la escena de la gráfica corresponde al fotograma mostrado. Al recuperar un crudo sin trazar, solo vale si su propia
+/// escena sigue en la gráfica. No vale al abrir una captura, tras rehacer solo una zona o si el estabilizador dejó un vecino.
+pub fn Render.hay_primero(r: Render) -> bool {
+    r.mostrado != NADIE && r.en_escena == r.mostrado && r.a.ancho == r.ancho_escena && r.a.alto == r.alto_escena
+}
+
+/// Rayo por el centro de cada píxel del último instante, sin desenfoque de lente. Los recortes de material cuentan como sólidos.
+/// Solo cuenta la geometría visible para la cámara. No se eligen las lámparas ni los faroles analíticos.
+/// Hay `r.a.ancho × r.a.alto` píxeles a resolución interna, con tres palabras por píxel desde la fila de arriba. Son la
+/// profundidad axial en metros (bits de f32), el objeto y la primitiva. Para pelo nativo la primitiva es el tramo. Con tubos
+/// es el triángulo del tubo generado. En el cielo son −1.0 y dos 0xFFFFFFFF. Requiere `hay_primero()` y `primero.spv`.
+pub fn Render.primero(mut r: Render) -> Vec<u32>
+needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama } fails { motor.gpu.Error } {
+    if !r.hay_primero() { fail motor.gpu.Error { donde: "primero: la escena de la gráfica no es la del fotograma mostrado", codigo: 0 } }
+    if r.spv.primero.len() == 0 { fail motor.gpu.Error { donde: "falta primero.spv junto a los demás shaders", codigo: 0 } }
+    // Lleva las opciones del trazador, que deciden qué caras cuentan, y las curvas del pelo. Si han cambiado, se rehace.
+    if r.primero is .Some(vieja) && r.primero_de != r.r.opciones {
+        r.g.suelta_tuberia(vieja)
+        r.primero = .None
+    }
+    // La tubería se crea la primera vez que alguien lo pide: quien no lo usa no la paga.
+    let tuberia = match r.primero {
+        .Some(t) => t
+        .None => {
+            let t = r.g.tuberia_con_curvas(r.spv.primero, opciones_1(r.r.opciones), r.g.barridas, 0, opciones_2(r.r.opciones))?
+            r.primero = .Some(t)
+            r.primero_de = r.r.opciones
+            t
+        }
+    }
+    let n = r.a.ancho.to_u64() * r.a.alto.to_u64() * 12
+    let b = r.g.bufer(n, .Lectura)?
+    defer r.g.suelta(b)
+    let d: Vec<u32> = []
+    par(mut d, r.escena.dir)
+    par(mut d, b.dir)
+    r.g.empieza()?
+    r.g.despacha(tuberia, d, (r.a.ancho + 7) / 8, (r.a.alto + 7) / 8)
+    r.g.barrera_lectura()
+    r.g.lanza()?
+    let _ = r.g.espera()?
+    let v: Vec<u32> = Vec.filled(n / 4, 0)
+    let _ = motor.nativo.Win.trae_u32(mut v, b.mapa, n)
+    v
+}
+
+/// Un plano entero tal como se trazó: tres números por píxel, en luz lineal.
+pub fn Render.plano(mut r: Render, plano: Plano) -> Vec<f32>
+needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama } fails { motor.gpu.Error } {
+    let n = r.a.ancho.to_u64() * r.a.alto.to_u64() * 12
+    let b = r.g.bufer(n, .Lectura)?
+    r.g.empieza()?
+    let inicio = match plano { .Luz => 0u64, .Albedo => n, .Normal => 2 * n, .Limpia => 3 * n }
+    r.g.copia_desde(r.planos, inicio, b, n)
+    r.g.barrera()
+    r.g.lanza()?
+    let _ = r.g.espera()?
+    let v: Vec<f32> = Vec.filled(n / 4, 0.0)
+    let _ = motor.nativo.Win.trae_f32(mut v, b.mapa, n)
+    r.g.suelta(b)
+    v
+}
+
+/// Media de la luz o de uno de los dos auxiliares que recibe el limpiador.
+pub fn Render.plano_en(mut r: Render, plano: Plano, x0: u32, y0: u32, lado: u32) -> math.Vec3
+needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama } fails { motor.gpu.Error } {
+    let v = r.plano(plano)?
+    let s = math.Vec3.ZERO
+    for y in y0..y0 + lado {
+        for x in x0..x0 + lado {
+            let i = (y.to_u64() * r.a.ancho.to_u64() + x.to_u64()) * 3
+            s = s.add(math.Vec3.new(v[i], v[i + 1], v[i + 2]))
+        }
+    }
+    s.scale(1.0 / (lado * lado).to_f32())
+}

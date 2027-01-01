@@ -40,7 +40,7 @@ bl_info = {
     "name": "BloodBlender",
     "description": "Ray traced preview beside Blender, with .blood, video and EXE export",
     "author": "BloodBlender",
-    "version": (1, 2, 2),
+    "version": (1, 2, 5),
     "blender": (4, 2, 0),
     "location": "View3D > Sidebar > Blood",
     "category": "3D View",
@@ -489,7 +489,7 @@ class Baker:
             text = name.encode()
             with open(path, "rb") as f:
                 link.send(IMAGE, struct.pack("<I", len(text)), text, struct.pack("<II", size, size), f.read())
-            sent.images[name] = True
+            sent.images[name] = (0, 0, "", "baked")
         return name if name in self.pages else ""
 
     def material(self, m, have, k):

@@ -1,0 +1,624 @@
+#version 460
+// Quita el temblor entre fotogramas: cada píxel junta la luz ya limpia del mismo punto en los fotogramas vecinos.
+// Se junta después de limpiar. Al revés, el ruido movido de sitio deja de ser independiente en cada píxel y el limpiador lo
+// toma por textura.
+// modo 0: guarda el fotograma recién limpiado. modo 1: junta los vecinos y deja el resultado listo para revelar.
+// Con `previos` hay además una junta anterior a la limpieza, que le da al limpiador el ruido de varios fotogramas ya promediado.
+// Para que ese ruido siga suelto en cada píxel, los vecinos se copian enteros, del píxel más cercano y sin interpolar.
+// modo 2: guarda la luz sin limpiar, dividida por el color también sin limpiar, y ese color: los dos llevan los mismos bordes. Al
+// juntar solo cambia la luz, y un píxel sin vecinos se queda como estaba.
+// modo 5: guarda el color y la normal ya limpios. modo 3: junta la luz de los vecinos y la deja en los planos. modo 4: guarda lo limpio.
+// modo 6: como el 1, cuando lo guardado viene de ahí.
+#extension GL_GOOGLE_include_directive : require
+#include "comun.glsl"
+#include "estable.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+const int MAX_RADIO = 4, MAX = 2 * MAX_RADIO + 1;
+// Lente en píxeles a un metro y enfoque en inversos de metro, los del fotograma que se guarda o se junta. Los de un vecino van en su
+// hueco. Tramo, en partes de fotograma por instante.
+layout(push_constant, scalar) uniform P { uint64_t planos; uint64_t hueco[2 * MAX_RADIO + 1]; uvec2 res; uint modo; int radio; float piso, lente, enfoque, tramo; uint trozos, fases; uint64_t mapa; } pc;
+float tramo_paso;
+uint trozos_paso, fases_paso;
+layout(buffer_reference, scalar) buffer Palabras { uint d[]; };
+layout(constant_id = 0) const uint OPCIONES = 0u;
+const bool CON_PELO = (OPCIONES & 262144u) != 0u;   // solo con pelo fino (`detalle` 2 o más): en lo demás, lo de más abajo («lo desenfocado») cuesta tiempo y no quita temblor
+const bool HAY_PELO = (OPCIONES & 64u) != 0u;
+const bool EXACTO = (OPCIONES & 1048576u) != 0u;   // con muchas muestras queda poco ruido y manda no mover nada de sitio
+layout(constant_id = 1) const uint DETALLE = 1u;
+const bool DOBLE = DETALLE >= 2u;   // `detalle` 2 o más: cada píxel de la imagen junta varios de aquí, y lo que se ablande uno casi no se ve
+layout(constant_id = 2) const uint EXTRA = 0u;   // bit 1: reflejos vivos. El 0 es del cielo
+const bool CON_VIVOS = (EXTRA & 2u) != 0u;
+const float FONDO = .02;   // para poder separar la luz del color también en lo negro
+
+uint64_t N() { return uint64_t(pc.res.x) * uint64_t(pc.res.y); }
+Pasos pasos(uint64_t h) { return Pasos(en_pasos(h, pc.res)); }
+// Luz y color en 4 bytes: nueve bits por canal con el exponente en común (RGB9E5). Con R11G11B10F, de seis bits, el humo y
+// lo oscuro perdían un 9 % de precisión.
+uint emp(vec3 c) {
+  c = clamp(c, vec3(0.), vec3(65408.)); float m = max(max(c.r, c.g), max(c.b, 1.6e-5));
+  int e = int(floor(log2(m))) + 1; if (floor(m * exp2(float(9 - e)) + .5) >= 512.) e++;
+  uvec3 q = min(uvec3(c * exp2(float(9 - e)) + .5), uvec3(511u)); return q.r | (q.g << 9u) | (q.b << 18u) | (uint(e + 15) << 27u);
+}
+vec3 des(uint u) { return vec3(u & 511u, (u >> 9u) & 511u, (u >> 18u) & 511u) * exp2(float(u >> 27u) - 24.); }
+vec3 lee_luz(uint64_t h, uint j) { return des(Palabras(h).d[j]); }
+vec3 color_de(uint64_t h, uint j) { return des(Palabras(h + 4ul * N()).d[j]); }
+// Lo que brilla no se separa de su color. Con `previos` el color guardado es el de verdad, que es el que ve el limpiador
+vec3 lee_col(uint64_t h, uint j) { return pc.modo >= 2u && ((pasos(h).d[j].sitio >> 16) & BRILLA) != 0u ? vec3(1.) : color_de(h, j); }
+uint64_t cruda(uint64_t h) { return h + 28ul * N(); }
+uint64_t normal(uint64_t h) { return h + 32ul * N(); }
+uint64_t propio(uint64_t h) { return h + 36ul * N(); }   // su color sin limpiar
+uint64_t al_final(uint64_t h) { return h + (pc.modo >= 2u ? 40ul : 28ul) * N(); }   // la lente y el enfoque con que se vio
+void guarda_lente(uint64_t h, uint k) { if (k == 0u) { Palabras(al_final(h)).d[0] = floatBitsToUint(pc.lente); Palabras(al_final(h)).d[1] = floatBitsToUint(pc.enfoque); } }
+vec2 lente_de(uint64_t h) { return vec2(uintBitsToFloat(Palabras(al_final(h)).d[0]), uintBitsToFloat(Palabras(al_final(h)).d[1])); }
+uint emp_n(vec3 n) { uvec3 q = uvec3(clamp(n * .5 + .5, 0., 1.) * 1023. + .5); return q.x | (q.y << 10u) | (q.z << 20u); }
+vec3 des_n(uint u) { return vec3(u & 1023u, (u >> 10u) & 1023u, (u >> 20u) & 1023u) * (2. / 1023.) - 1.; }
+// Lo que brilla y está quieto lleva en los pasos los de la imagen que refleja (QUIETO, en estable.glsl). Los suyos son cero.
+bool quieto(Paso p) { return CON_VIVOS && (p.giro & 255u) == QUIETO; }
+vec2 viene(Paso p) { return quieto(p) ? vec2(0.) : unpackHalf2x16(p.antes); }
+vec2 sigue(Paso p) { return quieto(p) ? vec2(0.) : unpackHalf2x16(p.despues); }
+vec2 hondos(Paso p) { return quieto(p) ? vec2(profundidad_de(p.sitio)) : profundidades_de(p.espera); }
+float vivo(Paso p) { return quieto(p) ? float(p.espera & DISTANCIA) / float(DISTANCIA) : 0.; }   // qué parte de su reflejo se mueve
+float lee_giro(Paso p, int lado) { return quieto(p) ? 0. : float((p.giro >> (uint(lado) * 8u)) & 255u) * (.5 / 255.); }
+float lee_desliza(uint g) { return unpackHalf2x16((g & ~SE_MUEVE) >> 16u).x; }
+uint64_t luz(uint64_t h) { return h; }
+uint64_t color(uint64_t h) { return h + 4ul * N(); }
+vec4 catmull(float t) { return .5 * vec4(t * (t * (2. - t) - 1.), t * t * (3. * t - 5.) + 2., t * (t * (4. - 3. * t) + 1.), t * t * (t - 1.)); }
+
+// Entre dos hebras, o entre una hebra y la piel de debajo, no hay contorno que respetar
+bool mismo(uint a, uint b) { return a == b || (CON_PELO && (a == PELO || b == PELO)); }
+// En un contorno el píxel lleva mezclada la luz de los dos lados, y más ancho cuanto más borroso por el movimiento. Si los dos
+// lados no se mueven a la vez, esa mezcla no vale para otro fotograma: dejaría líneas junto al borde.
+// Un contorno desenfocado ya es una mezcla ancha y suave: lo que cuenta es cuánto se deslizan respecto a esa anchura. Sin esto,
+// los objetos borrosos del fondo tiemblan justo en el borde.
+// Devuelve cuánto se separan por fotograma, en anchuras del contorno (un píxel si está enfocado); 0 lejos de los contornos.
+uint g_contorno;   // 2: hay un contorno pegado al píxel; 1: a dos píxeles; 0: no hay
+float desliza(uint64_t h, ivec2 px, out bool cubierto) {
+  cubierto = false; g_contorno = 0u;
+  Paso yo = pasos(h).d[px.y * int(pc.res.x) + px.x]; vec2 a = viene(yo), d = sigue(yo); float z = profundidad_de(yo.sitio), mayor = 0.;
+  for (int i = 0; i < 80; i++) {
+    ivec2 o;   // los 24 de alrededor y siete anillos sueltos
+    if (i < 24) { int j = i < 12 ? i : i + 1; o = ivec2(j % 5, j / 5) - 2; }
+    else { float g = .785398 * float(i % 8); o = ivec2(round(vec2(cos(g), sin(g)) * (i < 32 ? 4. : i < 40 ? 6.5 : i < 48 ? 10. : i < 56 ? 15. : i < 64 ? 22. : i < 72 ? 32. : 64.))); }
+    ivec2 v = px + o; if (any(lessThan(v, ivec2(0))) || any(greaterThanEqual(v, ivec2(pc.res)))) continue;
+    Paso p = pasos(h).d[v.y * int(pc.res.x) + v.x]; float q = profundidad_de(p.sitio);
+    if (mismo(p.sitio >> 16, yo.sitio >> 16) && abs(q - z) <= .05 * max(q, z)) continue;
+    if (i < 24) g_contorno = max(g_contorno, max(abs(o.x), abs(o.y)) < 2 ? 2u : 1u);
+    float r = max(length(viene(p) - a), length(sigue(p) - d));
+    // Una sombra rápida barre la superficie que hay detrás del objeto. Si
+    // se trae del vecino siguiente se ve antes de que llegue a ese punto.
+    bool rapido = q < z && r * tramo_paso > 1.4 && length(vec2(o)) < r;
+    if (i >= 64 && !rapido) continue;
+    if (rapido) mayor = max(mayor, r);
+    if (CON_PELO && rapido && (p.sitio >> 16) == PELO) cubierto = true;
+    // la anchura la pone el que está delante
+    if (length(vec2(o)) <= 1.5 + .3 * r) mayor = max(mayor, r / max(1., 2. * pc.lente * abs(pc.enfoque - 1. / max(min(q, z), 1e-3))));
+  }
+  return min(mayor, 1000.);
+}
+
+void guarda_desliza(uint64_t h, uint k, ivec2 px) {
+  uint g = pasos(h).d[k].giro & (SE_MUEVE | 0xFFFFu);
+  bool cubierto;
+  pasos(h).d[k].giro = g | (packHalf2x16(vec2(desliza(h, px, cubierto), 0.)) << 16u);
+  // En el fondo, el rayo del centro puede pasar entre las hebras aunque otras
+  // posturas todavía lo tapen. El signo de la segunda profundidad de espera
+  // avisa de que por aquí barre el pelo. El primero sigue marcando los emisores.
+  if (cubierto) pasos(h).d[k].espera |= CUBIERTO;
+  if (CON_VIVOS && quieto(pasos(h).d[k])) {
+    // Un rayo por píxel solo dice sí o no. Con los de alrededor sale qué parte del reflejo está viva, sin escalones de un píxel a otro.
+    uint quien = pasos(h).d[k].sitio >> 16; float si = 0., n = 0.;
+    for (int i = 0; i < 49; i++) {
+      ivec2 v = px + ivec2(i % 7, i / 7) - 3; if (any(lessThan(v, ivec2(0))) || any(greaterThanEqual(v, ivec2(pc.res)))) continue;
+      Paso p = pasos(h).d[v.y * int(pc.res.x) + v.x]; if (!quieto(p) || (p.sitio >> 16) != quien) continue;
+      n++; if ((p.giro & 0xFF00u) != 0u) si++;
+    }
+    pasos(h).d[k].espera = (pasos(h).d[k].espera & ~DISTANCIA) | uint(si / max(n, 1.) * float(DISTANCIA) + .5);
+  }
+}
+
+bool cerca(uint sitio, float espera) { return abs(profundidad_de(sitio) - espera) <= .05 * espera; }
+
+// El píxel del hueco `h` más cercano a `x` donde se ve el objeto `quien`, o -1. En un contorno puede no ser el que contiene a `x`.
+int busca(uint64_t h, vec2 x, uint quien, float espera) {
+  vec2 q = x - .5, f = fract(q); ivec2 e = ivec2(floor(q)); int cual = -1; float mejor = 0.;
+  for (int t = 0; t < 4; t++) {
+    ivec2 o = ivec2(t & 1, t >> 1), v = e + o; if (any(lessThan(v, ivec2(0))) || any(greaterThanEqual(v, ivec2(pc.res)))) continue;
+    int j = v.y * int(pc.res.x) + v.x; float p = (o.x == 1 ? f.x : 1. - f.x) * (o.y == 1 ? f.y : 1. - f.y); uint s = pasos(h).d[j].sitio;
+    if (p > mejor && mismo(s >> 16, quien) && cerca(s, espera)) { mejor = p; cual = j; }
+  }
+  return cual;
+}
+
+// --- lo negro junto a lo quemado ---
+// En una rendija negra entre dos lamas al sol basta un 1 % de la luz de al lado para que se vea gris, y en luz lineal esa diferencia parece
+// ruido. Por eso aquí se compara el brillo como se ve. Solo cuenta en un píxel oscuro de un contraste fuerte, a dos píxeles o menos de un
+// contorno (hasta ahí llega el filtro de imagen). Sin contorno, el contraste es de la propia luz o es ruido, y se junta igual que siempre.
+// Con el doble de detalle se deja como estaba: el píxel es la mitad de ancho, cuesta tiempo y sube el temblor.
+float ve(vec3 l) { return pow(clamp(dot(l, vec3(.2126, .7152, .0722)) * .05 / pc.piso, 0., 1.), .4167); }
+float g_ve, g_limpio = 0.;   // cómo se ve este píxel; cuánto tiene de limpio
+vec3 g_color;
+float limpio(ivec2 px) {
+  uint64_t yo = pc.hueco[pc.radio]; float a = 1., b = 0.;
+  for (int i = 0; i < 9; i++) {
+    uvec2 v = uvec2(clamp(px + ivec2(i % 3, i / 3) - 1, ivec2(0), ivec2(pc.res) - 1)); uint j = v.y * pc.res.x + v.x;
+    float l = ve(lee_luz(yo, j) * (lee_col(yo, j) + FONDO)); a = min(a, l); b = max(b, l);
+  }
+  float r = smoothstep(.15, .35, b - a) * (1. - smoothstep(.08, .2, (g_ve - a) / max(b - a, 1e-3)));
+  if (pc.modo == 6u || r <= 0.) return r;   // ya se sabe que hay contorno
+  uint mio = pasos(yo).d[uint(px.y) * pc.res.x + uint(px.x)].sitio; float z = profundidad_de(mio);
+  for (int i = 0; i < 25; i++) {
+    uvec2 v = uvec2(clamp(px + ivec2(i % 5, i / 5) - 2, ivec2(0), ivec2(pc.res) - 1)); uint s = pasos(yo).d[v.y * pc.res.x + v.x].sitio; float q = profundidad_de(s);
+    if (!mismo(s >> 16, mio >> 16) || abs(q - z) > .05 * max(q, z)) return r;
+  }
+  return 0.;
+}
+// Cuánto vale aquí la luz `l` de un píxel vecino: 1 si no se ve más clara
+float parecida(vec3 l) {
+  return EXACTO || g_limpio == 0. ? 1. : 1. - g_limpio * smoothstep(.02, .06, ve(l) - g_ve);
+}
+
+// Luz del hueco `h` en el punto `x`, sin mezclar la de lo que quede delante o detrás, ni la que lleva el color dentro con la que no. Devuelve en `w` cuánto se ha podido leer
+// y en `suelto` lo que se desliza el contorno más vivo que toca.
+vec3 en(uint64_t h, vec2 x, uint quien, bool todo, float espera, out float w, out float suelto) {
+  vec2 q = x - .5, f = fract(q); ivec2 e = ivec2(floor(q)); vec4 a = catmull(f.x), b = catmull(f.y);
+  vec3 fino = vec3(0.), basto = vec3(0.), menor = vec3(1e9), mayor = vec3(-1e9); bool todos = true; w = 0.; suelto = 0.;
+  for (int j = 0; j < 4; j++) for (int i = 0; i < 4; i++) {
+    uvec2 v = uvec2(clamp(e + ivec2(i, j) - 1, ivec2(0), ivec2(pc.res) - 1)); uint k = v.y * pc.res.x + v.x;
+    bool centro = i > 0 && i < 3 && j > 0 && j < 3; vec3 m = lee_luz(h, k); vec3 l = todo ? m * (lee_col(h, k) + FONDO) : m; fino += a[i] * b[j] * l;
+    Paso pk = pasos(h).d[k]; uint s = pk.sitio; if (!cerca(s, espera) || (((s >> 16) ^ quien) & BRILLA) != 0u) { todos = false; continue; }
+    suelto = max(suelto, lee_desliza(pk.giro));
+    if (centro) { float vale = parecida(todo ? l : l * g_color); if (vale < 1.) todos = false; float p = vale * (i == 2 ? f.x : 1. - f.x) * (j == 2 ? f.y : 1. - f.y); if (vale <= 0.) continue; basto += p * l; w += p; menor = min(menor, l); mayor = max(mayor, l); }
+  }
+  return todos ? clamp(fino, menor, mayor) : basto / max(w, 1e-6);
+}
+
+// Píxeles por fotograma a los que va el punto
+vec2 ritmo(Paso p) { return .5 * (sigue(p) - viene(p)); }
+// Junto a un corte solo cuenta el lado que pertenece a la toma.
+vec2 avance(Paso p, bool antes, bool despues) {
+  return (antes && despues ? ritmo(p) : antes ? -viene(p) : despues ? sigue(p) : vec2(0.)) * tramo_paso;
+}
+
+// Donde el rayo del centro ve el fondo, busca qué objeto lo tapa en otra postura.
+// Los anillos dan candidatos. Comprobamos la silueta sobre la recta del movimiento
+// y dentro del obturador para no arrastrar lo que queda al lado de la trayectoria.
+vec2 cruza(uint64_t h, ivec2 px, float z, bool antes, bool despues) {
+  float inicio = -float(trozos_paso / 2u) - .5;
+  for (int i = 0; i < (pc.res.x > 2048u ? 56 : 48); i++) {
+    float a = .785398 * float(i % 8), r = float(2 << (i / 8));
+    vec2 o = round(vec2(cos(a), sin(a)) * r); ivec2 v = px + ivec2(o);
+    if (any(lessThan(v, ivec2(0))) || any(greaterThanEqual(v, ivec2(pc.res)))) continue;
+    Paso p = pasos(h).d[v.y * int(pc.res.x) + v.x];
+    if ((p.giro & SE_MUEVE) == 0u || profundidad_de(p.sitio) >= z) continue;
+    vec2 s = avance(p, antes, despues);
+    if (length(s) <= 1.4) continue;
+    float t = clamp(-dot(s, o) / dot(s, s), inicio, inicio + float(trozos_paso));
+    if (length(o + t * s) > 1. + .5 * r) continue;
+    v = px - ivec2(round(t * s));
+    if (any(lessThan(v, ivec2(0))) || any(greaterThanEqual(v, ivec2(pc.res)))) continue;
+    Paso q = pasos(h).d[v.y * int(pc.res.x) + v.x];
+    if ((q.giro & SE_MUEVE) != 0u && (q.sitio >> 16) == (p.sitio >> 16) && profundidad_de(q.sitio) < z) return avance(q, antes, despues);
+  }
+  return vec2(0.);
+}
+float lejos(vec3 a, vec3 b) { vec3 d = abs(a - b); return max(d.x, max(d.y, d.z)) / (max(max(a.x, max(a.y, a.z)), max(b.x, max(b.y, b.z))) + pc.piso); }
+float mediana(float t[MAX], int n) {
+  for (int i = 1; i < n; i++) { float v = t[i]; int j = i; for (; j > 0 && t[j - 1] > v; j--) t[j] = t[j - 1]; t[j] = v; }
+  return .5 * (t[(n - 1) / 2] + t[n / 2]);
+}
+
+// --- lo desenfocado -------------------------------------------------------------------------------------------------------
+// El rayo que mide el movimiento es uno y nítido: en el fondo borroso encuentra briznas que en la imagen no se distinguen, y seguirlas
+// una a una deja rayitas. Allí cada píxel mezcla todo lo que su círculo de desenfoque abarca, así que se mueve con la media de ello.
+// En el borde del pelo se juntan las dos cosas: hebras casi nítidas delante de un fondo muy borroso que se mueve por su cuenta. Manda lo
+// más nítido, que es lo que se vería temblar; lo que se desliza el resto se mide en radios de su propio desenfoque: mover dos píxeles un
+// círculo de treinta no se nota.
+const float BORROSO = 2.5;   // píxeles de radio a partir de los que algo cuenta como desenfocado
+const float CERCA = 3.5;     // hasta aquí se mira más fino, para no pasar por alto las hebras
+struct Mezcla { vec2 antes, despues; float reparto, nitido; bool pelo; };
+float circulo_con(vec2 lente, uint sitio) { return lente.x * abs(lente.y - 1. / max(profundidad_de(sitio), 1e-3)); }
+float circulo(uint sitio) { return circulo_con(vec2(pc.lente, pc.enfoque), sitio); }
+
+// Lo que se mezcla en `x`: cada punto de alrededor cuenta si su círculo llega hasta aquí, y menos cuanto más se reparte. `lente` es la
+// del fotograma del hueco: el enfoque puede cambiar de uno a otro.
+Mezcla mezcla(uint64_t h, vec2 lente, vec2 x) {
+  ivec2 e = ivec2(floor(x)); float R = 0.;
+  for (int i = 0; i < 12; i++) {
+    float g = 2.39996 * float(i); ivec2 v = clamp(e + ivec2(round(sqrt(float(i) / 11.) * 24. * vec2(cos(g), sin(g)))), ivec2(0), ivec2(pc.res) - 1);
+    R = max(R, circulo_con(lente, pasos(h).d[v.y * int(pc.res.x) + v.x].sitio));
+  }
+  R = clamp(R, CERCA, 32.); vec4 suma = vec4(0.), cuadrado = vec4(0.); float peso = 0., tira = 0., nitido = 0.; bool pelo = false;
+  for (int i = 0; i < 48; i++) {
+    bool dentro = i < 14; float g = 2.39996 * float(i), l = dentro ? sqrt((float(i) + .1) / 14.) * CERCA : sqrt(mix(CERCA * CERCA, R * R, (float(i) - 13.5) / 34.));
+    ivec2 v = e + ivec2(round(l * vec2(cos(g), sin(g)))); if (any(lessThan(v, ivec2(0))) || any(greaterThanEqual(v, ivec2(pc.res)))) continue;
+    Paso p = pasos(h).d[v.y * int(pc.res.x) + v.x]; float r = circulo_con(lente, p.sitio); if (length(vec2(v - e)) > r + .5) continue;
+    vec4 m = vec4(viene(p), sigue(p)); if (any(greaterThan(abs(m), vec4(2e4)))) continue;
+    // cada muestra vale por el trozo de imagen que representa, repartido en su círculo
+    float w = (dentro ? CERCA * CERCA / 14. : (R * R - CERCA * CERCA) / 34.) / max(r * r, .3), q = w / max(r * r, 1.);
+    suma += q * m; cuadrado += q * m * m; tira += q; peso += w; if (r < BORROSO) nitido += w; if ((p.sitio >> 16) == PELO) pelo = true;
+  }
+  if (peso <= 0.) return Mezcla(vec2(0.), vec2(0.), 1e3, 1., false);
+  vec4 v = max(cuadrado - suma * suma / tira, 0.); suma /= tira;
+  return Mezcla(suma.xy, suma.zw, sqrt(.5 * (v.x + v.y + v.z + v.w) / peso), nitido / peso, pelo);
+}
+// Color entero (luz por color) del hueco `h` en `x`, sin separar nada
+vec3 entero(uint64_t h, vec2 x) {
+  vec2 q = x - .5, f = fract(q); ivec2 e = ivec2(floor(q)); vec4 a = catmull(f.x), b = catmull(f.y); vec3 c = vec3(0.), menor = vec3(1e9), mayor = vec3(-1e9);
+  for (int j = 0; j < 4; j++) for (int i = 0; i < 4; i++) {
+    uvec2 v = uvec2(clamp(e + ivec2(i, j) - 1, ivec2(0), ivec2(pc.res) - 1)); uint k = v.y * pc.res.x + v.x; vec3 l = lee_luz(h, k) * (lee_col(h, k) + FONDO);
+    c += a[i] * b[j] * l; if (i > 0 && i < 3 && j > 0 && j < 3) { menor = min(menor, l); mayor = max(mayor, l); }
+  }
+  return clamp(c, menor, mayor);
+}
+
+// Como `entero`, sin los píxeles que aquí no pintan nada. `w`: cuánto se ha podido leer
+vec3 entero_limpio(uint64_t h, vec2 x, out float w) {
+  if (g_limpio == 0.) { w = 1.; return entero(h, x); }
+  vec2 q = x - .5, f = fract(q); ivec2 e = ivec2(floor(q)); vec3 c = vec3(0.); w = 0.; bool todos = true;
+  for (int i = 0; i < 4; i++) {
+    ivec2 o = ivec2(i & 1, i >> 1); uvec2 v = uvec2(clamp(e + o, ivec2(0), ivec2(pc.res) - 1)); uint k = v.y * pc.res.x + v.x;
+    vec3 l = lee_luz(h, k) * (lee_col(h, k) + FONDO); float a = parecida(l), p = a * (o.x == 1 ? f.x : 1. - f.x) * (o.y == 1 ? f.y : 1. - f.y);
+    if (a < 1.) todos = false;
+    c += p * l; w += p;
+  }
+  return todos ? entero(h, x) : c / max(w, 1e-6);
+}
+
+// Lo mismo, del píxel más cercano
+vec3 punto(uint64_t h, vec2 x) {
+  uvec2 v = uvec2(clamp(ivec2(floor(x)), ivec2(0), ivec2(pc.res) - 1)); uint k = v.y * pc.res.x + v.x; return lee_luz(h, k) * (lee_col(h, k) + FONDO);
+}
+
+// En la franja del fondo una raya quieta debe seguir siendo igual de estrecha.
+// Si la huella de la interpolación alcanza otra superficie quieta, se conserva el píxel.
+vec3 del_borde(uint64_t h, vec2 x, uint quien, inout bool raya) {
+  vec2 q = x - .5, f = fract(q); ivec2 e = ivec2(floor(q)); vec3 suma = vec3(0.);
+  for (int i = 0; i < 4; i++) {
+    ivec2 o = ivec2(i & 1, i >> 1), v = clamp(e + o, ivec2(0), ivec2(pc.res) - 1);
+    uint k = v.y * int(pc.res.x) + v.x; Paso p = pasos(h).d[k];
+    vec2 w = mix(1. - f, f, vec2(o));
+    // Las hojas desenfocadas del fondo no forman rayas nítidas entre las hebras.
+    if ((p.sitio >> 16) != quien && (p.giro & SE_MUEVE) == 0u && w.x * w.y > .05
+        && (fases_paso == 1u || circulo(p.sitio) < BORROSO)) raya = true;
+    suma += w.x * w.y * lee_luz(h, k) * (lee_col(h, k) + FONDO);
+  }
+  return suma;
+}
+
+// Media de la luz sin limpiar alrededor de un píxel y cuánto se puede equivocar esa media
+const int CAJA = 3;
+// Si hay una fuente en el píxel o en sus ocho vecinos, se conserva la luz propia.
+// En el borde de la fuente, dividir por el color de un fotograma y multiplicar por el de otro puede amplificarla.
+bool caja(uint64_t h, ivec2 px, out vec3 media, out vec3 duda) {
+  vec3 s = vec3(0.), c = vec3(0.); const float n = float((2 * CAJA + 1) * (2 * CAJA + 1));
+  for (int y = -CAJA; y <= CAJA; y++) for (int x = -CAJA; x <= CAJA; x++) {
+    ivec2 v = clamp(px + ivec2(x, y), ivec2(0), ivec2(pc.res) - 1);
+    uint k = uint(v.y) * pc.res.x + uint(v.x);
+    if (abs(x) <= 1 && abs(y) <= 1 && (pasos(h).d[k].espera & EMISOR) != 0u) return false;
+    vec3 l = des(Palabras(cruda(h)).d[k]); s += l; c += l * l;
+  }
+  media = s / n; duda = max(c / n - media * media, 0.) / n;
+  return true;
+}
+// En un contorno, el píxel más cercano del fotograma vecino cae hasta medio píxel más allá y lleva otra parte de lo que hay al lado.
+// Devuelve cuánto se vería aquí esa mezcla, de 0 a 1. Lo que no destaca del ruido de alrededor no cuenta: descartar por un punto de ruido lo dejaría sin promediar.
+float ajeno(uint64_t h, ivec2 px, uint quien, float z) {
+  uint cerca = Palabras(normal(h)).d[uint(px.y) * pc.res.x + uint(px.x)] >> 30u; if (cerca == 0u) return 0.;
+  float mancha = cerca == 2u ? .5 : .15;   // la mitad de lo de al lado pegado al contorno; menos en el segundo píxel, adonde aún llega el filtro de imagen
+  vec3 a = vec3(0.), b = vec3(0.);   // de cada lado: cuántos, su luz y su cuadrado
+  for (int i = 0; i < 25; i++) {
+    ivec2 o = ivec2(i % 5, i / 5) - 2, v = px + o; float peso = max(abs(o.x), abs(o.y)) < 2 ? 1. : .25; if (any(lessThan(v, ivec2(0))) || any(greaterThanEqual(v, ivec2(pc.res)))) continue;
+    uint j = uint(v.y) * pc.res.x + uint(v.x), s = pasos(h).d[j].sitio; float q = profundidad_de(s);
+    float l = dot(des(Palabras(cruda(h)).d[j]) * (des(Palabras(propio(h)).d[j]) + FONDO), vec3(.2126, .7152, .0722)); vec3 u = peso * vec3(1., l, l * l);
+    if (mismo(s >> 16, quien) && abs(q - z) <= .05 * max(q, z)) a += u; else b += u;
+  }
+  float mia = a.y / a.x, otra = b.y / b.x, ruido = max(a.z - a.x * mia * mia + b.z - b.x * otra * otra, 0.) / (a.x + b.x) * (1. / a.x + 1. / b.x);
+  return smoothstep(4., 16., (mia - otra) * (mia - otra) / max(ruido, 1e-9)) * smoothstep(.03, .1, abs(ve(vec3(mix(mia, otra, mancha))) - ve(vec3(mia))));
+}
+// Adónde va, de media, la imagen que se mueve en el reflejo de alrededor
+vec2 rumbo(uint64_t h, ivec2 px, uint quien, int lado) {
+  vec2 suma = vec2(0.); float n = 0.;
+  for (int i = 0; i < 25; i++) {
+    ivec2 v = px + ivec2(i % 5, i / 5) - 2; if (any(lessThan(v, ivec2(0))) || any(greaterThanEqual(v, ivec2(pc.res)))) continue;
+    Paso p = pasos(h).d[v.y * int(pc.res.x) + v.x]; if (!quieto(p) || (p.giro & 0xFF00u) == 0u || (p.sitio >> 16) != quien) continue;
+    suma += unpackHalf2x16(lado == 0 ? p.antes : p.despues); n++;
+  }
+  return n > 0. ? suma / n : vec2(0.);
+}
+// Lo que se ha movido la imagen reflejada en `i` fotogramas: la de aquí o, si aquí no hay ninguna viva, la que hay en el vecino
+vec2 traslado(uint64_t yo, ivec2 px, Paso pyo, Paso vecino, int lado, int i) {
+  if (vivo(pyo) > 0.) return float(i) * rumbo(yo, px, pyo.sitio >> 16, lado);
+  return quieto(vecino) && (vecino.giro & 0xFF00u) != 0u ? float(i) * unpackHalf2x16(vecino.antes) : vec2(0.);
+}
+// La luz sin limpiar del mismo punto en los fotogramas de al lado. Un vecino vale si su media de alrededor no se aparta de la de aquí
+// más de lo que explica el ruido de las dos.
+vec3 junta_cruda(ivec2 px, uint k) {
+  uint64_t yo = pc.hueco[pc.radio]; Paso pyo = pasos(yo).d[k]; float d0 = lee_desliza(pyo.giro); vec2 v0 = ritmo(pyo); uint quien = pyo.sitio >> 16;
+  vec3 suma = des(Palabras(cruda(yo)).d[k]), m0, q0; float peso = 1.;
+  // Una hebra nunca cae en el mismo píxel que en el vecino, y junto al pelo el fondo también lleva hebras mezcladas: hasta donde las
+  // lleva el movimiento, que el rayo de seguir puntos no ve
+  if (HAY_PELO) for (int i = 0; i < 289; i++) { ivec2 v = px + ivec2(i % 17, i / 17) - 8; if (all(greaterThanEqual(v, ivec2(0))) && all(lessThan(v, ivec2(pc.res))) && (pasos(yo).d[v.y * int(pc.res.x) + v.x].sitio >> 16) == PELO) return suma; }
+  if (!caja(yo, px, m0, q0)) return suma;
+  float propia = EXACTO ? 1. : 1. - ajeno(yo, px, quien, profundidad_de(pyo.sitio)); if (propia <= 0.) return suma;
+  for (int lado = 0; lado < 2; lado++) {
+    vec2 x = vec2(px) + .5; uint kk = k; uint64_t h = yo; float giro = 0.;
+    for (int i = 1; i <= pc.radio; i++) {
+      Paso p = pasos(h).d[kk]; x += (lado == 0 ? viene(p) : sigue(p)); float espera = hondos(p)[lado]; giro += lee_giro(p, lado);
+      h = pc.hueco[pc.radio + (lado == 0 ? -i : i)];
+      if (h == 0ul || any(lessThan(x, vec2(0.))) || any(greaterThanEqual(x, vec2(pc.res)))) break;
+      int j = busca(h, x, quien, espera); if (j < 0) break;
+      kk = uint(j); Paso q = pasos(h).d[kk];
+      float v = propia * (1. - smoothstep(.12, .35, giro)) * (1. - smoothstep(1.5, 5., length(ritmo(q) - v0))) * (1. - smoothstep(.15, .6, float(i) * max(lee_desliza(q.giro), d0)));
+      // Un reflejo flojo que se mueve queda por debajo del ruido y la prueba de abajo no lo ve. Si va deprisa no se junta antes de limpiar
+      float parte = max(vivo(pyo), vivo(q));
+      if (parte > 0.) v *= 1. - smoothstep(0., .05, parte) * smoothstep(.006, .016, length(traslado(yo, px, pyo, q, lado, i)) / float(pc.res.y));
+      if (v <= 0.) continue;
+      vec3 m1, q1;
+      if (!caja(h, ivec2(j % int(pc.res.x), j / int(pc.res.x)), m1, q1)) continue;
+      vec3 d = m0 - m1, t = d * d / (1.8 * (q0 + q1) + .01 * max(m0, m1) * max(m0, m1) + 1e-6);
+      v *= 1. - smoothstep(.7, 1.6, max(t.x, max(t.y, t.z)));
+      suma += v * des(Palabras(cruda(h)).d[kk]); peso += v;
+    }
+  }
+  return suma / peso;
+}
+
+// --- los reflejos vivos ---
+// Con muchas muestras apenas queda ruido, y lo que se cuele de otro reflejo es lo que más se ve: el margen es la mitad
+const float MARGEN = EXACTO ? .5 : 1.;
+// Cuánto se parece lo de alrededor de `v`, en el hueco `h`, a lo de alrededor de este píxel
+float distinto(uint64_t yo, ivec2 px, uint64_t h, ivec2 v) {
+  float d = 0.;
+  for (int i = 0; i < 9; i++) {
+    ivec2 o = 2 * (ivec2(i % 3, i / 3) - 1); uvec2 a = uvec2(clamp(px + o, ivec2(0), ivec2(pc.res) - 1)), b = uvec2(clamp(v + o, ivec2(0), ivec2(pc.res) - 1));
+    d += lejos(lee_luz(yo, a.y * pc.res.x + a.x), lee_luz(h, b.y * pc.res.x + b.x));
+  }
+  return d / 9.;
+}
+
+// --- los bordes -----------------------------------------------------------------------------------------------------------
+// En un borde el píxel mezcla dos cosas que no se mueven igual, y seguir la que ve el rayo del centro solo vale para una. Cuánto entra de
+// cada una lo decide la silueta de la de delante: se sigue a esa, y el vecino se lee a la misma distancia de ella.
+// Devuelve el píxel de delante en el 3x3, y en `detras` uno de lo que asoma al otro lado. `hay` es falso si ahí no se ve ningún borde: si algo
+// rápido barre más ancho, no hay a quién seguir.
+ivec2 delante(uint64_t h, ivec2 px, out ivec2 detras, out bool hay) {
+  float z = profundidad_de(pasos(h).d[px.y * int(pc.res.x) + px.x].sitio), mejor = z * .95, peor = z * 1.05; ivec2 cual = px, lejano = px; hay = false;
+  for (int i = 0; i < 9; i++) {
+    ivec2 v = px + ivec2(i % 3, i / 3) - 1; if (any(lessThan(v, ivec2(0))) || any(greaterThanEqual(v, ivec2(pc.res)))) continue;
+    float q = profundidad_de(pasos(h).d[v.y * int(pc.res.x) + v.x].sitio);
+    if (q < mejor) { mejor = q; cual = v; }
+    if (q > peor) { peor = q; lejano = v; }
+    if (abs(q - z) > .05 * max(q, z)) hay = true;
+  }
+  detras = lejano != px ? lejano : 2 * px - cual;
+  return cual;
+}
+
+float hondo(uint64_t h, ivec2 v) { v = clamp(v, ivec2(0), ivec2(pc.res) - 1); return profundidad_de(pasos(h).d[v.y * int(pc.res.x) + v.x].sitio); }
+
+// Un hilo de un píxel tiene fondo a los dos lados. Leerlo entre píxeles lo ablanda siempre, y ahí no compensa juntar
+bool hilo(uint64_t h, ivec2 g) {
+  float z = 1.05 * hondo(h, g);
+  for (int i = 0; i < 4; i++) {
+    ivec2 d = i < 2 ? ivec2(1 - i, i) : ivec2(1, 2 * i - 5); if (hondo(h, g + d) > z && hondo(h, g - d) > z) return true;
+  }
+  return false;
+}
+
+void main() {
+  uvec2 px = gl_GlobalInvocationID.xy; if (any(greaterThanEqual(px, pc.res))) return;
+  // Los píxeles que se trazaron juntos conservan el paso original
+  // al medir las sombras y al completar el desenfoque de movimiento.
+  bool fuera = pc.fases > 1u && !en_zona_paso(pc.mapa, px, pc.res);
+  fases_paso = fuera ? 1u : pc.fases;
+  tramo_paso = fuera ? pc.tramo * float(pc.fases) : pc.tramo;
+  trozos_paso = fuera ? pc.trozos / pc.fases : pc.trozos;
+  uint k = px.y * pc.res.x + px.x; uint64_t plano = 12ul * N(); Vec3s A = Vec3s(pc.planos + plano), D = Vec3s(pc.planos + 3ul * plano);
+  if (pc.modo == 0u) {
+    uint64_t h = pc.hueco[0]; vec3 a = ((pasos(h).d[k].sitio >> 16) & BRILLA) != 0u ? vec3(1.) : clamp(A.d[k], 0., 4.);
+    uint ca = emp(a); Palabras(color(h)).d[k] = ca; Palabras(luz(h)).d[k] = emp(D.d[k] / (des(ca) + FONDO));   // se divide por el color ya redondeado: al multiplicar después, su error se va
+    guarda_desliza(h, k, ivec2(px)); guarda_lente(h, k);
+    return;
+  }
+  if (pc.modo == 2u) {
+    uint64_t h = pc.hueco[0]; uint ca = emp(A.d[k]); Palabras(propio(h)).d[k] = ca; Palabras(cruda(h)).d[k] = emp(Vec3s(pc.planos).d[k] / (des(ca) + FONDO));
+    return;
+  }
+  if (pc.modo == 5u) {
+    uint64_t h = pc.hueco[0]; Palabras(color(h)).d[k] = emp(clamp(A.d[k], 0., 4.)); guarda_desliza(h, k, ivec2(px)); guarda_lente(h, k);
+    Palabras(normal(h)).d[k] = emp_n(Vec3s(pc.planos + 2ul * plano).d[k]) | (g_contorno << 30u);   // los dos bits que le sobran a la normal
+    return;
+  }
+  if (pc.modo == 3u) {
+    uint64_t h = pc.hueco[pc.radio]; Vec3s(pc.planos).d[k] = junta_cruda(ivec2(px), k) * (des(Palabras(propio(h)).d[k]) + FONDO); A.d[k] = color_de(h, k); Vec3s(pc.planos + 2ul * plano).d[k] = des_n(Palabras(normal(h)).d[k]);
+    return;
+  }
+  if (pc.modo == 4u) {
+    uint64_t h = pc.hueco[0]; Palabras(luz(h)).d[k] = emp(D.d[k] / (lee_col(h, k) + FONDO));
+    return;
+  }
+  uint64_t yo = pc.hueco[pc.radio]; Paso pyo = pasos(yo).d[k]; vec3 m0 = lee_luz(yo, k); float d0 = lee_desliza(pyo.giro); vec3 c0 = lee_col(yo, k) + FONDO;
+  // La primera muestra es el propio píxel
+  vec3 tono[MAX]; float vale[MAX]; int n = 1; tono[0] = m0; vale[0] = 1.;
+  uint quien = pyo.sitio >> 16; vec2 v0 = ritmo(pyo);
+  if (!EXACTO && !CON_PELO && !DOBLE && (pc.modo != 6u || Palabras(normal(yo)).d[k] >> 30u != 0u)) { g_color = c0; g_ve = ve(m0 * c0); g_limpio = limpio(ivec2(px)); }
+  // El punto de la malla no siempre arrastra su reflejo. El desplazamiento
+  // contempla tanto el movimiento de cámara como el del objeto. El giro,
+  // en radianes, también cuenta si gira sin salir del píxel.
+  float movil = 0.;
+  if ((pyo.sitio & REFLEJO) != 0u) {
+    float giro = max(lee_giro(pyo, 0), lee_giro(pyo, 1));
+    float viaje = max(length(viene(pyo)), length(sigue(pyo)));
+    movil = smoothstep(.015, .18, max(viaje, 64. * giro));
+  }
+  Mezcla aqui; bool pelo = false, borroso = false;
+  if (CON_PELO) { aqui = mezcla(yo, vec2(pc.lente, pc.enfoque), vec2(px) + .5); pelo = quien == PELO; borroso = aqui.nitido < .1 || (aqui.pelo && d0 > 0.); }   // el color de una hebra más fina que un píxel tiene tanto ruido como su luz: se juntan los dos
+  // Aquí la luz no se puede separar del color: cada fotograma los mezcla a su manera, y junto a una lámpara saldría luz de donde no la hay
+  bool borde = false; ivec2 guia = ivec2(px), detras = guia; vec3 menor = vec3(1e9), mayor = vec3(-1e9); float brillo[9], suelta = 1.;
+  if (!EXACTO && !borroso && !pelo && d0 > 0. && d0 < 4.) guia = delante(yo, guia, detras, borde);
+  if (borde && !DOBLE && hilo(yo, guia) && circulo(pasos(yo).d[uint(guia.y) * pc.res.x + uint(guia.x)].sitio) < 1.) borde = false;
+  if (borroso || pelo || borde) { tono[0] = m0 * c0; c0 = vec3(1.); }
+  if (borde) for (int i = 0; i < 9; i++) {
+    uvec2 v = uvec2(clamp(ivec2(px) + ivec2(i % 3, i / 3) - 1, ivec2(0), ivec2(pc.res) - 1)); uint j = v.y * pc.res.x + v.x;
+    vec3 l = lee_luz(yo, j) * (lee_col(yo, j) + FONDO); menor = min(menor, l); mayor = max(mayor, l); brillo[i] = dot(l, vec3(.2126, .7152, .0722));
+  }
+  // Un borde limpio sigue igual en alguna dirección: ahí interpolar a los vecinos solo lo ablandaría. Un punto de ruido no sigue en ninguna
+  if (borde && !DOBLE) {
+    float raro = 1e9; for (int i = 0; i < 4; i++) raro = min(raro, abs(brillo[4] - .5 * (brillo[i] + brillo[8 - i])));
+    suelta = smoothstep(.01, .06, raro / (brillo[4] + pc.piso));
+  }
+  bool corte_por_pelo = false;
+  // En lo quieto que refleja: qué parte de su reflejo se mueve aquí, y hacia dónde
+  bool espejo = CON_VIVOS && quieto(pyo); float vivo0 = vivo(pyo);
+  vec3 visto[2 * MAX_RADIO]; float cuanto[2 * MAX_RADIO]; bool filo = d0 > 0. && !borroso;
+  for (int i = 0; i < 2 * MAX_RADIO; i++) cuanto[i] = 0.;
+  for (int lado = 0; lado < 2; lado++) {
+    vec2 x = vec2(px) + .5; uint kk = k; uint64_t h = yo; float giro = 0.;
+    Mezcla z = aqui;
+    for (int i = 1; borroso && i <= pc.radio; i++) {
+      x += lado == 0 ? z.antes : z.despues; h = pc.hueco[pc.radio + (lado == 0 ? -i : i)];
+      if (h == 0ul || any(lessThan(x, vec2(0.))) || any(greaterThanEqual(x, vec2(pc.res)))) break;
+      z = mezcla(h, lente_de(h), x);
+      if (z.nitido >= .1 && z.nitido > aqui.nitido + .4) {   // ahí se ha puesto delante algo enfocado
+        corte_por_pelo = corte_por_pelo || (!aqui.pelo && z.pelo);
+        break;
+      }
+      // Si acabamos de descubrir fondo, ni el color del pelo ni la franja
+      // que arrastra al moverse sirven para limpiar ese mismo punto.
+      if (!aqui.pelo && (z.pelo || (pasos(h).d[uint(x.y) * pc.res.x + uint(x.x)].espera & CUBIERTO) != 0u)) {
+        corte_por_pelo = true;
+        break;
+      }
+      vec3 l = entero(h, x); float v = 1. - smoothstep(.2, .6, lejos(l, tono[0]));
+      v *= 1. - smoothstep(.04, .15, float(i) * max(z.reparto, aqui.reparto));   // cada cosa va por su lado
+      visto[lado * MAX_RADIO + i - 1] = l; cuanto[lado * MAX_RADIO + i - 1] = v;
+    }
+    if (borde) {
+      kk = uint(guia.y) * pc.res.x + uint(guia.x); x = vec2(guia) + .5; Paso pg = pasos(yo).d[kk]; vec2 vg = ritmo(pg), resto = vec2(ivec2(px) - guia);
+      float ancho = smoothstep(.5, 2., circulo(pg.sitio)); vec2 asoma = !DOBLE && ancho < .5 ? vec2(detras - guia) : 2. * resto; vec3 fondo = punto(yo, vec2(guia) + .5 + asoma);
+      for (int i = 1; i <= pc.radio; i++) {
+        Paso p = pasos(h).d[kk]; x += (lado == 0 ? viene(p) : sigue(p)); float espera = hondos(p)[lado]; giro += lee_giro(p, lado);
+        h = pc.hueco[pc.radio + (lado == 0 ? -i : i)];
+        if (h == 0ul || any(lessThan(min(x, x + resto), vec2(0.))) || any(greaterThanEqual(max(x, x + resto), vec2(pc.res)))) break;
+        int j = busca(h, x, pg.sitio >> 16, espera); if (j < 0) break;
+        kk = uint(j); float w; vec3 l = entero_limpio(h, x + resto, w); if (w < .2) continue;
+        // Vale si cabe en lo que ya varía aquí alrededor. Un borde desenfocado mezcla más cosas que esas dos: ahí tiene que parecerse a lo
+        // propio, y más cuanto más se desliza
+        vec3 d = abs(l - tono[0]) / (mayor - menor + .02 * (mayor + menor) + pc.piso);
+        float v = 1. - mix(smoothstep(.05, .25, lejos(l, clamp(l, menor, mayor))), smoothstep(.3, .7, (1. + float(i) * d0) * max(d.x, max(d.y, d.z))), ancho);
+        v *= mix(suelta, 1., ancho) * (1. - smoothstep(1., 4., float(i) * d0));
+        // El borde lleva parte de lo que asoma detrás. Si ahí ya hay otra cosa, arrastrarlo dejaría un rastro
+        vec3 f = abs(punto(h, x + asoma) - fondo) / (mayor - menor + .02 * (mayor + menor) + pc.piso);
+        if (asoma != vec2(0.)) v *= 1. - smoothstep(DOBLE ? .1 : .07, DOBLE ? .3 : .22, max(f.x, max(f.y, f.z)));
+        v *= (1. - smoothstep(.12, .35, giro)) * (1. - smoothstep(1.5, 5., length(ritmo(pasos(h).d[kk]) - vg)));
+        if (v > 0.) v *= parecida(l);
+        visto[lado * MAX_RADIO + i - 1] = l; cuanto[lado * MAX_RADIO + i - 1] = v;
+      }
+    }
+    for (int i = 1; !borroso && !borde && i <= pc.radio; i++) {
+      // Cuando el brillo se mueve, las posturas lejanas dejan de servir.
+      if (i > 1 && movil >= 1.) break;
+      Paso p = pasos(h).d[kk]; x += (lado == 0 ? viene(p) : sigue(p)); float espera = hondos(p)[lado]; giro += lee_giro(p, lado);
+      h = pc.hueco[pc.radio + (lado == 0 ? -i : i)];
+      if (h == 0ul || any(lessThan(x, vec2(0.))) || any(greaterThanEqual(x, vec2(pc.res)))) break;
+      int j = busca(h, x, quien, espera); if (j < 0) break;   // ahí se ve otra cosa
+      kk = uint(j); float w, suelto; vec3 l = en(h, x, quien, pelo, espera, w, suelto); if (w < .2) continue;
+      // Si la luz ha cambiado de verdad (un brillo que se mueve, una llama que se enciende) no se mezcla
+      float v = 1. - smoothstep(.2, .6, lejos(l, tono[0]));
+      v *= 1. - smoothstep(.15, .6, float(i) * max(suelto, d0));
+      if (i > 1) v *= 1. - movil;
+      if (v > 0.) v *= parecida(pelo ? l : l * g_color);
+      v *= 1. - smoothstep(.12, .35, giro);   // al girar le da la luz de otra manera: un párpado que se cierra
+      v *= 1. - smoothstep(1.5, 5., length(ritmo(pasos(h).d[kk]) - v0));   // si acelera, un fotograma está más borroso que el otro
+      Paso pj = pasos(h).d[kk];
+      if (espejo || quieto(pj)) {
+        // La superficie no se mueve, y lo que refleja sí. Un vecino vale si su luz es casi la misma, o si en él se encuentra la imagen
+        // reflejada donde le toca. El margen se estrecha poco a poco con la parte del reflejo que está viva, para que no se vea dónde empieza.
+        float parte = max(vivo0, vivo(pj)), q = smoothstep(0., .05 * MARGEN, parte);
+        if (q > 0.) {
+          vec2 va = traslado(yo, ivec2(px), pyo, pj, lado, i);
+          float trecho = length(va) / float(pc.res.y);   // lo que va deprisa cambia de sitio entero: los fotogramas lejanos dejan de servir
+          v *= 1. - q * (1. - (1. - smoothstep(.02, .06, lejos(l, tono[0]) / MARGEN)) * (1. - smoothstep(.025, .1, trecho)));
+          vec2 y = x + va;
+          if (vivo0 > 0. && all(greaterThanEqual(y, vec2(0.))) && all(lessThan(y, vec2(pc.res)))) {
+            ivec2 alli = ivec2(y); Paso pa = pasos(h).d[alli.y * int(pc.res.x) + alli.x]; float wa = 0., sa;
+            if (quieto(pa) && (pa.sitio >> 16) == quien) {
+              vec3 la = en(h, y, quien, pelo, profundidad_de(pa.sitio), wa, sa);
+              if (wa >= .2) {
+                float gana = smoothstep(-.02, .02, distinto(yo, ivec2(px), h, ivec2(px)) - distinto(yo, ivec2(px), h, alli)) * smoothstep(0., .04, vivo0);
+                float va_ = (1. - smoothstep(.04, .12, lejos(la, tono[0]) / MARGEN)) * (1. - smoothstep(.05, .15, trecho)) * (1. - smoothstep(.15, .6, float(i) * max(sa, d0)));
+                l = mix(l, la, gana); v = mix(v, va_, gana);
+              }
+            }
+          }
+        }
+      }
+      visto[lado * MAX_RADIO + i - 1] = l; cuanto[lado * MAX_RADIO + i - 1] = v; filo = filo || suelto > 0.;
+    }
+  }
+  // Junto a un contorno, el punto suele quedar tapado hacia un lado del tiempo y despejado hacia el otro. Con uno solo, el
+  // borde borroso se endurece; con los dos, lo que uno aclara lo oscurece el otro.
+  for (int j = 0; j < 2 * MAX_RADIO; j++) {
+    float v = filo ? min(cuanto[j], cuanto[(j + MAX_RADIO) % (2 * MAX_RADIO)]) : cuanto[j];
+    if (v > 0.) { tono[n] = visto[j]; vale[n++] = v; }
+  }
+  // Al cortar por el pelo pueden quedar el fondo de ahora y solo dos vecinos.
+  // La mediana de dos distancias promedia el salto que queremos detectar.
+  // El par más parecido da la escala del ruido. Si los dos vecinos coinciden
+  // entre sí y el que se aparta es el actual, conservamos el destello de ahora.
+  if (CON_PELO && corte_por_pelo && n == 3) {
+    float a = lejos(tono[0], tono[1]), b = lejos(tono[0], tono[2]);
+    float tope = max(0.008, 3.0 * min(min(a, b), lejos(tono[1], tono[2])));
+    vale[1] *= 1. - smoothstep(tope, 2. * tope, a);
+    vale[2] *= 1. - smoothstep(tope, 2. * tope, b);
+  }
+  // Lo que se sale de lo que varían las demás no es ruido: es algo que pasó por ahí. Si la que se sale es la propia, se queda sola.
+  if (n > 3) {
+    float d[MAX];
+    for (int i = 0; i < n; i++) { float t[MAX]; int m = 0; for (int j = 0; j < n; j++) if (j != i) t[m++] = lejos(tono[i], tono[j]); d[i] = mediana(t, m); }
+    float t[MAX] = d; float tope = max(3. * mediana(t, n), .008), solo = 1. - smoothstep(tope, 2. * tope, d[0]);
+    for (int i = 1; i < n; i++) vale[i] *= solo * (1. - smoothstep(tope, 2. * tope, d[i]));
+  }
+  vec3 suma = vec3(0.); float peso = 0.; for (int i = 0; i < n; i++) { suma += vale[i] * tono[i]; peso += vale[i]; }
+  vec3 este = suma / peso * c0;
+  // El entorno solo fija el peso temporal. Proyectamos el cambio local
+  // sobre la corrección que proponen los vecinos y conservamos la parte
+  // que acerca el píxel al entorno. El piso evita rechazar cambios de ruido.
+  if (movil > 0. && n > 1 && !borroso) {
+    vec3 central = m0 * c0, dif = este - central;
+    float t = lejos(central, este) / .03;
+    float acepta = 1. / (1. + t * t);
+    vec3 entorno = vec3(0.);
+    for (int i = 0; i < 4; i++) {
+      ivec2 o = i < 2 ? ivec2(2 * i - 1, 0) : ivec2(0, 2 * i - 5);
+      uvec2 v = uvec2(clamp(ivec2(px) + o, ivec2(0), ivec2(pc.res) - 1)); uint j = v.y * pc.res.x + v.x;
+      entorno += (pasos(yo).d[j].sitio >> 16) == quien ? lee_luz(yo, j) * (lee_col(yo, j) + FONDO) : central;
+    }
+    float piso = .01 * pc.piso, ruido = max(piso * piso, 1e-16);
+    acepta *= clamp((ruido + dot(dif, .25 * entorno - central)) / (ruido + dot(dif, dif)), 0., 1.);
+    este = mix(este, central, movil * (1. - acepta));
+  }
+  // Si el objeto avanza varios píxeles entre dos posturas, su silueta se repite a ese paso.
+  // En cada postura falta integrar solo su tramo de obturador. En los bordes, donde se
+  // rechazan los dos vecinos, la luz y el color del propio fotograma siguen disponibles.
+  bool propio = (pyo.giro & SE_MUEVE) != 0u;
+  if ((propio || (d0 * tramo_paso > .35 && quien != PELO)) && tramo_paso > 0.) {
+    bool antes = pc.radio > 0 && pc.hueco[pc.radio - 1] != 0ul;
+    bool despues = pc.radio > 0 && pc.hueco[pc.radio + 1] != 0ul;
+    vec2 tramo = propio ? avance(pyo, antes, despues) : cruza(yo, ivec2(px), profundidad_de(pyo.sitio), antes, despues);
+    float largo = length(tramo);
+    if (largo > 1.4) {
+      // Aun entrelazadas, las hebras más rápidas recorren más de catorce píxeles.
+      // Mantenemos los puntos a menos de dos píxeles y el mismo coste en lo quieto.
+      int muestras = fases_paso > 1u ? int(clamp(ceil(largo / 1.75), 8., 32.)) : 8;
+      tramo *= min(1., (fases_paso > 1u ? 56. : 14.) / largo);
+      vec3 media = vec3(0.); bool raya = false;
+      for (int j = 0; j < muestras; j++) {
+        vec2 x = vec2(px) + .5 + tramo * ((float(j) + .5) / float(muestras) - .5);
+        media += propio ? entero(yo, x) : del_borde(yo, x, quien, raya);
+      }
+      if (!raya) este = mix(este, media / float(muestras), smoothstep(1.4, 3.5, largo));
+    }
+  }
+  D.d[k] = este;
+}

@@ -96,6 +96,13 @@ def upstream(take=(), keep=()):
             shutil.copytree(HOME, ours, ignore=shutil.ignore_patterns('.git', 'scenes', 'exports', 'preview', '*.exe', '*.zip', '.blood'))
             there = ours / u['into']
             fails, whats = {}, (u['into'], 'viewer')
+            if u.get('patch'):
+                # Ours with our changes: whether those still fit. Then it is taken by hand, built with `--retina` and compared.
+                r = subprocess.run(['git', 'apply', '--3way', '--check', str(HOME / u['patch'])], cwd=t / 'new', capture_output=True, text=True)
+                print('  our changes still fit: take it by hand' if r.returncode == 0 else '  OUR CHANGES NO LONGER FIT:\n    ' + '\n    '.join(r.stderr.splitlines()[:8]))
+                if name in keep: print('  kept as it is, as asked')
+                else: clear = False
+                continue
             if u.get('lifted'):
                 # Only what we call is taken out of it, by the compiler's own account, and its tests stay behind.
                 good, out = lift_bloodshot.lift(t / 'new', there, root=ours, what=tag, quiet=True); whats = ('viewer',)
@@ -201,6 +208,53 @@ def pack_tools():
     print(f'{len(files)} files, {len(all_) / 1e6:.0f} MB, packed {to.stat().st_size / 1e6:.0f} MB')
 
 
+def retina_file():
+    v = one('viewer/update.blood', r'RETINA: str = "(\d+)"')
+    return v, HOME / 'preview' / f'retina-{v}.bin', one('viewer/toolbox.blood', r'RETINA_SHA: str = "(\w*)"')
+
+
+def pack_retina():
+    """Builds `vendor/retina` with the Blood it is written for, and puts it in one file with the denoiser and all licences."""
+    tools = pathlib.Path(os.environ.get('RETINA_TOOLS', r'E:\Acquired\retina\.tools'))  # blood 0.0.23, oidn 2.5.1, vksdk, as its entorno.ps1 wants them
+    v, to, _ = retina_file()
+    at = HOME / 'preview' / 'retina'
+    if (at / '.tools').exists(): (at / '.tools').rmdir()  # A link: what it leads to stays.
+    shutil.rmtree(at, ignore_errors=True)
+    shutil.copytree(HOME / 'vendor' / 'retina', at)
+    run('cmd', '/c', 'mklink', '/J', at / '.tools', tools)
+    run('powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', at / 'shaders.ps1', cwd=at)
+    run(tools / 'blood' / 'bin' / 'blood.exe', 'build', 'bloodblender.main', '-o', 'retina.exe', cwd=at)
+    files = {'retina.exe': at / 'retina.exe', **{f'shaders/{p.name}': p for p in (at / 'shaders').glob('*.spv')}}
+    for name in ('OpenImageDenoise.dll', 'OpenImageDenoise_core.dll', 'OpenImageDenoise_device_cuda.dll', 'tbb12.dll'): files[name] = tools / 'oidn' / 'bin' / name
+    for p in (at / 'LICENSE', at / 'THIRD_PARTY.md', at / 'CHANGES.md', *(at / 'LICENSES').iterdir()): files[f'licences/retina-{p.name}'] = p
+    for p in (tools / 'oidn' / 'doc').glob('*.txt'): files[f'licences/oidn-{p.name}'] = p
+    (at / '.tools').rmdir()
+    data = {n: p.read_bytes() for n, p in sorted(files.items())}
+    for name in {os.environ['USERNAME'], pathlib.Path.home().name}:
+        for n, d in data.items():
+            if name.lower().encode() in d.lower(): sys.exit(f'{n} has the name of this computer\'s user in it')
+    all_ = b''.join(len(n.encode()).to_bytes(4, 'little') + n.encode() + len(d).to_bytes(4, 'little') + d for n, d in data.items())
+    C = zstd.CompressionParameter
+    to.write_bytes(zstd.compress(all_, options={C.compression_level: 17, C.window_log: 27, C.nb_workers: 8, C.content_size_flag: 1}))
+    p = HOME / 'viewer' / 'toolbox.blood'
+    p.write_text(re.sub(r'RETINA_SHA: str = "\w*"', f'RETINA_SHA: str = "{sha(to.read_bytes())}"', p.read_text(encoding='utf-8')), encoding='utf-8', newline='\n')
+    print(f'{len(files)} files, {len(all_) / 1e6:.0f} MB, packed {to.stat().st_size / 1e6:.0f} MB')
+
+
+def ship(tag, file, want, title, notes, how):
+    """Puts a file on GitHub, if it is not there, and makes sure that it is the one the program wants."""
+    if not file.exists() or sha(file.read_bytes()) != want: sys.exit(f'{file.name} is not the one the program asks for: run {how}, commit, and start again')
+    if tag not in [r['tagName'] for r in json.loads(run('gh', 'release', 'list', '-R', REPO, '--limit', '100', '--json', 'tagName'))]:
+        print(run('gh', 'release', 'create', tag, file, '-R', REPO, '--prerelease', '--latest=false', '--title', title, '--notes', notes))
+    up = {a['name']: a['digest'] for a in json.loads(run('gh', 'release', 'view', tag, '-R', REPO, '--json', 'assets'))['assets']}
+    if up.get(file.name) != 'sha256:' + want: sys.exit(f'{file.name} on GitHub is not the one the program asks for')
+
+
+def ship_retina():
+    v, file, want = retina_file()
+    ship(f'retina-{v}', file, want, f'Retina for BloodBlender, build {v}', 'Retina by BenGFly (MIT) with the changes in vendor/retina/bloodblender.patch, and Intel Open Image Denoise 2.5.1 (Apache 2.0). BloodBlender fetches this by itself, once, on a computer with an NVIDIA card. All licences are in the file.', '--retina')
+
+
 def ship_tools():
     """Puts the tools on GitHub, if this version's are not there, and makes sure that they are the ones the program wants."""
     v, file, want = toolbox()
@@ -219,6 +273,7 @@ def publish(v, notes):
     if (KEPT / v).exists(): sys.exit(f'{v} was published before')
     if not upstream(named('--take'), named('--keep')): sys.exit('decide on the newer releases above first')
     ship_tools()
+    ship_retina()
     build(v)
     patches = list((OUT / 'patches').iterdir())
     if patches:
@@ -237,10 +292,11 @@ def publish(v, notes):
     up = {a['name']: a['digest'] for a in json.loads(run('gh', 'release', 'view', f'v{v}', '-R', REPO, '--json', 'assets'))['assets']}
     if up.get('BloodBlender.exe') != 'sha256:' + sha((OUT / 'BloodBlender.exe').read_bytes()): sys.exit('what is on GitHub is not what was built; older releases stay')
     for r in json.loads(run('gh', 'release', 'list', '-R', REPO, '--limit', '100', '--json', 'tagName')):
-        if r['tagName'] != f'v{v}' and not r['tagName'].startswith('tools-'): run('gh', 'release', 'delete', r['tagName'], '-R', REPO, '--yes', '--cleanup-tag'); print('removed', r['tagName'])
+        if r['tagName'] != f'v{v}' and not r['tagName'].startswith(('tools-', 'retina-')): run('gh', 'release', 'delete', r['tagName'], '-R', REPO, '--yes', '--cleanup-tag'); print('removed', r['tagName'])
 
 
 if '--upstream' in sys.argv: sys.exit(0 if upstream(named('--take'), named('--keep')) else 1)
 elif '--tools' in sys.argv: pack_tools()
+elif '--retina' in sys.argv: pack_retina()
 elif '--publish' in sys.argv: publish(version(), pathlib.Path(sys.argv[sys.argv.index('--publish') + 1]).resolve(strict=True))
 else: build(version())

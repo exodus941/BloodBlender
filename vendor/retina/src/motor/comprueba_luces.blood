@@ -1,0 +1,508 @@
+// Compara las opciones de las luces de Blender con Cycles, una por imagen, sobre un suelo, una pared, una chapa y una tapa que da sombra.
+// Los valores de la tabla son de Cycles 5.2 en la misma escena con 8192 muestras por píxel. Los hace pruebas/luces_cycles.py.
+//   motor.comprueba_luces [carpeta|-] [casos]   con carpeta, guarda además cada imagen en luz lineal; los casos van con comas
+// Hay cinco casos más. Retina se compara consigo mismo en `cache` (el límite de rebotes, con la caché de luz), `bruma` y `humo`, con las fórmulas de
+// Fresnel en `ventana` y, en `cristal` (una lámpara detrás de un cristal fino), también con Cycles.
+namespace motor.comprueba_luces
+
+const CASOS: [str; 20] = ["esfera", "disco", "foco", "lineal", "constante", "suavizado", "panel", "sin_sombra", "rebotes0", "rebotes1", "sin_mis", "visible", "frente", "dorso", "reflejo", "incidente", "plastico", "tulipa", "pulido", "dibujo"]
+
+// Media de rojo, verde y azul en ocho zonas de 40 × 40 píxeles, cuatro por fila, desde (0, 10).
+const CYCLES: [f32; 160] = [
+    0.06183, 0.25146, 0.15761, 0.03353, 0.14353, 0.24852, 0.13307, 0.05017, // esfera
+    0.06080, 0.24305, 0.15421, 0.03313, 0.14073, 0.23809, 0.13006, 0.04959, // disco
+    0.00175, 0.04014, 0.01100, 0.00202, 0.00068, 0.12911, 0.05686, 0.00084, // foco
+    0.14736, 0.44908, 0.33549, 0.09713, 0.31158, 0.40908, 0.27935, 0.14415, // lineal
+    0.35732, 0.84240, 0.73558, 0.28864, 0.68834, 0.72302, 0.61567, 0.42190, // constante
+    0.05213, 0.18579, 0.12723, 0.02959, 0.11753, 0.17378, 0.10574, 0.04440, // suavizado
+    0.25231, 0.87580, 0.62270, 0.14536, 0.77319, 1.11821, 0.72073, 0.27820, // panel
+    0.06352, 0.25935, 0.16422, 0.03463, 0.14415, 0.36859, 0.18621, 0.05413, // sin_sombra
+    0.04984, 0.21776, 0.13246, 0.02614, 0.12986, 0.22057, 0.08395, 0.03605, // rebotes0
+    0.05969, 0.24440, 0.15204, 0.03218, 0.14048, 0.23993, 0.12117, 0.04713, // rebotes1
+    0.11836, 0.57852, 0.32954, 0.05608, 0.40375, 0.80871, 0.39997, 0.10547, // sin_mis
+    0.00390, 0.73901, 2.11995, 0.00357, 0.03134, 0.14804, 0.16908, 0.02733, // visible
+    0.00065, 2.16953, 0.01044, 0.00029, 0.01240, 0.02649, 0.00540, 0.00160, // frente
+    0.03911, 0.31877, 0.12831, 0.00911, 0.03084, 0.13668, 0.07301, 0.00890, // dorso
+    0.01133, 0.60714, 0.04032, 0.00207, 0.01016, 0.03911, 0.01954, 0.00247, // reflejo
+    0.00900, 0.78313, 0.03502, 0.00262, 0.01132, 0.04670, 0.02428, 0.00289, // incidente
+    0.02036, 0.22889, 0.92095, 0.06187, 0.04962, 0.16807, 0.40730, 0.09663, // plastico
+    0.02062, 0.23395, 0.70559, 0.06295, 0.04993, 0.16858, 0.40671, 0.09695, // tulipa
+    0.02030, 0.22697, 0.90124, 0.06160, 0.04951, 0.16627, 0.35280, 0.09596, // pulido
+    0.05452, 0.34407, 0.11084, 0.03296, 0.13629, 0.19539, 0.11089, 0.04922 // dibujo
+]
+// El panel con un cristal de color delante: `cristal_pegado`, a 10 cm, y `cristal_medio`, a 60 cm
+const CYCLES_PEGADO: [f32; 8] = [0.15243, 0.48832, 0.37633, 0.10132, 0.47028, 0.68248, 0.45476, 0.17343]
+const CYCLES_MEDIO: [f32; 8] = [0.18990, 0.55340, 0.43548, 0.12645, 0.45913, 0.61176, 0.43249, 0.21880]
+
+// Lo que más se puede apartar la peor zona, en partes de la media de la imagen
+const MARGEN: f32 = 0.005
+
+// Coordenadas de Blender (Z hacia arriba) a las de glTF, que son las que espera `direccion_emision`.
+priv fn b(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, z, -y) }
+
+// Una luz pequeña que se refleja en los plásticos: (0.5, 1.0, 1.4) en Blender.
+const BOMBILLA: math.Vec3 = math.Vec3 { x: 0.5, y: 1.4, z: -1.0 }
+
+// Un rectángulo con su centro y dos medios lados. La cara de delante mira hacia u × v.
+priv fn cuadro(mut e: motor.Escena, p: math.Vec3, u: math.Vec3, v: math.Vec3, m: motor.Material) -> u64 {
+    let g = motor.Malla.vacia()
+    let n = u.cross(v).normalize_or_zero()
+    motor.formas.vertice(mut g, p.sub(u).sub(v), n, 0.0, 1.0)
+    motor.formas.vertice(mut g, p.add(u).sub(v), n, 1.0, 1.0)
+    motor.formas.vertice(mut g, p.add(u).add(v), n, 1.0, 0.0)
+    motor.formas.vertice(mut g, p.sub(u).add(v), n, 0.0, 0.0)
+    g.indices = [0, 1, 2, 0, 2, 3]
+    e.objeto(e.malla(g), e.material(m), math.Transform.IDENTITY)
+}
+
+priv fn mate(c: math.Vec3) -> motor.Material { motor.Material { base: c, ior: 1.0, rugosidad: 1.0 } }
+
+/// Un cielo de colores muy distintos, de 16 × 8, con el norte arriba. Es la imagen que Cycles lee con Environment Texture.
+priv fn cielo() -> image.Image {
+    let pixels: Vec<u8> = []
+    for y in 0..8 {
+        for x in 0..16 {
+            for c in 0..3 { pixels.push(((x * 73 + y * 151 + c * 89 + x * y * 31) % 256).to_u8()) }
+            pixels.push(255)
+        }
+    }
+    image.Image { w: 16, h: 8, pixels }
+}
+
+priv fn escena() -> motor.Escena {
+    let e = motor.Escena.nueva()
+    let _ = cuadro(mut e, b(0.0, 0.0, 0.0), b(2.5, 0.0, 0.0), b(0.0, 2.0, 0.0), mate(math.Vec3.splat(0.7)))
+    let _ = cuadro(mut e, b(0.0, 1.5, 1.0), b(2.5, 0.0, 0.0), b(0.0, 0.0, 1.0), mate(math.Vec3.new(0.8, 0.5, 0.3)))
+    let _ = cuadro(mut e, b(-0.3, -0.1, 0.7), b(0.35, 0.0, 0.0), b(0.0, 0.35, 0.0), mate(math.Vec3.splat(0.5)))
+    let _ = cuadro(mut e, b(1.1, -0.2, 0.02), b(0.6, 0.0, 0.0), b(0.0, 0.8, 0.0), motor.Material { base: math.Vec3.splat(0.8), metal: 1.0, rugosidad: 0.3 })
+    // Las cinco tarjetas van en el mismo sitio (objetos 4 a 8). En cada imagen se ve una o ninguna.
+    let foto = e.imagen(cielo())
+    foto.texeles = .Originales
+    foto.srgb_despues = true
+    for k in 0..5 {
+        let m = motor.Material { base: math.Vec3.ZERO, ior: 1.0, emision: math.Vec3.splat(4.0) }
+        if k < 2 {
+            m.cara_emisora = if k == 0 { .Frente } else { .Dorso }
+        } else {
+            m.direccion_emision = if k == 2 { .Reflejo } else { .Incidente }
+            m.mapa_emision = foto
+        }
+        if k == 4 {
+            // El color va por UV y el brillo, por la dirección: cada mapa con sus coordenadas.
+            m.base = math.Vec3.ONE
+            m.rugosidad = 1.0
+            m.mapa_base = foto
+            m.emision = math.Vec3.splat(0.2)
+        }
+        let o = cuadro(mut e, b(-0.5, 0.5, 1.1), b(0.5, 0.0, 0.0), b(0.0, 0.25, 0.45), m)
+        e.objetos[o].visible = false
+    }
+    // Dos plásticos, uno al lado del otro, donde se refleja la luz (9 y 10). Y seis caras que la rodean sin dar sombra, como la tulipa de una lámpara (11 a 16).
+    for k in 0..2 {
+        let o = cuadro(mut e, b(-0.2 + k.to_f32(), -0.85, 0.04), b(0.5, 0.0, 0.0), b(0.0, 0.3, 0.0), motor.Material { base: math.Vec3.new(0.3, 0.12, 0.05) })
+        e.objetos[o].visible = false
+    }
+    let caras: Vec<(math.Vec3, math.Vec3, math.Vec3)> = [
+        (b(0.2, 0.0, 0.0), b(0.0, 0.2, 0.0), b(0.0, 0.0, 0.2)), (b(-0.2, 0.0, 0.0), b(0.0, 0.0, 0.2), b(0.0, 0.2, 0.0)), (b(0.0, 0.2, 0.0), b(0.0, 0.0, 0.2), b(0.2, 0.0, 0.0))
+        (b(0.0, -0.2, 0.0), b(0.2, 0.0, 0.0), b(0.0, 0.0, 0.2)), (b(0.0, 0.0, 0.2), b(0.2, 0.0, 0.0), b(0.0, 0.2, 0.0)), (b(0.0, 0.0, -0.2), b(0.0, 0.2, 0.0), b(0.2, 0.0, 0.0))
+    ]
+    for (p, u, v) in caras {
+        let o = cuadro(mut e, BOMBILLA.add(p), u, v, mate(math.Vec3.splat(0.8)))
+        e.objetos[o].visible = false
+        e.objetos[o].da_sombra = false
+    }
+    e.camara = motor.Camara { ojo: b(0.0, -4.0, 2.2), mira: b(0.0, 0.2, 0.6), fov: 40.0 }
+    e.cielo = motor.Cielo { cenit: math.Vec3.ZERO, horizonte: math.Vec3.ZERO, suelo: math.Vec3.ZERO, luz_sol: math.Vec3.ZERO }
+    e
+}
+
+priv fn panel(mut l: motor.Lampara, hacia: math.Vec3, ancho: f32, alto: f32, vatios: f32) {
+    l.direccion = hacia.normalize_or_zero()
+    let x = l.direccion.cross(math.Vec3.Y).normalize_or_zero()
+    l.u = x.scale(ancho)
+    l.v = x.cross(l.direccion).scale(alto)
+    l.luz = math.Vec3.splat(vatios)
+}
+
+/// La luz de cada caso, de 60 W. En las tarjetas que solo brillan, ninguna.
+priv fn lampara(caso: str) -> motor.Lampara {
+    let l = motor.Lampara { tipo: .Punto, posicion: b(-0.4, -0.2, 1.6), luz: math.Vec3.splat(60.0 / 12.56637061), radio: 0.1, disco: true }
+    match caso {
+        "esfera" => { l.radio = 0.3; l.disco = false }
+        "disco" => { l.radio = 0.3 }
+        "foco" => {
+            l.tipo = .Foco
+            l.radio = 0.2
+            l.direccion = b(0.2, 0.1, -1.0).normalize_or_zero()
+            l.borde = std.f32.cos(37.5 * 3.14159265 / 180.0)
+            l.transicion = (1.0 - l.borde) * 0.4
+            l.suave = true
+        }
+        "lineal" => { l.caida = .Lineal }
+        "constante" => { l.caida = .Constante }
+        "suavizado" => { l.suavizado = 1.0 }
+        "panel" => {
+            l.tipo = .Rectangulo
+            l.caida = .Lineal
+            l.suavizado = 0.5
+            panel(mut l, b(0.0, 0.3, -1.0), 1.0, 0.6, 60.0)
+        }
+        "sin_sombra" => { l.sin_sombra = true }
+        "rebotes0" => { l.rebotes = 0 }
+        "rebotes1" => { l.rebotes = 1 }
+        "sin_mis" => {
+            l.tipo = .Rectangulo
+            l.sin_mis = true
+            panel(mut l, b(0.0, 0.3, -1.0), 1.0, 0.6, 60.0)
+        }
+        "visible" => {
+            l.tipo = .Elipse
+            l.visible_camara = true
+            l.posicion = b(0.2, 0.9, 1.1)
+            panel(mut l, b(0.0, -1.0, -0.2), 1.0, 0.6, 20.0)
+        }
+        "plastico" => { l.radio = 0.02; l.posicion = BOMBILLA }
+        "tulipa" => { l.radio = 0.02; l.posicion = BOMBILLA }
+        // En un plástico pulido, una luz sin importancia múltiple no se ve reflejada
+        "pulido" => { l.posicion = BOMBILLA; l.sin_mis = true }
+        "dibujo" => {}
+        _ => { l = motor.Lampara { tipo: .Punto, luz: math.Vec3.ZERO } }
+    }
+    l
+}
+
+/// Deja a la vista lo que toca en cada caso
+priv fn coloca(mut e: motor.Escena, caso: str) {
+    e.lamparas = [lampara(caso)]
+    let tarjeta = match caso { "frente" => 4u64, "dorso" => 5, "reflejo" => 6, "incidente" => 7, "dibujo" => 8, _ => 0 }
+    for k in 4..9 { e.objetos[k].visible = k == tarjeta }
+    let bombilla = caso == "plastico" || caso == "pulido" || caso == "tulipa"
+    for k in 9..17 { e.objetos[k].visible = if k < 11 { bombilla } else { caso == "tulipa" } }
+    for k in 9..11 { e.materiales[e.objetos[k].material.to_u64()].rugosidad = if caso == "pulido" { 0.0 } else if k == 9 { 0.2 } else { 0.4 } }
+}
+
+priv fn abre(e: motor.Escena, exacto: bool, cache: u32) -> motor.Render
+needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama, std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError, motor.gpu.Error } {
+    let a = motor.Ajustes { ancho: 160, alto: 100, trozos: 32, muestras: 8, rebotes: 8, exacto, cache, limpiar: false, estabiliza: 0, filtro_pixel: .Harris, validar: true }
+    motor.Render.nuevo(a, e, motor.Shaders.lee_para("shaders", true)?)?
+}
+
+/// Las ocho zonas de la imagen que se acaba de hacer
+priv fn zonas(mut r: motor.Render) -> Vec<f32>
+needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama } fails { motor.gpu.Error } {
+    let s: Vec<f32> = []
+    for z in 0..8 {
+        let v = r.luz_en((z % 4).to_u32() * 40, 10 + (z / 4).to_u32() * 40, 40)?
+        s.push((v.x + v.y + v.z) / 3.0)
+    }
+    s
+}
+
+/// Lo que se aparta la peor zona, en partes de la media de la imagen: una zona a oscuras no tiene por qué cuadrar en proporción.
+/// Un valor que no es un número cuenta como el peor (`std.num.max` lo pasaría por alto).
+priv fn aparta(vale: Vec<f32>, esperado: Vec<f32>) -> f32 {
+    let media: f32 = 0.0
+    let peor: f32 = 0.0
+    for v in esperado { media += v / esperado.len().to_f32() }
+    for z in 0..esperado.len() {
+        let d = std.f32.abs(vale[z] - esperado[z]) / media
+        if d != d { return d }
+        if d > peor { peor = d }
+    }
+    peor
+}
+
+/// El límite de rebotes en modo normal, con la caché de luz y sin ella. Un sitio visto en el primer rebote recibe la lámpara y el
+/// mismo sitio en el segundo no, así que lo apuntado en uno no vale para el otro.
+priv fn con_cache() -> f32
+needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama, std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError, motor.gpu.Error } {
+    let e = escena()
+    coloca(mut e, "rebotes0")
+    let fotos: Vec<Vec<f32>> = []
+    for cache in [0u32, 16] {
+        let r = abre(e, false, cache)?
+        defer r.cierra()
+        let _ = r.fotograma(mut e, 0, { _, mut _x => () })?
+        fotos.push(zonas(mut r)?)
+    }
+    aparta(fotos[1], fotos[0])
+}
+
+/// Una lámpara a la vista se apaga con la bruma que hay hasta ella, igual con una pared detrás que sin nada.
+priv fn con_bruma() -> f32
+needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama, std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError, motor.gpu.Error } {
+    let e = escena()
+    coloca(mut e, "visible")
+    e.bruma = motor.Bruma { color: math.Vec3.ZERO, densidad: 0.2 }
+    let r = abre(e, true, 0)?
+    defer r.cierra()
+    let luz: Vec<f32> = []
+    for k in 0..3 {
+        e.objetos[1].visible = k == 0
+        if k == 2 { e.bruma.densidad = 0.0 }
+        let _ = r.fotograma(mut e, 0, { _, mut _x => () })?
+        luz.push(r.luz_en(82, 26, 8)?.x)   // el centro de la lámpara
+    }
+    let queda = std.f32.exp(-0.2 * e.lamparas[0].posicion.sub(e.camara.ojo).length())
+    aparta([luz[0] / luz[2], luz[1] / luz[2]], [queda, queda])
+}
+
+/// Lo que refleja una cara de un cristal, con las fórmulas de Fresnel de los libros. `indice` es el de donde entra entre el de donde sale.
+priv fn refleja(grados: f32, indice: f32) -> f32 {
+    let a = grados * 3.14159265 / 180.0
+    let seno = std.f32.sin(a) / indice
+    if seno >= 1.0 { return 1.0 }
+    let entra = std.f32.cos(a)
+    let sale = std.f32.sqrt(1.0 - seno * seno)
+    let s = (entra - indice * sale) / (entra + indice * sale)
+    let p = (indice * entra - sale) / (indice * entra + sale)
+    (s * s + p * p) / 2.0
+}
+
+/// Un cristal de una sola cara (`reflejo_fresnel`) bajo un cielo blanco, visto por delante y por detrás, y el sol que lo cruza hasta el suelo.
+priv fn con_ventana(exacto: bool) -> f32
+needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama, std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError, motor.gpu.Error } {
+    let e = motor.Escena.nueva()
+    let pasa = math.Vec3.new(0.2, 0.6, 0.9)
+    let brilla = math.Vec3.new(1.0, 0.5, 0.25)
+    let cristal = motor.Material { base: pasa, fino: true, ior: 1.5, rugosidad: 0.0, reflejo_fresnel: .Some(brilla) }
+    let _ = cuadro(mut e, math.Vec3.ZERO, math.Vec3.X, math.Vec3.Y, cristal)
+    // Casi negro, para que la luz que devuelve al cristal no cuente
+    let suelo = cuadro(mut e, math.Vec3.new(0.0, 0.0, -1.0), math.Vec3.X, math.Vec3.Y, mate(math.Vec3.splat(0.01)))
+    e.objetos[suelo].visible = false
+    let blanco = math.Vec3.ONE
+    e.cielo = motor.Cielo { cenit: blanco, horizonte: blanco, suelo: blanco, luz_sol: math.Vec3.ZERO, radio_sol: 0.0 }
+    let r = abre(e, exacto, 0)?
+    defer r.cierra()
+    let luz: Vec<f32> = []
+    let espera: Vec<f32> = []
+    // Por detrás y a 60° todo se refleja
+    for (grados, lado) in [(0.0f32, 1.0f32), (60.0, 1.0), (30.0, -1.0), (60.0, -1.0)] {
+        let a = grados * 3.14159265 / 180.0
+        e.camara = motor.Camara { ojo: math.Vec3.new(4.0 * std.f32.sin(a), 0.0, 4.0 * lado * std.f32.cos(a)), mira: math.Vec3.ZERO, fov: 3.0 }
+        let _ = r.fotograma(mut e, 0, { _, mut _x => () })?
+        let v = r.luz_en(76, 46, 8)?
+        let f = refleja(grados, if lado > 0.0 { 1.5 } else { 1.0 / 1.5 })
+        // El reflejo de un metal liso se aclara de lado
+        let claro = std.f32.pow(1.0 - std.f32.cos(a), 5.0)
+        for (vale, t, b) in [(v.x, pasa.x, brilla.x), (v.y, pasa.y, brilla.y), (v.z, pasa.z, brilla.z)] {
+            luz.push(vale)
+            espera.push((1.0 - f) * t + f * (b + (1.0 - b) * claro))
+        }
+    }
+    let peor = aparta(luz, espera)
+    // El sol, a 30° del cristal. Como en Blender, cuánto pasa se mira desde el suelo hacia la luz, así que cuenta la cara de atrás.
+    // La cámara está debajo del cristal.
+    e.objetos[suelo].visible = true
+    e.cielo = motor.Cielo { cenit: math.Vec3.ZERO, horizonte: math.Vec3.ZERO, suelo: math.Vec3.ZERO, radio_sol: 0.0
+        sol: math.Vec3.new(0.5, 0.0, 0.8660254), luz_sol: math.Vec3.splat(300.0) }
+    e.camara = motor.Camara { ojo: math.Vec3.new(-0.9, 0.0, -0.5), mira: math.Vec3.new(-0.9, 0.0001, -1.0), fov: 3.0 }
+    let soles: Vec<math.Vec3> = []
+    for k in 0..2 {
+        e.objetos[0].visible = k == 0
+        let _ = r.fotograma(mut e, 0, { _, mut _x => () })?
+        soles.push(r.luz_en(76, 46, 8)?)
+    }
+    let f = refleja(30.0, 1.0 / 1.5)
+    let sombra = aparta([soles[0].x / soles[1].x, soles[0].y / soles[1].y, soles[0].z / soles[1].z], [(1.0 - f) * pasa.x, (1.0 - f) * pasa.y, (1.0 - f) * pasa.z])
+    if peor != peor || peor > sombra { peor } else { sombra }
+}
+
+/// El humo apaga una lámpara solo si está antes que ella. Se ve en un suelo de espejo y el humo es negro, así que queda
+/// exp(-densidad · recorrido). En el último caso el rayo cruza antes humo blanco, donde la luz da un solo bote: el tramo de después
+/// tampoco puede contar lo que hay detrás de la lámpara. `blender`: con los programas de sus luces o con los de siempre.
+priv fn con_humo(blender: bool) -> Vec<f32>
+needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama, std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError, motor.gpu.Error } {
+    let e = motor.Escena.nueva()
+    let _ = cuadro(mut e, math.Vec3.ZERO, math.Vec3.new(3.0, 0.0, 0.0), math.Vec3.new(0.0, 0.0, -3.0), motor.Material { base: math.Vec3.ONE, metal: 1.0, rugosidad: 0.0 })
+    // La cámara mira al espejo, y el rayo del centro da en el centro de la lámpara, un metro por encima
+    e.camara = motor.Camara { ojo: math.Vec3.new(0.0, 1.0, 2.0), mira: math.Vec3.ZERO, fov: 30.0 }
+    e.cielo = motor.Cielo { cenit: math.Vec3.ZERO, horizonte: math.Vec3.ZERO, suelo: math.Vec3.ZERO, luz_sol: math.Vec3.ZERO }
+    let l = motor.Lampara { tipo: .Rectangulo, posicion: math.Vec3.new(0.0, 1.0, -2.0), luz: math.Vec3.ZERO }
+    panel(mut l, math.Vec3.new(0.0, -1.0, -0.001), 1.0, 1.0, 20.0)
+    e.lamparas = [l]
+    for color in [math.Vec3.ONE, math.Vec3.ZERO] {
+        e.humos.push(motor.Humo { centro: math.Vec3.ZERO, medio: math.Vec3.ONE, densidad: 0.0, color, adelante: if color.x > 0.0 { 0.8 } else { 0.0 } })
+    }
+    // En modo normal, porque `exacto` no hace caso de `rebotes_humo`
+    let a = motor.Ajustes { ancho: 160, alto: 100, trozos: 32, muestras: 8, rebotes: 8, rebotes_humo: 0, cache: 0, tope: 1.0e9, limpiar: false, estabiliza: 0, filtro_pixel: .Harris, validar: true }
+    let r = motor.Render.nuevo(a, e, motor.Shaders.lee_para("shaders", blender)?)?
+    defer r.cierra()
+    // Entre qué alturas está el humo negro (sin nada, delante, dentro y detrás) y cuánto mide el blanco. Donde no hay negro queda
+    // una pizca, y va el segundo: así los sorteos son los mismos con él y sin él.
+    let luz: Vec<f32> = []
+    for (desde, hasta, blanco) in [(0.0f32, 1.0f32, 0.0f32), (0.3, 0.7, 0.0), (0.5, 1.5, 0.0), (1.2, 2.2, 0.0), (0.0, 1.0, 0.8), (1.2, 2.2, 0.8)] {
+        e.humos[0].centro = math.Vec3.new(0.0, 0.5, -1.5)
+        e.humos[0].medio = math.Vec3.new(3.0, 0.4, 1.4)
+        e.humos[0].densidad = blanco
+        e.humos[1].centro = math.Vec3.new(0.0, (desde + hasta) * 0.5, -2.5)
+        e.humos[1].medio = math.Vec3.new(3.0, (hasta - desde) * 0.5, 2.4)
+        e.humos[1].densidad = if desde > 0.0 { 0.5 } else { 1.0e-6 }
+        let _ = r.fotograma(mut e, 0, { _, mut _x => () })?
+        luz.push(r.luz_en(76, 46, 8)?.x)
+    }
+    let metro = std.f32.exp(-0.5 * std.f32.sqrt(5.0))   // lo que queda al subir un metro: el rayo sube uno por cada dos que avanza
+    [
+        aparta([luz[1] / luz[0]], [std.f32.pow(metro, 0.4)]), aparta([luz[2] / luz[0]], [std.f32.pow(metro, 0.5)])
+        aparta([luz[3] / luz[0]], [1.0]), aparta([luz[5] / luz[4]], [1.0])
+    ]
+}
+
+/// Un cristal fino que ni refleja ni tiñe (índice 1), a la altura `z`, no cambia la luz que una lámpara a dos metros da al suelo.
+/// `blender`: con los programas de sus luces o con los de siempre.
+priv fn con_cristal(l: motor.Lampara, z: f32, blender: bool) -> f32
+needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama, std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError, motor.gpu.Error } {
+    let e = motor.Escena.nueva()
+    let _ = cuadro(mut e, math.Vec3.ZERO, math.Vec3.X, math.Vec3.Y, mate(math.Vec3.splat(0.5)))
+    let _ = cuadro(mut e, math.Vec3.new(0.0, 0.0, z), math.Vec3.X.scale(8.0), math.Vec3.Y.scale(8.0), motor.Material { base: math.Vec3.ONE, fino: true, ior: 1.0 })
+    e.cielo = motor.Cielo { cenit: math.Vec3.ZERO, horizonte: math.Vec3.ZERO, suelo: math.Vec3.ZERO, luz_sol: math.Vec3.ZERO }
+    e.lamparas = [motor.Lampara { posicion: math.Vec3.new(0.0, 0.0, 2.0), ..l }]
+    e.camara = motor.Camara { ojo: math.Vec3.new(0.0, 0.0, 0.5), mira: math.Vec3.new(0.0, 0.0001, 0.0), fov: 3.0 }
+    let a = motor.Ajustes { ancho: 160, alto: 100, trozos: 32, muestras: 8, rebotes: 4, cache: 0, tope: 1.0e9, limpiar: false, estabiliza: 0, filtro_pixel: .Harris, validar: true }
+    let r = motor.Render.nuevo(a, e, motor.Shaders.lee_para("shaders", blender)?)?
+    defer r.cierra()
+    let luz: Vec<f32> = []
+    for k in 0..2 {
+        e.objetos[1].visible = k == 0
+        let _ = r.fotograma(mut e, 0, { _, mut _x => () })?
+        luz.push(r.luz_en(40, 10, 80)?.x)
+    }
+    aparta([luz[0] / luz[1]], [1.0])
+}
+
+/// El panel de la tabla con un cristal de color delante, paralelo a él y a la distancia `lejos`. Se compara con Cycles.
+priv fn con_cristal_de_color(lejos: f32, cycles: [f32; 8]) -> f32
+needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama, std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError, motor.gpu.Error } {
+    let e = escena()
+    coloca(mut e, "panel")
+    let sitio = b(-0.4, -0.2, 1.6).add(b(0.0, 0.3, -1.0).normalize_or_zero().scale(lejos))
+    let _ = cuadro(mut e, sitio, b(1.0, 0.0, 0.0), b(0.0, 1.0, 0.3).normalize_or_zero(), motor.Material { base: math.Vec3.new(0.9, 0.6, 0.3), fino: true, ior: 1.0 })
+    let r = abre(e, true, 0)?
+    defer r.cierra()
+    let _ = r.fotograma(mut e, 0, { _, mut _x => () })?
+    let esperado: Vec<f32> = []
+    for v in cycles { esperado.push(v) }
+    aparta(zonas(mut r)?, esperado)
+}
+
+/// Acortar el tramo de aire no acerca la lámpara a la lente. La caída sigue contando diez metros.
+priv fn recorte_luz() -> f32
+needs { std.Unsafe, motor.nativo.Win, motor.nativo.Llama, std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError, motor.gpu.Error } {
+    let e = motor.Escena.nueva()
+    let negro = math.Vec3.ZERO
+    let _ = cuadro(mut e, math.Vec3.new(0.0, 0.0, -2.0), math.Vec3.X.scale(8.0), math.Vec3.Y.scale(8.0), mate(negro))
+    e.cielo = motor.Cielo { cenit: negro, horizonte: negro, suelo: negro, luz_sol: negro }
+    e.camara = motor.Camara { ojo: math.Vec3.new(0.0, 0.0, 10.0), mira: negro, fov: 3.0 }
+    let a = motor.Ajustes { ancho: 64, alto: 64, trozos: 1, muestras: 4, rebotes: 0, obturador: 0.0, exacto: true, limpiar: false, validar: true }
+    let valores: Vec<f32> = []
+    let espera: Vec<f32> = []
+    for tipo in ["lineal", "constante", "disco"] {
+        let l = lampara(tipo)
+        l.posicion = negro
+        l.visible_camara = true
+        if tipo != "disco" {
+            l.tipo = .Rectangulo
+            panel(mut l, math.Vec3.Z, 2.0, 2.0, 4.0)
+        } else { l.caida = .Lineal }
+        e.lamparas = [l]
+        e.camara.cerca = 0.0
+        e.bruma = motor.Bruma { color: negro, densidad: 0.2 }
+        let r = motor.Render.nuevo(a, e, motor.Shaders.lee_para("shaders", true)?)?
+        defer r.cierra()
+        let referencia = 0.0f32
+        for (corte, aire) in [(0.0f32, 0.0f32), (8.0, 0.0), (8.0, 0.2), (11.0, 0.0)] {
+            e.camara.cerca = corte
+            e.bruma.densidad = aire
+            let _ = r.fotograma(mut e, 0, { _, mut _x => () })?
+            let valor = r.luz_en(28, 28, 8)?.x
+            if corte == 0.0 {
+                if !(valor > 0.0) { return 1.0 }
+                referencia = valor
+            } else {
+                valores.push(valor / referencia)
+                espera.push(if corte > 10.0 { 0.0f32 } else { std.f32.exp(-2.0 * aire) })
+            }
+        }
+    }
+    aparta(valores, espera)
+}
+
+priv fn di(caso: str, peor: f32, contra: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let bien = peor < MARGEN
+    std.sys.Stdio.write_out("${if bien { "bien" } else { "MAL" }} $caso: a ${peor * 100.0} % $contra\n")?
+    if bien { 0 } else { 1 }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let hay: Vec<str> = []
+    for c in CASOS { hay.push(c.clone()) }
+    hay.push("cache")
+    hay.push("bruma")
+    hay.push("recorte")
+    hay.push("humo")
+    hay.push("ventana")
+    hay.push("cristal")
+    let pedidos = if args.len() > 1 { args[1].split(",") } else { hay.clone() }
+    for c in pedidos {
+        if !hay.contains(c) {
+            std.sys.Stdio.eprintln("no existe el caso «$c»")
+            return 2
+        }
+    }
+    provide { std.Unsafe, std.tasks.PoolTasks } {
+        provide { motor.nativo.Win, motor.nativo.Llama } {
+            try {
+                let e = escena()
+                coloca(mut e, CASOS[0])
+                let r = abre(e, true, 0)?
+                defer r.cierra()
+                std.sys.Stdio.write_out("Trazador ${r.g.camino.nombre()}, validación de Vulkan activa\n")?
+                let mal: u8 = 0
+                for i in 0..CASOS.len() {
+                    if !pedidos.contains(CASOS[i]) { continue }
+                    coloca(mut e, CASOS[i])
+                    let _ = r.fotograma(mut e, 0, { _, mut _x => () })?
+                    if args.len() > 0 && args[0] != "-" { std.sys.Fs.write("${args[0]}/${CASOS[i]}.pfm", r.pfm()?)? }
+                    let cycles: Vec<f32> = []
+                    for z in 0..8 { cycles.push(CYCLES[i * 8 + z]) }
+                    mal += di(CASOS[i], aparta(zonas(mut r)?, cycles), "de Cycles en la peor zona")?
+                }
+                if pedidos.contains("cache") { mal += di("cache", con_cache()?, "en la peor zona, con la caché de luz y sin ella")? }
+                if pedidos.contains("recorte") { mal += di("recorte", recorte_luz()?, "de la caída desde el ojo y la bruma desde el plano")? }
+                if pedidos.contains("bruma") { mal += di("bruma", con_bruma()?, "de lo que deja pasar la bruma hasta la lámpara")? }
+                if pedidos.contains("humo") {
+                    for blender in [true, false] {
+                        let peor = con_humo(blender)?
+                        let programas = if blender { "" } else { ", programas de siempre" }
+                        let donde: [str; 4] = ["delante", "dentro", "detrás", "detrás, tras el último bote"]
+                        for i in 0..4 { mal += di("humo ${donde[i]}$programas", peor[i], "de lo que deja pasar hasta la lámpara")? }
+                    }
+                }
+                if pedidos.contains("ventana") {
+                    mal += di("ventana", con_ventana(true)?, "de las fórmulas de Fresnel, con `exacto`")?
+                    mal += di("ventana", con_ventana(false)?, "de las fórmulas de Fresnel, en modo normal")?
+                }
+                if pedidos.contains("cristal") {
+                    let luz = math.Vec3.splat(40.0)
+                    let panel = motor.Lampara { tipo: .Rectangulo, luz, u: math.Vec3.X, v: math.Vec3.Y }
+                    let bola = motor.Lampara { tipo: .Punto, luz, radio: 0.3 }
+                    let casos: Vec<(str, motor.Lampara, f32, bool)> = [
+                        ("panel pegado, programas de siempre", panel, 1.9, false), ("panel pegado", panel, 1.9, true), ("panel a media altura", panel, 1.0, true)
+                        ("bola pegada", bola, 1.6, true), ("bola pegada, caída constante", motor.Lampara { caida: .Constante, ..bola }, 1.6, true)
+                        ("disco pegado", motor.Lampara { disco: true, ..bola }, 1.6, true)
+                    ]
+                    for (nombre, l, z, blender) in casos {
+                        mal += di("cristal, $nombre", con_cristal(l, z, blender)?, "de la luz sin el cristal")?
+                    }
+                    mal += di("cristal de color pegado al panel", con_cristal_de_color(0.1, CYCLES_PEGADO)?, "de Cycles en la peor zona")?
+                    mal += di("cristal de color a medio camino", con_cristal_de_color(0.6, CYCLES_MEDIO)?, "de Cycles en la peor zona")?
+                }
+                mal
+            } catch {
+                motor.gpu.Error { donde, codigo } => { std.sys.Stdio.eprintln("$donde ($codigo)"); 99u8 }
+                _ => ?
+            }
+        }
+    }
+}

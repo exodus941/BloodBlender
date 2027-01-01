@@ -78,12 +78,21 @@ pub fn make() -> kit.Scene {
     s.stuff.push(kit.Stuff { name: "Stage", color: kit.v(0.03, 0.021, 0.017), rough: 0.42 })
     s.stuff.push(kit.Stuff { name: "Iron", color: kit.v(0.09, 0.085, 0.08), metal: 1.0, rough: 0.42 })
     s.stuff.push(kit.Stuff { name: "Coal", color: kit.v(0.02, 0.018, 0.016), rough: 0.95 })
-    // An infinity wall: the floor bends up into the backdrop, so there is no horizon.
-    let wall = kit.Thing { name: "Floor", shape: "mesh", stuff: "Stage", smooth: true, keys: [kit.Key {}] }
+    // An infinity wall: the floor bends up into the backdrop, so there is no horizon. The floor shines, to mirror the sparks, and
+    // turns matte in small steps on its way back: a wall that shines would mirror the panels of light as hard bands.
+    let strips: u64 = 16
+    for k in 0..strips {
+        let far = k.to_f32() / (strips - 1).to_f32()
+        s.stuff.push(kit.Stuff { name: "Floor ${k + 1}", color: kit.v(0.03, 0.021, 0.017), rough: kit.mix(0.09, 0.42, far * far * (3.0 - 2.0 * far)) })
+        let (near, back) = (if k == 0 { -30.0 } else { 1.5 + 6.5 * k.to_f32() / strips.to_f32() }, 1.5 + 6.5 * (k + 1).to_f32() / strips.to_f32())
+        s.things.push(kit.Thing { name: "Floor ${k + 1}", shape: "mesh", stuff: "Floor ${k + 1}", keys: [kit.Key {}]
+            corners: [kit.v(-45.0, near, 0.0), kit.v(45.0, near, 0.0), kit.v(45.0, back, 0.0), kit.v(-45.0, back, 0.0)], faces: [[0u32, 1, 2, 3]] })
+    }
+    let wall = kit.Thing { name: "Wall", shape: "mesh", stuff: "Stage", smooth: true, keys: [kit.Key {}] }
     let bends: u64 = 24
     for i in 0..bends + 3 {
         let a = if i == 0 { 0.0 } else if i > bends { 1.5707963 } else { (i - 1).to_f32() / (bends - 1).to_f32() * 1.5707963 }
-        let (y, z) = (if i == 0 { -30.0 } else { 9.0 + 9.0 * std.f32.sin(a) }, if i == bends + 2 { 10.0 } else { 9.0 - 9.0 * std.f32.cos(a) })
+        let (y, z) = (if i == 0 { 8.0 } else { 9.0 + 9.0 * std.f32.sin(a) }, if i == bends + 2 { 10.0 } else { 9.0 - 9.0 * std.f32.cos(a) })
         wall.corners.push(kit.v(-45.0, y, z))
         wall.corners.push(kit.v(45.0, y, z))
     }
