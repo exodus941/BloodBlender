@@ -68,6 +68,9 @@ struct Mist {
     body: vec4f,     // what it scatters of what it stops, and how much a metre of its thickest stops
     more: vec4f,     // the width of a cell
     glow: array<vec4f, 32>, // what a metre of flame gives off, from the coolest to the hottest
+    hot: array<vec4f, 32>,  // places among the flames, each with as much of the light; w 1 if it is one
+    tint: array<vec4f, 32>, // the colour of the flame there, its three parts one together
+    to: array<vec4f, 3>,    // from a place in the box, 0 to 1, to the world
 }
 struct Mists { count: vec4u, ones: array<Mist> }
 @group(0) @binding(18) var<storage, read> mists: Mists;
@@ -77,6 +80,8 @@ struct Mists { count: vec4u, ones: array<Mist> }
 @group(0) @binding(21) var<storage, read_write> bare: array<vec4f>;
 @group(0) @binding(22) var<storage, read> bare_paint: array<vec4f>;
 @group(0) @binding(23) var<storage, read_write> sheen: array<vec4f>;
+// The light that fires and the things around throw into smoke, in 8 x 8 x 16 cells for each box; w how many pictures are in it.
+@group(0) @binding(25) var<storage, read_write> air: array<vec4f>;
 
 // Whether the last picture has light for the surface a pixel shows now.
 fn known(i: u32) -> bool {
@@ -244,19 +249,63 @@ fn gas(o: vec3f, d: vec3f, far: f32, most_: f32) -> vec4f {
     let n = clamp(ceil((s.y - s.x) / cell * 0.8), 8.0, most_); let step_ = (s.y - s.x) / n; let first_ = dice(); let start = first_.x; let whose = u32(first_.y * 1024.0);
     var light = vec3f(0.0); var pass_ = 1.0;
     for (var i = 0.0; i < n; i += 1.0) {
-        let p = o + d * (s.x + (i + start) * step_); var stops = 0.0; var throws_ = vec3f(0.0); var glow = vec3f(0.0);
+        let p = o + d * (s.x + (i + start) * step_); var stops = 0.0; var thickest = 0.0; var whole_ = 0u; var throws_ = vec3f(0.0); var glow = vec3f(0.0);
         for (var k = 0u; k < mists.count.x; k++) {
             let c = mist_at(k, p); let much = c.x * mists.ones[k].body.w; stops += much; throws_ += much * mists.ones[k].body.rgb;
+            if (much > thickest) { thickest = much; whole_ = k; }
             if (c.y > 0.002) { let h = c.y * 31.0; let j = u32(min(h, 30.0)); glow += mix(mists.ones[k].glow[j].rgb, mists.ones[k].glow[j + 1u].rgb, h - f32(j)); }
         }
         if (stops * step_ < 0.0005 && glow.x + glow.y + glow.z <= 0.0) { continue; }
         let stay = exp(-stops * step_);
         var add = glow * step_;
-        if (stops > 0.0) { add = (glow + throws_ * poured(p, whose + u32(i))) * (1.0 - stay) / stops; }
+        if (stops > 0.0) { add = (glow + throws_ * (poured(p, whose + u32(i)) + air_at(whole_, p))) * (1.0 - stay) / stops; }
         light += pass_ * add; pass_ *= stay;
         if (pass_ < 0.004) { pass_ = 0.0; break; }
     }
     return vec4f(light, pass_);
+}
+// How much more colour the light around gives to smoke than it would by itself.
+const RICH = 0.0;
+fn rich(c: vec3f) -> vec3f { return c + (c - min(c.x, min(c.y, c.z))) * RICH; }
+const CELLS = vec3u(8u, 8u, 16u);
+fn air_at(k: u32, p: vec3f) -> vec3f {
+    let q = vec4f(p, 1.0); let m = vec3f(CELLS);
+    let u = clamp(vec3f(dot(mists.ones[k].a, q), dot(mists.ones[k].b, q), dot(mists.ones[k].c, q)) * m - 0.5, vec3f(0.0), m - 1.001);
+    let c = vec3u(u); let f = u - vec3f(c); let i = k * 1024u + c.x + 8u * (c.y + 8u * c.z);
+    let low = mix(mix(air[i].rgb, air[i + 1u].rgb, f.x), mix(air[i + 8u].rgb, air[i + 9u].rgb, f.x), f.y);
+    let high = mix(mix(air[i + 64u].rgb, air[i + 65u].rgb, f.x), mix(air[i + 72u].rgb, air[i + 73u].rgb, f.x), f.y);
+    return mix(low, high, f.z);
+}
+// Lights the cells. They are few, so each can look around with several rays, and what it saw in the last pictures stays in it:
+// a pixel that looked by itself would be all grain.
+@compute @workgroup_size(64)
+fn airing(@builtin(global_invocation_id) id: vec3u) {
+    let k = id.x / 1024u; let c = id.x % 1024u;
+    if (k >= mists.count.x) { return; }
+    seed = vec4u(c, k, u32(F.size.z), 4177u);
+    let u = vec4f((vec3f(vec3u(c % 8u, c / 8u % 8u, c / 64u)) + dice().xyz) / vec3f(CELLS), 1.0);
+    let p = vec3f(dot(mists.ones[k].to[0], u), dot(mists.ones[k].to[1], u), dot(mists.ones[k].to[2], u));
+    var sum = vec3f(0.0);
+    for (var i = 0; i < 6; i++) { sum += thrown(p) / 6.0; }
+    // A fire's light comes from all of its flames, and not from one ball in their middle.
+    for (var j = 0u; j < u32(F.opts.z); j++) {
+        if (lights[j].at.w != 4.0 || lights[j].wide.x < 0.0) { continue; }
+        let one = u32(lights[j].wide.x); let near = lights[j].dir.w * 0.5; var e = vec3f(0.0);
+        for (var m = 0u; m < 32u; m++) { let to = mists.ones[one].hot[m].xyz - p; e += mists.ones[one].hot[m].w * mists.ones[one].tint[m].rgb / max(dot(to, to), near * near); }
+        let to = mists.ones[one].hot[u32(min(dice().x * 32.0, 31.0))].xyz - p; let far = max(length(to), 0.00001);
+        sum += e / 32.0 * dot(lights[j].color.rgb, vec3f(1.0)) * open_way(p, to / far, far * 0.9999, false) / (4.0 * PI);
+    }
+    let old = air[id.x]; let n = min(old.w + 1.0, 10.0 + floor(F.size.w / max(F.opts.y, 1.0) + 0.5));
+    sum = rich(sum);
+    if (sum.x + sum.y + sum.z < 1e9) { air[id.x] = vec4f(mix(old.rgb, sum, 1.0 / n), n); }
+}
+// The light that one thing around a point in the air sends there, the thing picked by chance.
+fn thrown(p: vec3f) -> vec3f {
+    let r = dice(); let z = r.x * 2.0 - 1.0; let side = sqrt(max(0.0, 1.0 - z * z)); let to = vec3f(side * cos(2.0 * PI * r.y), side * sin(2.0 * PI * r.y), z);
+    let h = look(p, to);
+    if (h.t < 0.0) { return vec3f(0.0); }
+    // A lamp mirrored in metal would be a speck.
+    return min(h.glow + lamp(h, -to), vec3f(4.0)) * mist_way(p, to, h.t);
 }
 // The light that falls on a point in the air, the same from all sides: one piece of sky by chance, and one lamp. Points along
 // a ray take the lamps in turn, which is far less grainy than chance.
@@ -265,7 +314,10 @@ fn poured(p: vec3f, whose: u32) -> vec3f {
     var sum = sky(up) * open_way(p, up, 100000.0, true);
     let count = u32(F.opts.z);
     if (count > 0u) {
-        let b = beam(whose % count, p, dice());
+        let j = whose % count;
+        // The fires are in `air` already.
+        if (lights[j].at.w == 4.0 && lights[j].wide.x >= 0.0) { return sum; }
+        let b = beam(j, p, dice());
         if (max(b.e.x, max(b.e.y, b.e.z)) > 0.0) { sum += b.e * open_way(p, b.l, b.far * 0.9999, b.smoky) * f32(count) / (4.0 * PI); }
     }
     return sum;

@@ -131,8 +131,9 @@ pub struct Tracer {
     priv fogs: u64 = 0
     /// Whether the last picture had any, and its grain can be averaged with this one's.
     priv misty: bool = false
-    /// The buffers that `trace` reads, and `veil`.
-    priv reads: (Vec<u32>, Vec<u32>)
+    priv airing: bgpu.ComputePipeline
+    /// The buffers that `trace` reads, `veil`, and `airing`.
+    priv reads: (Vec<u32>, Vec<u32>, Vec<u32>)
     priv carry: bgpu.ComputePipeline
     priv blur: bgpu.ComputePipeline
     priv finish: bgpu.ComputePipeline
@@ -234,9 +235,10 @@ pub fn Tracer.new(d: bgpu.Device) -> Tracer needs { Card, std.Unsafe } {
     let steps: Vec<bgpu.Buffer> = []
     for _ in 0..STEPS { steps.push(d.create_buffer(size: 32, usage: small)) }
     Tracer {
-        reads: (reads_of(TRACE_WGSL, "trace"), reads_of(TRACE_WGSL, "veil"))
+        reads: (reads_of(TRACE_WGSL, "trace"), reads_of(TRACE_WGSL, "veil"), reads_of(TRACE_WGSL, "airing"))
         trace: d.create_compute_pipeline(label: "trace", module: trace, entry_point: "trace")
         veil: d.create_compute_pipeline(label: "veil", module: trace, entry_point: "veil")
+        airing: d.create_compute_pipeline(label: "airing", module: trace, entry_point: "airing")
         carry: d.create_compute_pipeline(label: "carry", module: carry, entry_point: "carry")
         blur: d.create_compute_pipeline(label: "smooth", module: blur, entry_point: "smooth_pass")
         finish: d.create_compute_pipeline(label: "finish", module: finish, entry_point: "finish")
@@ -464,7 +466,7 @@ priv fn Tracer.load_mists(mut t: Tracer, d: bgpu.Device, s: Stage) -> bool needs
         for k in 0..3u64 { t.fog_size[k] = most_u64(t.fog_size[k], need[k]) }
         let size = bgpu_types.Extent3d { width: t.fog_size[0].to_u32(), height: t.fog_size[1].to_u32(), depth_or_array_layers: t.fog_size[2].to_u32() }
         t.fog = [d.create_texture(label: "fog", size: size, dimension: .D3, format: .Rg8Unorm, usage: bgpu_types.TextureUsages.TEXTURE_BINDING | bgpu_types.TextureUsages.COPY_DST)]
-        t.mists = [storage(d, "mists", 16 + MOST_MISTS * 608)]
+        t.mists = [storage(d, "mists", 16 + MOST_MISTS * 1680), storage(d, "air", MOST_MISTS * 16384)]
     }
     let about: Vec<u8> = []
     for x in [n.to_u32(), 0u32, 0, 0] { about.push_u32_le(x) }
@@ -475,6 +477,8 @@ priv fn Tracer.load_mists(mut t: Tracer, d: bgpu.Device, s: Stage) -> bool needs
         for x in way_back(one, c.matrix) { about.push_u32_le(x.to_bits()) }
         for x in [first.to_f32(), c.size[0].to_f32(), c.size[1].to_f32(), c.size[2].to_f32(), c.color[0], c.color[1], c.color[2], c.thick, most(c.cell, 0.00001), 0.0f32, 0.0, 0.0] { about.push_u32_le(x.to_bits()) }
         for k in 0..32u64 { for x in [c.glow[k * 3], c.glow[k * 3 + 1], c.glow[k * 3 + 2], 0.0f32] { about.push_u32_le(x.to_bits()) } }
+        for x in hot_places(c, s.mists[i].cells) { about.push_u32_le(x.to_bits()) }
+        for k in 0..12u64 { about.push_u32_le(c.matrix[k].to_bits()) }
         let to = t.fog[0].as_image_copy()
         to.origin = .{ z: first.to_u32() }
         d.write_texture(to, s.mists[i].cells, .{ bytes_per_row: .Some(c.size[0] * 2), rows_per_image: .Some(c.size[1]) }, .{ width: c.size[0], height: c.size[1], depth_or_array_layers: c.size[2] })
@@ -484,14 +488,57 @@ priv fn Tracer.load_mists(mut t: Tracer, d: bgpu.Device, s: Stage) -> bool needs
     fresh
 }
 
+/// 32 places among the flames, each standing for as much of their light, and then the flames' colour at each. From the bottom
+/// up, as the cells lie that way.
+priv fn hot_places(c: Cloud, cells: [u8]) -> Vec<f32> {
+    let n: [u64; 3] = [c.size[0].to_u64(), c.size[1].to_u64(), c.size[2].to_u64()]
+    let out: Vec<f32> = Vec.filled(256, 0.0f32)
+    if c.lamp.len() != 7 || c.lamp[4] + c.lamp[5] + c.lamp[6] <= 0.0 { return out }
+    let s: u64 = 1
+    while n[0] / s * (n[1] / s) * (n[2] / s) > 24000 { s += 1 }
+    let (at, upto, sum): (Vec<u64>, Vec<f32>, f32) = ([], [], 0.0)
+    for z in 0..n[2] / s { for y in 0..n[1] / s { for x in 0..n[0] / s {
+        let i = (z * s + s / 2) * n[0] * n[1] + (y * s + s / 2) * n[0] + x * s + s / 2
+        let heat = cells[i * 2 + 1]
+        if heat == 0u8 { continue }
+        let g = flame_colour(c.glow, heat)
+        sum += g[0] + g[1] + g[2]
+        at.push(i)
+        upto.push(sum)
+    } } }
+    if sum <= 0.0 { return out }
+    let j: u64 = 0
+    for k in 0..32u64 {
+        while j + 1 < at.len() && upto[j] < (k.to_f32() + 0.5) / 32.0 * sum { j += 1 }
+        let i = at[j]
+        let u: [f32; 3] = [((i % n[0]).to_f32() + 0.5) / n[0].to_f32(), ((i / n[0] % n[1]).to_f32() + 0.5) / n[1].to_f32(), ((i / (n[0] * n[1])).to_f32() + 0.5) / n[2].to_f32()]
+        for r in 0..3u64 { out[k * 4 + r] = c.matrix[r * 4] * u[0] + c.matrix[r * 4 + 1] * u[1] + c.matrix[r * 4 + 2] * u[2] + c.matrix[r * 4 + 3] }
+        out[k * 4 + 3] = 1.0
+        let g = flame_colour(c.glow, cells[i * 2 + 1])
+        for r in 0..3u64 { out[128 + k * 4 + r] = g[r] / most(g[0] + g[1] + g[2], 0.000001) }
+    }
+    out
+}
+
+/// What a flame of this heat gives off, as `gas` in the shader reads it.
+priv fn flame_colour(glow: [f32], heat: u8) -> [f32; 3] {
+    let h = heat.to_f32() / 255.0 * 31.0
+    let j = least_u64(h.to_u64(), 30)
+    let f = h - j.to_f32()
+    let out: [f32; 3] = [0.0; 3]
+    for k in 0..3u64 { out[k] = glow[j * 3 + k] * (1.0 - f) + glow[j * 3 + 3 + k] * f }
+    out
+}
+
 /// The lights to use: Blender's or the studio's, and the panel's own sun.
 priv fn all_lights(s: Stage, l: Lighting) -> Vec<f32> {
     let out: Vec<f32> = []
     if !l.studio { for x in s.scene.lights { light_numbers(x, mut out) } }
-    for m in s.mists {
+    for i in 0..s.mists.len() {
+        let m = s.mists[i]
         if !m.burns() { continue }
         let q = m.cloud.lamp
-        for x in [q[0], q[1], q[2], 4.0f32, 0.0, 0.0, 1.0, q[3], q[4], q[5], q[6], 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] { out.push(x) }
+        for x in [q[0], q[1], q[2], 4.0f32, 0.0, 0.0, 1.0, q[3], q[4], q[5], q[6], 0.0, if i < MOST_MISTS { i.to_f32() } else { -1.0 }, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] { out.push(x) }
     }
     let sun = l.sun + if l.studio { 2.4 } else { 0.0 }
     if sun > 0.0 {
@@ -709,6 +756,7 @@ priv fn Tracer.tie(mut t: Tracer, d: bgpu.Device) needs { Card } {
         .{ binding: 21, resource: q.one.as_entire_binding() },
         .{ binding: 22, resource: q.mixed_paint.as_entire_binding() },
         .{ binding: 23, resource: q.sheen.as_entire_binding() },
+        .{ binding: 25, resource: t.mists[1].as_entire_binding() },
     ]
     groups.push(d.create_bind_group(layout: d.get_bind_group_layout(t.trace, 0u32), entries: those(all_, t.reads.0)))
     groups.push(d.create_bind_group(layout: d.get_bind_group_layout(t.carry, 0u32), entries: [
@@ -748,6 +796,7 @@ priv fn Tracer.tie(mut t: Tracer, d: bgpu.Device) needs { Card } {
         .{ binding: 7, resource: q.shown.as_entire_binding() },
     ]))
     groups.push(d.create_bind_group(layout: d.get_bind_group_layout(t.veil, 0u32), entries: those(all_, t.reads.1)))
+    groups.push(d.create_bind_group(layout: d.get_bind_group_layout(t.airing, 0u32), entries: those(all_, t.reads.2)))
     t.groups = move groups
 }
 
@@ -929,6 +978,11 @@ pub fn Tracer.draw(mut t: Tracer, d: bgpu.Device, s: Stage, shot: Shot, light: L
         encoder.copy_buffer_to_buffer(q.guide, 0, q.kept_guide, 0, .Some(wide * high * PER_PIXEL))
     }
     let pass = encoder.begin_compute_pass()
+    if s.mists.len() > 0 {
+        pass.set_pipeline(t.airing)
+        pass.set_bind_group(0, t.groups[4 + STEPS])
+        pass.dispatch_workgroups((least_u64(s.mists.len(), MOST_MISTS) * 16).to_u32(), 1u32)
+    }
     for _ in 1..t.slow {
         pass.set_pipeline(t.trace)
         pass.set_bind_group(0, t.groups[0])
@@ -1030,15 +1084,31 @@ test "the way back leads from where a point is to where it was" {
     assert (out[0] - 2.0).abs() < 0.0001 && out[1].abs() < 0.0001 && (out[2] - 5.0).abs() < 0.0001
 }
 
+test "a fire is a lamp of 20 numbers, and its places among the flames are where it is hot" {
+    let glow: Vec<f32> = Vec.filled(96, 0.0f32)
+    for k in 62..96u64 { glow[k] = 1.0 }
+    // Two cells, one on the other, and only the upper one burns. The box is twice as large as the unit and starts at 10.
+    let c = Cloud { matrix: [2.0, 0.0, 0.0, 10.0, 0.0, 2.0, 0.0, 10.0, 0.0, 0.0, 2.0, 10.0], size: [1u32, 1, 2], color: [0.2, 0.2, 0.2], glow, lamp: [11.0, 11.0, 11.5, 0.2, 5.0, 2.0, 1.0] }
+    let p = hot_places(c, [255u8, 0, 255, 255])
+    assert p.len() == 256
+    for k in 0..32u64 { assert p[k * 4] == 11.0 && p[k * 4 + 1] == 11.0 && p[k * 4 + 2] == 11.5 && p[k * 4 + 3] == 1.0 && (p[128 + k * 4] + p[129 + k * 4] + p[130 + k * 4] - 1.0).abs() < 0.0001 }
+    let s = Stage {}
+    for _ in 0..3u64 { s.mists.push(Mist { name: "v:Fire", cloud: c.clone(), cells: [255u8, 0, 255, 255] }) }
+    let l = all_lights(s, Lighting { sun: 1.0 })
+    assert l.len() == 80
+    for k in 0..3u64 { assert l[k * 20 + 3] == 4.0 && l[k * 20 + 8] == 5.0 && l[k * 20 + 12] == k.to_f32() }
+    assert l[63] == 1.0
+}
+
 test "each pass gets the buffers that its code reads" {
     let sorted = reads_of(TRACE_WGSL, "trace")
     let n: u32 = 0
     for x in sorted { n = n | (1u32 << x) }
-    // 0 to 19 and the sky, and not what `veil` writes.
-    assert sorted.len() == 21 && n == 0x010fffffu32
+    // 0 to 19, the sky and the light in the smoke, and not what `veil` writes.
+    assert sorted.len() == 22 && n == 0x030fffffu32
     let veil: u32 = 0
     for x in reads_of(TRACE_WGSL, "veil") { veil = veil | (1u32 << x) }
-    for x in [0u32, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 18, 19, 20, 21, 22, 23, 24] { assert veil & (1u32 << x) != 0u32 }
+    for x in [0u32, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 18, 19, 20, 21, 22, 23, 24, 25] { assert veil & (1u32 << x) != 0u32 }
     assert veil & ((1u32 << 8u32) | (1u32 << 14u32) | (1u32 << 16u32)) == 0u32
     let small = "@group(0) @binding(3) var<storage, read> cows: array<u32>;\n@group(0) @binding(5) var grass: sampler;\nfn eat() { let a = b.grass; } // grass\nfn go() {\n    eat(); let x = cows[1];\n}\n"
     assert reads_of(small, "go") == [3u32]
