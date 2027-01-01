@@ -1468,10 +1468,13 @@ class Work:
 
     def __init__(self, scene, o, kind, n):
         self.scene, self.name, self.kind, self.numbers = scene.name, o.name, kind, n
-        self.folder = tempfile.mkdtemp(prefix="bloodblender-")
-        self.since = time.monotonic()
         a = order(scene, o, kind, n)
         self.cell, self.other = a.get("cell", 0.0), a.pop("with", "")
+        self.begin(a)
+
+    def begin(self, a):
+        self.folder = tempfile.mkdtemp(prefix="bloodblender-")
+        self.since = time.monotonic()
         self.out = os.path.join(self.folder, "out.bin")
         ask = os.path.join(self.folder, "order.json")
         with open(ask, "w", encoding="utf-8") as f:
@@ -1490,17 +1493,20 @@ class Work:
         self.words.close()
         shutil.rmtree(self.folder, ignore_errors=True)
 
-    def take(self):
-        """Puts the result into the scene."""
+    def answer(self):
         self.words.seek(0)
         why = self.words.read().strip()
-        scene, o = bpy.data.scenes.get(self.scene), bpy.data.objects.get(self.name)
         if self.process.returncode or not os.path.exists(self.out):
             raise NoSim(why or f"{self.kind} did not come out right.")
+        with open(self.out, "rb") as f:
+            return f.read()
+
+    def take(self):
+        """Puts the result into the scene."""
+        data = self.answer()
+        scene, o = bpy.data.scenes.get(self.scene), bpy.data.objects.get(self.name)
         if scene is None or o is None:
             raise NoSim(f"{self.name} is gone.")
-        with open(self.out, "rb") as f:
-            data = f.read()
         put(scene, o, self.kind, self.numbers, lambda k: TAKE[self.kind](scene, o, k, data), self.cell, self.other)
 
 

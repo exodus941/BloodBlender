@@ -169,6 +169,9 @@ pub struct Tracer {
     /// Name and age of the picture on each layer.
     priv layers: Vec<(str, u64)> = []
     priv edge: u64 = 0
+    /// The sky's picture, at its own size and with light of any strength, and its name and age.
+    priv heaven: Vec<bgpu.Texture> = []
+    priv heaven_is: Vec<(str, u64)> = []
     /// The trace pass, the blur steps, then the finish.
     priv groups: Vec<bgpu.BindGroup> = []
     priv shapes: u64 = 0
@@ -319,8 +322,10 @@ priv fn normal_rows(m: [f32]) -> [f32; 12] {
 priv fn Tracer.load_pictures(mut t: Tracer, d: bgpu.Device, s: Stage) needs { Card } {
     let want: Vec<(str, u64)> = []
     let edge: u64 = 4
+    t.load_sky(d, s)
     for p in s.pictures {
         want.push((p.name.clone(), p.age))
+        if s.is_sky(p) { continue }
         edge = most_u64(edge, most_u64(p.wide.to_u64(), p.high.to_u64()))
     }
     // No more than 1.5 GB of pictures, whatever the scene holds.
@@ -334,7 +339,7 @@ priv fn Tracer.load_pictures(mut t: Tracer, d: bgpu.Device, s: Stage) needs { Ca
         t.pictures = [d.create_texture(label: "pictures", size: size, format: .Rgba8Unorm, usage: bgpu_types.TextureUsages.TEXTURE_BINDING | bgpu_types.TextureUsages.COPY_DST)]
     }
     for i in 0..want.len() {
-        if !fresh && i < t.layers.len() && t.layers[i] == want[i] { continue }
+        if s.is_sky(s.pictures[i]) || !fresh && i < t.layers.len() && t.layers[i] == want[i] { continue }
         let one = resize(s.pictures[i], edge)
         let to = t.pictures[0].as_image_copy()
         to.origin = .{ z: i.to_u32() }
@@ -342,6 +347,21 @@ priv fn Tracer.load_pictures(mut t: Tracer, d: bgpu.Device, s: Stage) needs { Ca
     }
     t.layers = move want
     t.edge = edge
+}
+
+/// The sky has a texture of its own: as sharp as it came, for stars, and nine bits a colour with a strength they share,
+/// for a moon and the dark round it in one picture. Without one there is a single black pixel.
+priv fn Tracer.load_sky(mut t: Tracer, d: bgpu.Device, s: Stage) needs { Card } {
+    let at = if s.scene.world.hdr { s.picture(s.scene.world.image) } else { Option<u64>.None }
+    let now: Vec<(str, u64)> = if at is .Some(i) { [(s.pictures[i].name.clone(), s.pictures[i].age)] } else { [("", 0u64)] }
+    if t.heaven.len() > 0 && t.heaven_is == now { return }
+    for old in t.heaven { d.destroy(old) }
+    let (w, h) = if at is .Some(i) { (s.pictures[i].wide, s.pictures[i].high) } else { (1u32, 1u32) }
+    let size = bgpu_types.Extent3d { width: w, height: h }
+    t.heaven = [d.create_texture(label: "sky", size: size, format: .Rgb9e5Ufloat, usage: bgpu_types.TextureUsages.TEXTURE_BINDING | bgpu_types.TextureUsages.COPY_DST)]
+    let blank: Vec<u8> = [0u8, 0u8, 0u8, 0u8]
+    d.write_texture(t.heaven[0].as_image_copy(), if at is .Some(i) { s.pictures[i].rgba.clone() } else { blank }, .{ bytes_per_row: .Some(w * 4u32), rows_per_image: .Some(h) }, size)
+    t.heaven_is = now
 }
 
 /// `p` stretched to a square of `edge`, smoothly.
@@ -623,6 +643,7 @@ priv fn Tracer.tie(mut t: Tracer, d: bgpu.Device) needs { Card } {
         .{ binding: 17, resource: q.kept_guide.as_entire_binding() },
         .{ binding: 18, resource: t.mists[0].as_entire_binding() },
         .{ binding: 19, resource: .TextureView(d.create_view(t.fog[0], .{ dimension: .Some(.D3) })) },
+        .{ binding: 24, resource: .TextureView(d.create_view(t.heaven[0], .{})) },
     ]))
     groups.push(d.create_bind_group(layout: d.get_bind_group_layout(t.carry, 0u32), entries: [
         .{ binding: 0, resource: t.carrying.as_entire_binding() },
@@ -673,6 +694,7 @@ priv fn Tracer.tie(mut t: Tracer, d: bgpu.Device) needs { Card } {
         .{ binding: 12, resource: .Sampler(t.sampler) },
         .{ binding: 18, resource: t.mists[0].as_entire_binding() },
         .{ binding: 19, resource: .TextureView(d.create_view(t.fog[0], .{ dimension: .Some(.D3) })) },
+        .{ binding: 24, resource: .TextureView(d.create_view(t.heaven[0], .{})) },
         .{ binding: 20, resource: q.haze.as_entire_binding() },
         .{ binding: 21, resource: q.one.as_entire_binding() },
         .{ binding: 22, resource: q.mixed_paint.as_entire_binding() },
@@ -807,8 +829,8 @@ pub fn Tracer.draw(mut t: Tracer, d: bgpu.Device, s: Stage, shot: Shot, light: L
     // The sky: Blender's world, or a soft grey room.
     let w = s.scene.world
     let k = w.strength * light.sky
-    let sky: [f32; 4] = if light.studio { [0.42 * light.sky, 0.45 * light.sky, 0.5 * light.sky, -1.0] } else if s.picture(w.image) is .Some(i) {
-        [k, k, k, i.to_f32() + if w.hdr { 1000.0 } else { 0.0 }]
+    let sky: [f32; 4] = if light.studio { [0.42 * light.sky, 0.45 * light.sky, 0.5 * light.sky, -1.0] } else if w.hdr && s.picture(w.image) is .Some(_) {
+        [k, k, k, 1.0]
     } else { [colour(w.color, 0) * k, colour(w.color, 1) * k, colour(w.color, 2) * k, -1.0] }
     let ground: [f32; 3] = if light.studio { [0.12 * light.sky, 0.115 * light.sky, 0.11 * light.sky] } else { [sky[0], sky[1], sky[2]] }
     let numbers: Vec<f32> = [

@@ -152,6 +152,8 @@ priv const LONGEST: u64 = 1500000000
     /// What the selected mesh simulates, if it can, and all there is to choose from: name, what it does, whose it is.
     pub sim: Option<Sim> = .None
     pub sims: Vec<Vec<str>> = []
+    /// The night sky that was made here, if that is what is up.
+    pub night: Sim = Sim {}
     pub sounds: Vec<Sounding> = []
     pub heard: str = ""
     /// All the settings of the camera in use.
@@ -354,9 +356,9 @@ pub fn Stage.take(mut s: Stage, kind: u32, b: [u8]) fails { Bad } {
         if std.json.encode(s.scene.materials) != before { s.paints += 1 }
         s.looks += 1
         s.places += 1
-        // Baked pages come under new names each time, so one that nothing uses is not needed again.
+        // Baked pages come under new names each time, so one that nothing uses is not needed again. Nor is a sky.
         let kept: Vec<Picture> = []
-        for p in s.pictures { if !p.name.starts_with("bake ") || s.scene.uses(p.name) { kept.push(p.clone()) } }
+        for p in s.pictures { if p.name == s.scene.world.image || !p.name.starts_with("bake ") && !p.name.starts_with("Night sky") || s.scene.uses(p.name) { kept.push(p.clone()) } }
         if kept.len() < s.pictures.len() { s.pictures = move kept }
     } else if kind == IMAGE {
         let p = read_picture(b)?
@@ -422,6 +424,9 @@ pub fn Scene.active_camera(s: Scene) -> Option<u64> {
     for i in 0..s.cameras.len() { if s.cameras[i].name == s.active { return .Some(i) } }
     .None
 }
+
+/// Whether a picture is the sky's: red, green and blue in nine bits each and five for their strength, not four bytes.
+pub fn Stage.is_sky(s: Stage, p: Picture) -> bool { s.scene.world.hdr && p.name == s.scene.world.image }
 
 pub fn Stage.picture(s: Stage, name: str) -> Option<u64> {
     if name == "" { return .None }

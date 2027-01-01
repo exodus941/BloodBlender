@@ -52,6 +52,7 @@ While the add-on is on, any AI on this computer that speaks MCP can link. For Cl
 | `change` | Builds, sets and animates. All steps work or none do, and it is one step of undo |
 | `camera_move` | Films with weight: says who holds the camera, writes the move as keyframes, and reports what that person could not do |
 | `simulate` | Makes a mesh behave like cloth, snow, honey and so on, with measured numbers |
+| `night_sky` | Gives the scene a night sky with its moonlight, or changes it |
 | `see` | Shows the AI the ray traced picture you see |
 | `undo` | Takes back the AI's last change |
 
@@ -73,6 +74,7 @@ crane shot, a film look and sound. Every part of it is an ordinary Blender thing
 | Settings, View | Looks through Blender's 3D view, any camera, or a view of your own |
 | Settings, Look | Gives it a film look: glow, grain, print colours. One tick puts the same look on Blender's own render |
 | Settings, Frame | Sets the picture's size and shape, in Blender too. Blender's view marks the frame in red |
+| Settings, Sky | Gives the scene a night: a moon, stars and clouds all round, and a lamp for the moonlight |
 | Settings, Simulate | Makes the selected mesh cloth, jelly, snow, honey, fire and more, with sliders |
 | Settings, Sound | Puts a sound at the playhead, or on every hit of what is selected, as strips on Blender's timeline |
 | Settings, Cameras and Lights | Adds them in Blender. The one in use gets tabs with all its Blender settings |

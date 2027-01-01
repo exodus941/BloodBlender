@@ -17,7 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import bpy
 from mathutils import Matrix
 
-from . import film, foley, grip, sims
+from . import film, foley, grip, night, sims
 
 PORT = 9798
 VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26")
@@ -214,6 +214,8 @@ def read_scene(names=None):
     objects = [o for o in s.objects if not names or o.name in names]
     out = {"scene": {"frames": [s.frame_start, s.frame_end], "now": s.frame_current, "fps": r.fps / r.fps_base, "picture": [r.resolution_x, r.resolution_y], "camera": s.camera.name if s.camera else None, "film": film.on(s)},
            "objects": [one(o) for o in objects[:200]], "materials": sorted({x.material.name for o in objects for x in o.material_slots if x.material})}
+    if (k := night.told(s))["kind"]:
+        out["scene"]["night_sky"] = {**({"now": k["doing"]} if k["doing"] else {}), "numbers": {x["id"]: round(x["value"], 4) for x in k["sliders"]}}
     if foley.strips(s):
         out["sounds"] = foley.told(s)
     if len(objects) > 200:
@@ -626,6 +628,9 @@ Walking is 1.2 to 1.5 m/s, a jog 2.5, a run 4 to 5. Eyes on a shoulder are about
                            over_hand_edits={"type": "boolean", "description": "Only if the person asked to change what they had set by hand."})},
     {"name": "simulate", "description": "Makes a mesh behave like something, for the whole timeline, on everything solid in the scene. It stays editable in Blender, and calling it again changes it. Prefer it to setting up physics by hand: the numbers are measured. Give things their place, size and floor first; units are real. Kinds, and the numbers each takes with [start, least, most]:\n" + "\n".join(f"{k}: {v[0].lower()}. " + ", ".join(f"{i} {[*s[1:]]} {s[0].lower()}" for i, s in v[1].items()) for k, v in sims.KINDS.items()),
      "inputSchema": schema(["object"], object=TEXT, kind={"type": "string", "enum": list(sims.KINDS)}, numbers={"type": "object", "additionalProperties": {"type": "number"}}, remove={"type": "boolean", "description": "Takes it off instead."})},
+    {"name": "night_sky", "description": "Gives the scene a night: a world with a moon, stars and clouds all round, and a sun lamp called Moonlight that shines from the moon. Calling it again changes only the numbers you give. Without any, the moon stands where the camera in use sees it, so place the camera first. Numbers: " + "; ".join(f"{i}: {s[0]}, {s[2]:g} to {s[3]:g}, usually {s[1]:g}" for i, s in night.NUMBERS.items()) + ". turn counts like a compass, 0 along +Y and 90 along +X. A night is dark: dim other lights rather than brighten it.",
+     "inputSchema": schema(numbers={"type": "object", "additionalProperties": {"type": "number"}}, remove={"type": "boolean", "description": "Brings back the world from before instead."},
+                           over_hand_edits={"type": "boolean", "description": "Only if the person asked to change what they had set by hand."})},
     {"name": "see", "description": "The picture the person sees now in the BloodBlender preview, ray traced.", "inputSchema": schema(), "annotations": {"readOnlyHint": True}},
     {"name": "undo", "description": "Takes back your last change, if nothing has been done since.", "inputSchema": schema()},
 ]
@@ -803,6 +808,8 @@ class Desk:
             return self.film(job, a)
         if name == "simulate":
             return self.simulate(job, a)
+        if name == "night_sky":
+            return self.night(job, a)
         if name != "change":
             raise Wrong(f"There is no tool {name}.")
         label = " ".join(str(a.get("label", "a change")).split())[:80]
@@ -818,6 +825,24 @@ class Desk:
         bpy.ops.ed.undo_push(message=f"{job['who']}: {label}")
         self.last, self.deep = b.hand.steps, 1
         return said(json.dumps({"done": label, "made": made}))
+
+    def night(self, job, a):
+        s, over = bpy.context.scene, bool(a.get("over_hand_edits"))
+        try:
+            if a.get("remove"):
+                if not night.take_off(s, False, over):
+                    raise Wrong("There is no night sky.")
+                there = True
+            else:
+                there = night.make(s, False, over, **a.get("numbers", {}))
+        except sims.NoSim as e:
+            raise Wrong(str(e)) from None
+        self.show("takes the night sky off" if a.get("remove") else "makes a night sky")
+        if not there:
+            return said("A rough sky shows in a moment and the sharp one within a minute. read_scene shows it under scene as night_sky, with now while it is not done.")
+        bpy.ops.ed.undo_push(message=f"{job['who']}: {'no night sky' if a.get('remove') else 'night sky'}")
+        self.last, self.deep = self.base.hand.steps, 1
+        return said("Done.")
 
     def simulate(self, job, a):
         s, o = bpy.context.scene, get(a["object"])

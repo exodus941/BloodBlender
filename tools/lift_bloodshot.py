@@ -4,7 +4,7 @@
 
 Bloodshot is a studio for Apple and Linux, written for an older Blood. This leaves its drawing side and its tests out,
 and gives the few names that moved since their new ones (vendor/bloodshot/names.txt). The code is otherwise unchanged,
-but for FIXES below.
+but for FIXES and WORDS below.
 It starts from every `bloodshot.` name in viewer/ and asks `blood check` what is still missing.
 """
 import collections, json, pathlib, re, shutil, subprocess, sys, tempfile
@@ -32,6 +32,19 @@ impl SdfField for DustSdfSphere {
 }
 ''')}
 
+# Words that are changed, and have to be there. Bloodshot's brightest stars are never smaller than a third of the moon,
+# which suits a small sky. Here they are as fine as the picture allows. And rays through clouds start at different
+# depths and take more than 24 steps, or thin clouds have stripes.
+WORDS = {
+    'shading/texture/sky_hdr_night.blood': [('clamp_finite(st.texel_rad * cells * 0.62, 0.055, 0.11, 0.07)', 'clamp_finite(st.texel_rad * cells * 0.62, 0.004, 0.11, 0.07)')],
+    'shading/texture/sky_hdr_clouds.blood': [('else if n > 24u32 { 24u32 }', 'else if n > 512u32 { 512u32 }'), ('''    for s in 0u32..steps {
+        let frac = (s.to_f32() + 0.5) * inv_steps
+''', '''    let start = cloud_hash2((dir.x * 65536.0).to_i32(), (dir.z * 65536.0).to_i32(), 7u32)
+    for s in 0u32..steps {
+        let frac = (s.to_f32() + start) * inv_steps
+''')],
+}
+
 
 def ported(text, names):
     """Without tests, and with the names of today."""
@@ -58,6 +71,9 @@ class Lift:
                 if f.name.endswith('_tests.blood') or f.name == 'package.blood': continue
                 r = f.relative_to(clone / 'src').as_posix(); t = ported(f.read_text(encoding='utf-8'), names)
                 if r in FIXES and 'struct DustSdfSphere' not in t: t = re.sub(FIXES[r][0], '', t) + FIXES[r][1]
+                for a, b in WORDS.get(r, []):
+                    if t.count(a) != 1: sys.exit(f'{r} has changed: look at WORDS')
+                    t = t.replace(a, b)
                 self.text[r], self.code[r] = t, bare(t)
                 space = re.search(r'(?m)^namespace bloodshot(?:\.([\w.]+))?', self.code[r]); space = space[1] + '.' if space and space[1] else ''
                 for n in DEF.findall(self.code[r]):

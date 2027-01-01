@@ -31,10 +31,10 @@ from gpu_extras.batch import batch_for_shader
 from mathutils import Matrix, Vector
 
 # After an update the old parts are still in memory. A part that is new has nothing to be read again.
-for _part in ("film", "grip", "sims", "foley", "mist", "strands", "welcome", "ai"):
+for _part in ("film", "grip", "sims", "foley", "mist", "strands", "welcome", "night", "ai"):
     if f"{__name__}.{_part}" in sys.modules:
         importlib.reload(sys.modules[f"{__name__}.{_part}"])
-from . import ai, film, foley, grip, mist, sims, strands, welcome
+from . import ai, film, foley, grip, mist, night, sims, strands, welcome
 
 bl_info = {
     "name": "BloodBlender",
@@ -53,6 +53,18 @@ RECORD, AGAIN, EDIT, PICK, MASTER, UNDO, REDO, CAMERA, LOOK, PICTURE, FOCUS = 22
 WANT = 10  # Asks the window for the picture it shows.
 TICK = 0.03
 LARGEST_IMAGE = 2048
+LARGEST_SKY = 8192  # Stars are small.
+
+
+def nine_bits(c):
+    """Light of any strength in four bytes: nine bits for each colour, and five for the strength they share."""
+    c = np.clip(c, 0, 65408)
+    _, e = np.frexp(c.max(axis=2))
+    e = np.clip(e, -15, 16)
+    q = np.minimum(np.ldexp(c, (9 - e)[..., None]) + 0.5, 511).astype(np.uint32)
+    return q[..., 0] | q[..., 1] << 9 | q[..., 2] << 18 | (e + 15).astype(np.uint32) << 27
+
+
 # How long nothing may have changed before materials are baked.
 CALM = 1.0
 
@@ -189,23 +201,26 @@ def send_image(image, use="color"):
         px = np.empty(w * h * image.channels, np.float32)
         image.pixels.foreach_get(px)
         px = px.reshape(h, w, image.channels)
-        step = max(1, -(-max(w, h) // LARGEST_IMAGE))
+        step = max(1, -(-max(w, h) // (LARGEST_SKY if use == "sky" else LARGEST_IMAGE)))
         px = px[::step, ::step]
         rgba = np.ones((*px.shape[:2], 4), np.float32)
         rgba[..., :min(4, image.channels)] = px[..., :4]
         if image.channels == 1:
             rgba[..., 1] = rgba[..., 2] = rgba[..., 0]
         rgba = np.nan_to_num(rgba, posinf=64.0)
-        if image.is_float and use == "sky":
-            # Bright light in 8 bits: the root of the colour, and how strong it is in alpha.
-            top = np.ceil(np.clip(rgba[..., :3].max(axis=2) / 64, 1 / 255, 1) * 255) / 255
-            rgba[..., :3] = np.sqrt(np.clip(rgba[..., :3] / (top[..., None] * 64), 0, 1))
-            rgba[..., 3] = top
+        if use == "sky":
+            c = rgba[..., :3]
+            data = nine_bits(c if image.is_float else np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4))
         elif image.is_float and use == "color":
             c = np.clip(rgba[..., :3], 0, 1)
             rgba[..., :3] = np.where(c <= 0.0031308, c * 12.92, 1.055 * c ** (1 / 2.4) - 0.055)
-        data = (np.clip(rgba, 0, 1) * 255 + 0.5).astype(np.uint8)
+        if use != "sky":
+            data = (np.clip(rgba, 0, 1) * 255 + 0.5).astype(np.uint8)
         name = image.name.encode()
+        if use == "sky":
+            # The window lets go of a sky that is no longer up, so an older one that comes back is sent again.
+            for old in [i for i, was in sent.images.items() if was[3] == "sky"]:
+                del sent.images[old]
         link.send(IMAGE, struct.pack("<I", len(name)), name, struct.pack("<II", data.shape[1], data.shape[0]), data.tobytes())
         sent.images[image.name] = key
     return image.name
@@ -523,7 +538,7 @@ def world(scene):
         env = source(n.inputs["Color"])
         if env and env.type == "TEX_ENVIRONMENT":
             out["image"] = send_image(env.image, "sky")
-            out["hdr"] = bool(out["image"] and env.image.is_float)
+            out["hdr"] = bool(out["image"])
     return out
 
 
@@ -886,6 +901,9 @@ def hear_camera(data):
     if e["what"].startswith("sim"):
         hear_sim(scene, e)
         return
+    if e["what"].startswith("sky"):
+        hear_sky(scene, e)
+        return
     if e["what"].startswith("sound"):
         hear_sound(scene, e)
         return
@@ -999,6 +1017,34 @@ def hear_sim(scene, e):
         hand.note = str(why)
 
 
+def hear_sky(scene, e):
+    """Gives the scene a night sky, turns one of its sliders, or takes it off."""
+    try:
+        if e["what"] == "sky_off":
+            if night.take_off(scene):
+                bpy.ops.ed.undo_push(message="Remove night sky in BloodBlender")
+            return
+        if night.make(scene, **({e["id"]: e["value"]} if e["what"] == "sky_set" else {})):
+            hand.turning = time.monotonic()
+    except sims.NoSim as why:
+        hand.note = str(why)
+
+
+def skied():
+    """Puts a night sky into the scene once the program has worked it out. Only the sharp one is a step of undo."""
+    try:
+        got = night.step()
+    except sims.NoSim as why:
+        hand.note, got = str(why), 0
+        changed_scene()
+        return
+    if got == 2:
+        hand.note = ""
+        bpy.ops.ed.undo_push(message="Night sky in BloodBlender")
+    if got:
+        changed_scene()
+
+
 def simulated():
     """Puts a simulation into the scene once the program has worked it out."""
     try:
@@ -1054,6 +1100,7 @@ def stepped(*_):
     global dirty_scene
     hand.moved = time.monotonic()
     welcome.tick("undo")
+    night.stop()  # A sky on its way belongs to what was just taken back.
     hand.steps += 1
     dirty_scene = True
     dirty_meshes.update(sent.meshes)
@@ -1210,7 +1257,7 @@ def push():
             link.send(DROP, key.encode())
     active = bpy.context.view_layer.objects.active
     text = json.dumps({"edit": hand.edit, "picked": active.name if active and active.select_get() else "", "word": hand.note, "one_way": one_way(deps),
-                       "grip": grip_of(scene.camera), "film": film_of(scene), "sounds": foley.told(scene), "heard": hand.heard, "sim": sims.told(active) if active and active.select_get() else None, "sims": [[k, v[0], "" if k in sims.NATIVE else "Bloodshot"] for k, v in sims.KINDS.items()], "lamp": settings(active) if active and active.type == "LIGHT" and active.select_get() else [], "name": scene.name, "objects": objects, "materials": mats, "lights": lights, "world": world(scene), "cameras": [camera(o, deps) for o in cameras()], "active": scene.camera.name if scene.camera else "", "ai": desk.linked() if desk else "", "doing": desk.doing if desk else "", "focus": scene.camera.data.dof.focus_object.name if scene.camera and scene.camera.type == "CAMERA" and scene.camera.data.dof.focus_object else "", "settings": settings(scene.camera) if scene.camera and scene.camera.type == "CAMERA" else [],
+                       "grip": grip_of(scene.camera), "film": film_of(scene), "sounds": foley.told(scene), "heard": hand.heard, "night": night.told(scene), "sim": sims.told(active) if active and active.select_get() else None, "sims": [[k, v[0], "" if k in sims.NATIVE else "Bloodshot"] for k, v in sims.KINDS.items()], "lamp": settings(active) if active and active.type == "LIGHT" and active.select_get() else [], "name": scene.name, "objects": objects, "materials": mats, "lights": lights, "world": world(scene), "cameras": [camera(o, deps) for o in cameras()], "active": scene.camera.name if scene.camera else "", "ai": desk.linked() if desk else "", "doing": desk.doing if desk else "", "focus": scene.camera.data.dof.focus_object.name if scene.camera and scene.camera.type == "CAMERA" and scene.camera.data.dof.focus_object else "", "settings": settings(scene.camera) if scene.camera and scene.camera.type == "CAMERA" else [],
                        "size": [scene.render.resolution_x, scene.render.resolution_y, scene.render.resolution_percentage],
                        "output": [int(v * scene.render.resolution_percentage / 100) for v in (scene.render.resolution_x, scene.render.resolution_y)]})
     if text != sent.scene:
@@ -1406,6 +1453,7 @@ def tick():
             desk.step()
         if not busy():
             simulated()
+            skied()
         asked = []
         while not link.heard.empty():
             asked.append(link.heard.get_nowait())
@@ -1768,6 +1816,7 @@ def unregister():
     bpy.app.handlers.frame_change_post.remove(framed)
     bpy.app.handlers.load_post.remove(loaded)
     bpy.app.handlers.save_pre.remove(saving)
+    night.stop()
     sims.stop()
     bpy.types.SpaceView3D.draw_handler_remove(drawn, "WINDOW")
     redraw()

@@ -91,7 +91,7 @@ pub enum Msg {
     Frame, Do(Job), Open(Drawer), Bar, Play, Seek(f32)
     AddCamera, AddLight(u64), SetLamp(u64, f32), Studio, Focus(bool), SeatLens(f32), Side(u64, u32), Shape(u32), Set(u64, f32), Hands(bool)
     Tool(u32), Master(u32), Back, Again, Escape, Hush(u64)
-    Ask(Ask), Tab(u64), Stock(u64), Film(f32), Filmed(bool), Kind(u64), Tune(u64, f32), Sound(bool), Listen(u64), Silence, Sim(u64), Simmed(u64, f32), Unsim, Hold(u64), Shake(f32), Retake, LetGo, Lead(Lead)
+    Ask(Ask), Tab(u64), Stock(u64), Film(f32), Filmed(bool), Kind(u64), Tune(u64, f32), Sound(bool), Listen(u64), Silence, Night, Skied(u64, f32), Day, Sim(u64), Simmed(u64, f32), Unsim, Hold(u64), Shake(f32), Retake, LetGo, Lead(Lead)
 }
 
 /// Everything the window draws from.
@@ -191,6 +191,8 @@ pub struct Look {
     priv before: Option<(u32, f32)> = .None
     pub sim: Option<Sim> = .None
     pub sims: Vec<Vec<str>> = []
+    /// The night sky in Blender, with its sliders; without a kind if there is none.
+    pub night: Sim = Sim {}
     /// The sounds on the timeline, the one that is picked by its name, or empty for the next one, and what it is:
     /// its kind, then pitch, seconds, room and volume.
     pub sounds: Vec<Sounding> = []
@@ -628,7 +630,7 @@ priv fn drawer(s: Look, mut v: ui.View<Msg>) {
     v.scroll("drawer", ui.Box { style: side, w: .Fixed { pt: PANEL }, h: .Fill, gap: 24.0 }) { mut v => exports(s, mut v) }
 }
 
-priv const TABS: [str; 18] = ["View", "Look", "Frame", "Cameras", "Grip", "Lens", "Sensor", "Focus", "Guides", "Display", "Lights", "Power", "Shape", "Influence", "Shadow", "Simulate", "Sound", "App"]
+priv const TABS: [str; 19] = ["View", "Look", "Frame", "Cameras", "Grip", "Lens", "Sensor", "Focus", "Guides", "Display", "Lights", "Power", "Shape", "Influence", "Shadow", "Sky", "Simulate", "Sound", "App"]
 priv const TAB_CAMERAS: u64 = 3
 priv const TAB_GRIP: u64 = 4
 priv const TAB_LENS: u64 = 5
@@ -641,9 +643,10 @@ priv const TAB_POWER: u64 = 11
 priv const TAB_SHAPE: u64 = 12
 priv const TAB_INFLUENCE: u64 = 13
 priv const TAB_SHADOW: u64 = 14
-priv const TAB_SIM: u64 = 15
-priv const TAB_SOUND: u64 = 16
-priv const TAB_APP: u64 = 17
+priv const TAB_SKY: u64 = 15
+priv const TAB_SIM: u64 = 16
+priv const TAB_SOUND: u64 = 17
+priv const TAB_APP: u64 = 18
 /// The least a tab is wide, which the longest name fits.
 priv const TAB_WIDE: f32 = 64.0
 
@@ -667,12 +670,12 @@ pub fn tab_of(id: str, lamp: bool) -> u64 {
 /// selected.
 priv fn Look.has_tab(s: Look, i: u64) -> bool {
     if i >= TAB_GRIP && i < TAB_LIGHTS { return s.connected && s.master != 0u32 && s.knobs.eye == 2u32 && s.settings.len() > 0 }
-    if i > TAB_LIGHTS && i < TAB_SIM { return s.connected && s.master != 0u32 && s.lamp.len() > 0 }
+    if i > TAB_LIGHTS && i < TAB_SKY { return s.connected && s.master != 0u32 && s.lamp.len() > 0 }
     true
 }
 
 /// The tab on show. One that has gone gives way to the list it belongs to.
-pub fn Look.shown_tab(s: Look) -> u64 { if s.has_tab(s.tab) { s.tab } else if s.tab > TAB_LIGHTS && s.tab < TAB_SIM { TAB_LIGHTS } else { TAB_CAMERAS } }
+pub fn Look.shown_tab(s: Look) -> u64 { if s.has_tab(s.tab) { s.tab } else if s.tab > TAB_LIGHTS && s.tab < TAB_SKY { TAB_LIGHTS } else { TAB_CAMERAS } }
 
 /// The tabs, in as many rows as the width needs, with the rows about as long as each other. The one on show has the
 /// colour of what is below, and a red line under it.
@@ -738,9 +741,10 @@ priv fn settings(s: Look, mut v: ui.View<Msg>) {
     if tab == TAB_GRIP { grip_settings(s, mut v); return }
     if tab >= TAB_LENS && tab < TAB_LIGHTS { camera_settings(s, tab, mut v); return }
     if tab == TAB_LIGHTS { if !out_of_hand(s, mut v) { light_settings(s, mut v) }; return }
+    if tab == TAB_SKY { if !out_of_hand(s, mut v) { sky_settings(s, mut v) }; return }
     if tab == TAB_SOUND { if !out_of_hand(s, mut v) { sound_settings(s, mut v) }; return }
     if tab == TAB_SIM { if !out_of_hand(s, mut v) { sim_settings(s, mut v) }; return }
-    if tab > TAB_LIGHTS && tab < TAB_SIM {
+    if tab > TAB_LIGHTS && tab < TAB_SKY {
         v.col("light", ui.Box { gap: 12.0 }) { mut v => heading(mut v, s.picked); setting_rows(mut v, s.lamp, true, tab) }
         return
     }
@@ -891,6 +895,37 @@ priv fn dialled(mut v: ui.View<Msg>, key: str, label: str, value: str, at: f32, 
     }
 }
 
+priv fn slid(sky: bool, i: u64, x: f32) -> Msg { if sky { Msg.Skied(i, x) } else { Msg.Simmed(i, x) } }
+
+/// A slider or a tick for each number of something that was worked out: the sky, or what is selected.
+priv fn sliders(mut v: ui.View<Msg>, sim: Sim, sky: bool) {
+    for i in 0..sim.sliders.len() {
+        let x = sim.sliders[i]
+        if x.kind == "BOOLEAN" { ui.kit.checkbox(mut v, "set$i", x.label, if x.value > 0.5 { .Checked } else { .Unchecked }, slid(sky, i, 1.0 - x.value), .Dark); continue }
+        // What spans hundreds times itself is walked by its powers.
+        let wide = x.low > 0.0 && x.high / x.low >= 50.0
+        let (low, high, at) = if wide { (std.f32.log10(x.low), std.f32.log10(x.high), std.f32.log10(most(x.value, x.low))) } else { (x.low, x.high, x.value) }
+        dialled(mut v, "set$i", x.label, if x.kind == "INT" { "${std.f32.round(x.value).to_i64()}" } else if x.high >= 5.0 { figure(x.value) } else { fine(x.value) }, at, ui.kit.SliderSpec { min: low, max: high, step: if x.kind == "INT" && !wide { 1.0 } else { (high - low) / 200.0 }, width: INNER }, |q| slid(sky, i, if wide { std.f32.pow(10.0, q) } else { q }))
+    }
+}
+
+/// A night for the scene: the moon, the stars and the clouds.
+priv fn sky_settings(s: Look, mut v: ui.View<Msg>) {
+    let muted = ink(mut v, 12.0, 0u8, ui.Theme.dark().muted)
+    v.col("sky", ui.Box { gap: 12.0 }) { mut v =>
+        heading(mut v, "Night sky")
+        if s.night.kind == "" {
+            v.text_box("about", "A moon, stars and clouds all round. Blender gets them as its world, with a lamp for the moonlight. Your own world is kept.", .Fill, .Hug, muted)
+            press(mut v, "add", "Add a night sky", ICON_MOON, false, .Fill, Msg.Night)
+        } else {
+            if s.night.doing != "" { v.text_box("doing", "${s.night.doing}. It gets sharper once it is done.", .Fill, .Hug, muted) }
+            sliders(mut v, s.night, true)
+            press(mut v, "off", "Remove", ICON_X, false, .Fill, Msg.Day)
+        }
+        v.text_box("credit", "The sky is from Anomaly's Bloodshot", .Fill, .Hug, muted)
+    }
+}
+
 /// What the selected mesh behaves like, and how.
 priv fn sim_settings(s: Look, mut v: ui.View<Msg>) {
     let t = ui.Theme.dark()
@@ -923,14 +958,7 @@ priv fn sim_settings(s: Look, mut v: ui.View<Msg>) {
         }
         if sim.kind == "" { v.text_box("hint", "Play the timeline from its start to see it move. The floor and the other things are solid.", .Fill, .Hug, muted); return }
         for x in s.sims { if x.len() == 3 && x[0] == sim.kind { v.text_box("about", if sim.doing != "" { "${sim.doing}. It appears here once it is done." } else { x[1].clone() }, .Fill, .Hug, muted) } }
-        for i in 0..sim.sliders.len() {
-            let x = sim.sliders[i]
-            if x.kind == "BOOLEAN" { ui.kit.checkbox(mut v, "set$i", x.label, if x.value > 0.5 { .Checked } else { .Unchecked }, Msg.Simmed(i, 1.0 - x.value), .Dark); continue }
-            // What spans hundreds times itself is walked by its powers.
-            let wide = x.low > 0.0 && x.high / x.low >= 50.0
-            let (low, high, at) = if wide { (std.f32.log10(x.low), std.f32.log10(x.high), std.f32.log10(most(x.value, x.low))) } else { (x.low, x.high, x.value) }
-            dialled(mut v, "set$i", x.label, if x.kind == "INT" { "${std.f32.round(x.value).to_i64()}" } else if x.high >= 5.0 { figure(x.value) } else { fine(x.value) }, at, ui.kit.SliderSpec { min: low, max: high, step: if x.kind == "INT" && !wide { 1.0 } else { (high - low) / 200.0 }, width: INNER }, |q| Msg.Simmed(i, if wide { std.f32.pow(10.0, q) } else { q }))
-        }
+        sliders(mut v, sim, false)
         press(mut v, "off", "Remove", ICON_X, false, .Fill, Msg.Unsim)
         if sim.note != "" { v.text_box("note", sim.note, .Fill, .Hug, muted) }
         v.text_box("credit", "The solvers and the measured numbers are from Anomaly's Bloodshot", .Fill, .Hug, muted)
@@ -1207,6 +1235,20 @@ pub fn on(mut s: Look, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
             next.sliders[i].value = if sim.sliders[i].kind == "INT" { std.f32.round(x) } else { x }
             s.order = .Some(Order { what: "sim_set", name: s.picked.clone(), id: sim.sliders[i].id.clone(), value: next.sliders[i].value })
             s.sim = .Some(next)
+        }
+        .Night => {
+            s.order = .Some(Order { what: "sky" })
+            s.night = Sim { kind: "Night sky", doing: "Working out the sky" }
+        }
+        .Skied(i, x) => if i < s.night.sliders.len() {
+            let next = s.night.clone()
+            next.sliders[i].value = if next.sliders[i].kind == "INT" { std.f32.round(x) } else { x }
+            s.order = .Some(Order { what: "sky_set", id: next.sliders[i].id.clone(), value: next.sliders[i].value })
+            s.night = next
+        }
+        .Day => {
+            s.order = .Some(Order { what: "sky_off" })
+            s.night = Sim {}
         }
         .Unsim => {
             s.order = .Some(Order { what: "sim_off", name: s.picked.clone() })

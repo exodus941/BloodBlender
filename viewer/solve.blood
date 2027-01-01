@@ -5,7 +5,8 @@
 /// `dust`: how many frames, then for each its size in cells, its low corner, its cell, and a density each. `break`: how
 /// many pieces, then for each its middle, its corners, its triangles and whether each is a new face; then the pairs that
 /// touch, their area and middle. `arc`: a mesh, with how bright and how late each corner is. `frost`: width, height,
-/// then for each pixel when it freezes, how thick it gets, and a slope either way.
+/// then for each pixel when it freezes, how thick it gets, and a slope either way. `sky`: width, height, then red, green
+/// and blue of each pixel from the bottom left, all round, as Blender lays out a sky picture.
 namespace bloodblender
 
 /// Something solid, as a mesh around its own middle and the path it takes: place and rotation (x, y, z, w) a frame.
@@ -58,6 +59,14 @@ namespace bloodblender
     pub to: Vec<f32> = [0.0, 0.0, 0.0]
     pub thick: f32 = 0.0
     pub size: u32 = 512
+    /// A night sky, with its moon towards `to`: how much of the moon is lit, how many times its real size it is, stars,
+    /// the glow over the horizon, how much of the sky has clouds, and high thin ones.
+    pub phase: f32 = 1.0
+    pub large: f32 = 1.0
+    pub stars: f32 = 1.0
+    pub airglow: f32 = 1.0
+    pub clouds: f32 = 0.0
+    pub wisps: f32 = 0.0
     /// A fire: how fast its gas rises, how tall it gets, how wild it is, how much it smokes. A burst goes off at once.
     pub rise: f32 = 1.2
     pub height: f32 = 2.0
@@ -408,6 +417,27 @@ priv fn frost(o: SolveOrder, mut t: Tape) -> Option<str> {
     .None
 }
 
+/// A night all round, twice as wide as high. The middle of the picture is its Z, and X in Blender.
+priv fn night(o: SolveOrder, mut t: Tape) -> Option<str> {
+    let high = if o.size < 64u32 { 64u32 } else if o.size > 4096u32 { 4096u32 } else { o.size }
+    if o.to.len() < 3 { return .Some("The moon has no direction.") }
+    let sky = bloodshot.PhysicalSkyOptions.moonlit_night()
+    sky.night = .Some(bloodshot.NightSkyOptions {
+        moon: .Some(bloodshot.MoonOptions { dir: .Some(bloodshot.v3(o.to[1], o.to[2], o.to[0])), angular_radius_deg: 0.26 * o.large, phase: o.phase })
+        airglow: o.airglow
+        stars: .Some(bloodshot.StarfieldOptions { intensity: o.stars, seed: o.seed })
+    })
+    sky.clouds = bloodshot.CloudLayerOptions { coverage: o.clouds, cirrus: o.wisps, march_steps: .Some(if high > 1024u32 { 64u32 } else { 16u32 }), seed: o.seed }
+    let m = bloodshot.bake_physical_sky(high * 2u32, high, sky)
+    let (w, h) = (high.to_u64() * 2, high.to_u64())
+    t.n(high * 2u32)
+    t.n(high)
+    for y in 0..h {
+        for x in 0..w { let i = (h - 1 - y) * w + x; t.f(m.r[i]); t.f(m.g[i]); t.f(m.b[i]) }
+    }
+    .None
+}
+
 /// The card, without a window.
 priv fn on_card(o: SolveOrder, mut t: Tape) -> Option<str> needs { Card, std.Unsafe, std.sys.Host } {
     let instance = open_graphics()
@@ -504,6 +534,7 @@ pub fn solve(order: str, to: str) -> Option<str> needs { Card, std.Unsafe, std.s
         "break" => broken(o, mut t)
         "arc" => arc(o, mut t)
         "frost" => frost(o, mut t)
+        "sky" => night(o, mut t)
         _ => Option.Some("There is no solver called ${o.what}.")
     }
     if why is .Some(_) { return why }
@@ -543,6 +574,27 @@ test "a tilted cube is filled as well as a straight one" {
     for k in 0..8u64 { let (x, z) = (v[k * 3], v[k * 3 + 2]); tilted.push(x * c + z * s); tilted.push(v[k * 3 + 1]); tilted.push(z * c - x * s) }
     let ps = filling(SolveOrder { verts: tilted, tris: i, turn: [0.0, 0.31622777, 0.0, 0.94868330] }, 0.1)
     assert ps.len() > 900 && ps.len() < 1100
+}
+
+/// The brightest place of a sky: how far along and how far up, from 0 to 1.
+priv fn brightest(to: Vec<f32>) -> (f32, f32) {
+    let t = Tape {}
+    let _ = night(SolveOrder { size: 64, to: to.clone(), stars: 0.0, large: 12.0 }, mut t)
+    let (best, at): (f32, u64) = (-1.0, 0)
+    for i in 0..128u64 * 64 {
+        let u: u32 = 0
+        for b in 0..4u64 { u = u | (t.data[8 + i * 12 + b].to_u32() << (b.to_u32() * 8u32)) }
+        if f32.from_bits(u) > best { best = f32.from_bits(u); at = i }
+    }
+    ((at % 128).to_f32() / 128.0, (at / 128).to_f32() / 64.0)
+}
+
+test "the moon stands where Blender looks for it" {
+    // In Blender's sky pictures X is the middle, Y a quarter to the left of it, and up is the last row.
+    let (x, h) = brightest([0.8660254, 0.0, 0.5])
+    assert (x - 0.5).abs() < 0.03 && (h - 0.6667).abs() < 0.04
+    let (y, _) = brightest([0.0, 0.8660254, 0.5])
+    assert (y - 0.25).abs() < 0.03
 }
 
 test "a place goes round and comes back" {

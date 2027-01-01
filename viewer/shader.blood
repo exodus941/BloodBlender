@@ -72,6 +72,7 @@ struct Mist {
 struct Mists { count: vec4u, ones: array<Mist> }
 @group(0) @binding(18) var<storage, read> mists: Mists;
 @group(0) @binding(19) var fog: texture_3d<f32>; // how thick, how hot
+@group(0) @binding(24) var heaven: texture_2d<f32>; // the sky, all round, from the lowest row up
 @group(0) @binding(20) var<storage, read_write> haze: array<vec4f>;
 @group(0) @binding(21) var<storage, read_write> bare: array<vec4f>;
 @group(0) @binding(22) var<storage, read> bare_paint: array<vec4f>;
@@ -114,10 +115,11 @@ fn picture(layer: f32, uv: vec2f) -> vec4f { return textureSampleLevel(pictures,
 
 fn sky(d: vec3f) -> vec3f {
     if (F.sky.w >= 0.0) {
-        let uv = vec2f(fract(atan2(d.y, -d.x) / (2.0 * PI) + 0.5 + F.ground.w), asin(clamp(d.z, -1.0, 1.0)) / PI + 0.5);
-        // Layer 1000 and up holds bright light: the root of the colour, with its strength in alpha.
-        if (F.sky.w >= 1000.0) { let c = picture(F.sky.w - 1000.0, uv); return c.rgb * c.rgb * c.a * 64.0 * F.sky.rgb; }
-        return linear(picture(F.sky.w, uv).rgb) * F.sky.rgb;
+        // As in Blender: the middle of the picture lies along X, and it turns to the left from there.
+        let uv = vec2f(fract(0.5 - atan2(d.y, d.x) / (2.0 * PI)), asin(clamp(d.z, -1.0, 1.0)) / PI + 0.5);
+        // Straight up must not run into straight down.
+        let edge = 0.5 / f32(textureDimensions(heaven).y);
+        return textureSampleLevel(heaven, smooth_, vec2f(uv.x, clamp(uv.y, edge, 1.0 - edge)), 0.0).rgb * F.sky.rgb;
     }
     return mix(F.ground.rgb, F.sky.rgb, smoothstep(-0.25, 0.35, d.z));
 }
