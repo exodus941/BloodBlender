@@ -739,11 +739,18 @@ class Desk:
             def handle_error(self, *_):
                 """An AI that hangs up in the middle is nothing to report in Blender's console."""
 
+        self.door, self.tried = lambda: Server(("127.0.0.1", PORT), Handler), 0.0
+        self.unlock()
+
+    def unlock(self):
+        """Another Blender may have the port, or one that was closed just now. `step` then tries again each second."""
+        first, self.tried = not self.tried, time.monotonic()
         try:
-            self.server = Server(("127.0.0.1", PORT), Handler)
+            self.server = self.door()
             threading.Thread(target=self.server.serve_forever, daemon=True).start()
         except OSError as e:
-            print("BloodBlender: no AI can link,", e)
+            if first:
+                print("BloodBlender: no AI can link yet,", e)
 
     def call(self, who, name, a):
         done = threading.Event()
@@ -762,6 +769,8 @@ class Desk:
 
     def step(self):
         """One job, on Blender's thread. True if there was one."""
+        if self.server is None and time.monotonic() - self.tried > 1:
+            self.unlock()
         if self.doing and time.monotonic() > self.until:
             self.doing = ""
             self.base.changed_scene()

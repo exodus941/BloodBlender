@@ -40,7 +40,7 @@ bl_info = {
     "name": "BloodBlender",
     "description": "Ray traced preview beside Blender, with .blood, video and EXE export",
     "author": "BloodBlender",
-    "version": (1, 2, 0),
+    "version": (1, 2, 1),
     "blender": (4, 2, 0),
     "location": "View3D > Sidebar > Blood",
     "category": "3D View",

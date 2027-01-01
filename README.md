@@ -2,10 +2,10 @@
 
 # BloodBlender
 
-**The missing two-way bridge between Blender and [Blood](https://github.com/anomalyco/blood).**
+**The missing three-way bridge between AI, [Blood](https://github.com/anomalyco/blood) and Blender.**
 
-Move something in Blender and it moves in a live, ray traced window. Move it in that window and it moves in Blender.
-People and AIs work on the same scene, with the same parts, at the same time.
+An AI writes a scene as Blood code. It plays at once in a live, ray traced window, and lands in Blender as ordinary, editable
+things. Change something in Blender or in the window, and it changes in all three.
 
 ![A flower of red metal petals and chrome balls between four fire bowls, playing in BloodBlender's window](docs/bloom-window.png)
 
@@ -19,7 +19,7 @@ only gets to look at it. BloodBlender puts both on one scene:
 
 - **More control over the result, for both.** Every object, light, camera, modifier and keyframe stays a separate,
   editable thing. Nothing arrives as one finished block that you can only take or leave.
-- **One standard format that works both ways.** An AI links over MCP and animates with Blender's own objects,
+- **One standard format that works every way.** An AI links over MCP and animates with Blender's own objects,
   modifiers, nodes and keyframes. You open them in Blender like anything you made yourself, and the AI reads your
   changes back.
 - **Code and scene are one.** An AI can write a whole scene in Blood. It plays at once, lands in Blender as things you can edit,

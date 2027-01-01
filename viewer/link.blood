@@ -9,22 +9,36 @@ pub linear struct Line {
     pub connected: bool = false
     priv listener: Vec<std.os.Fd> = []
     priv talk: Vec<std.os.Fd> = []
+    /// Whether it is meant to listen, and when that was tried last.
+    priv wanted: bool = false
+    priv tried: u64 = 0
 }
 
 /// A line that is not listening, for a packaged scene.
 pub fn Line.silent() -> Line { Line {} }
 
-/// Fails if another window already has the port.
-pub fn Line.open() -> Line needs { std.sys.Net } fails { std.sys.IoError } {
-    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(PORT), std.sys.ListenOptions {})?
-    let ready = try { std.sys.Net.set_nonblocking(fd, true)? }
-    if ready is .Err(e) {
-        let _ = try { std.sys.Net.close(move fd)? }
-        fail e
-    }
-    let l = Line.silent()
-    l.listener.push(move fd)
+/// Another window may have the port, or one that was closed just now. `retry` then gets it once it is free.
+pub fn Line.open() -> Line needs { std.sys.Net } {
+    let l = Line { wanted: true }
+    l.unlock()
     l
+}
+
+/// Whether Blender could reach this window.
+pub fn Line.listening(l: Line) -> bool { l.listener.len() > 0 }
+
+/// Tries for the port again, once a second. The answer is whether it came free now.
+pub fn Line.retry(mut l: Line, now: u64) -> bool needs { std.sys.Net } {
+    if !l.wanted || l.listening() || now - l.tried < 1000000000 { return false }
+    l.tried = now
+    l.unlock()
+    l.listening()
+}
+
+priv fn Line.unlock(mut l: Line) needs { std.sys.Net } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(PORT), std.sys.ListenOptions {}) catch { _ => return }
+    if (try { std.sys.Net.set_nonblocking(fd, true)? }) is .Err(_) { let _ = try { std.sys.Net.close(move fd)? }; return }
+    l.listener.push(move fd)
 }
 
 pub fn Line.close(move l: Line) needs { std.sys.Net } {

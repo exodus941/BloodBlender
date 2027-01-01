@@ -47,6 +47,8 @@ priv fn picked_camera(s: Stage, k: Knobs) -> Option<u64> {
     if k.camera > 0u32 && k.camera.to_u64() <= s.scene.cameras.len() { .Some(k.camera.to_u64() - 1) } else { s.scene.active_camera() }
 }
 
+priv const TAKEN: str = "Another BloodBlender window is already listening to Blender"
+
 /// Whether a video looks through a camera. It does if there is one, unless a view was set by hand here.
 priv fn through_camera(s: Stage, k: Knobs) -> bool { k.eye != 0u32 && picked_camera(s, k) is .Some(_) }
 
@@ -488,6 +490,7 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
         }
         if !open { return 0u8 }
 
+        if line.retry(std.perf.now_ns()) && look.note == TAKEN { look.note = "" }
         // Blender has to wait while a video is made of what it sent.
         let heard = !reel.on && !still.on && line.listen(mut arriving, mut stage)
         if line.connected && !look.connected { let _ = line.tell(MASTER, [look.master.to_u8(), if look.knobs.eye != 0u32 { 1u8 } else { 0u8 }]) }
@@ -1012,9 +1015,8 @@ pub fn window(rehearsal: Option<Rehearsal>, start_hidden: bool) -> u8 needs { Ar
     let t = Tracer.new(device)
     if rehearsal is .Some(_) { t.slow = std.text.parse_u64(std.sys.Env.var("BLOODBLENDER_SLOW") ?? "1") catch { _ => 1 } }
     let live = if rehearsal is .Some(_) { scene == "live" } else { !look.alone }
-    let line = if !live { Line.silent() } else {
-        Line.open() catch { _ => { look.note = "Another BloodBlender window is already listening to Blender"; Line.silent() } }
-    }
+    let line = if live { Line.open() } else { Line.silent() }
+    if live && !line.listening() { look.note = TAKEN.clone() }
     let pipe = Pipe.idle()
     let door = if live { Door.open() } else { Door.shut() }
     let kitchen = Kitchen {}

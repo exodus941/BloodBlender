@@ -28,18 +28,25 @@ pub struct Door {
     priv session: str = ""
     priv last: u64 = 0
     priv made: u64 = 0
+    /// Whether it is meant to be open, and when that was tried last.
+    priv wanted: bool = false
+    priv tried: u64 = 0
 }
 
 /// One that nobody can come in by.
 pub fn Door.shut() -> Door { Door {} }
 
-/// Opens it, unless another window has the port. Then there is none.
+/// Opens it. Another window may have the port, or one that was closed just now. `listen` then tries again each second.
 pub fn Door.open() -> Door needs { std.sys.Net } {
-    let d = Door {}
-    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(DOOR), std.sys.ListenOptions {}) catch { _ => return d }
-    if (try { std.sys.Net.set_nonblocking(fd, true)? }) is .Err(_) { std.sys.Net.close_quiet(move fd); return d }
-    d.listener.push(move fd)
+    let d = Door { wanted: true }
+    d.unlock()
     d
+}
+
+priv fn Door.unlock(mut d: Door) needs { std.sys.Net } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(DOOR), std.sys.ListenOptions {}) catch { _ => return }
+    if (try { std.sys.Net.set_nonblocking(fd, true)? }) is .Err(_) { std.sys.Net.close_quiet(move fd); return }
+    d.listener.push(move fd)
 }
 
 pub fn Door.close(move d: Door) needs { std.sys.Net } {
@@ -104,7 +111,12 @@ priv fn words_of(text: Option<str>) -> str { if text is .Some(t) { std.json.deco
 
 /// Answers what can be answered at once. The rest comes back: who asked, by a number, and what.
 pub fn Door.listen(mut d: Door, now: u64) -> Option<(u64, Wish)> needs { Around, std.sys.Host } {
-    if d.listener.len() == 0 { return .None }
+    if d.listener.len() == 0 {
+        if !d.wanted || now - d.tried < 1000000000 { return .None }
+        d.tried = now
+        d.unlock()
+        if d.listener.len() == 0 { return .None }
+    }
     for _ in 0..4u64 {
         let fd = std.sys.Net.accept_nonblocking(d.listener[0]) catch { _ => break }
         let _ = try { std.sys.Net.set_nonblocking(fd, true)? }
