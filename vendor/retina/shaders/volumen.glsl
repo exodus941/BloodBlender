@@ -45,6 +45,7 @@ struct NieblaG {
   vec4 brillo[32];     // what a metre of flame gives off, from the coolest to the hottest
 };
 layout(buffer_reference, scalar) readonly buffer Nieblas { uvec4 cuantas; NieblaG d[]; };
+const float FUEGO_MATE = .25;   // from this width on, a shine takes its fire from the lamp
 bool g_sin_niebla = false;
 vec2 niebla_celda(uint desde, uvec3 n, uvec3 c) {
   uint i = (min(c.z, n.z - 1u) * n.y + min(c.y, n.y - 1u)) * n.x + min(c.x, n.x - 1u), w = Uints(T_.nieblas).d[desde + i / 2u] >> ((i & 1u) * 16u);
@@ -82,7 +83,7 @@ vec4 niebla(vec3 o, vec3 d, float t, bool llamas) {
     for (float i = 0.; i < n && paso > .004; i++) {
       vec2 x = niebla_en(k, o + d * (c.x + (i + u) * h)); if (x.x + x.y <= 0.) continue;
       float para = x.x * N.d[k].cuerpo.w, queda = exp(-para * h); vec3 da = vec3(0.);
-      if (llamas && x.y > .002) { float q = x.y * 31.; uint j = uint(min(q, 30.)); da = mix(N.d[k].brillo[j].rgb, N.d[k].brillo[j + 1u].rgb, q - float(j)) * h; }
+      if (llamas && x.y > .002) { float q = x.y * 31.; uint j = uint(min(q, 30.)); da = mix(N.d[k].brillo[j].rgb, N.d[k].brillo[j + 1u].rgb, q - float(j)) * (para * h > .001 ? (1. - queda) / para : h); }
       L += paso * (da + N.d[k].cuerpo.rgb * N.d[k].ambiente.rgb * (1. - queda)); paso *= queda;
     }
   }

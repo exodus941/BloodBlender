@@ -39,7 +39,9 @@ float caida_lampara(LamparaG l, uint marcas, float t) {
 // lámpara sin importancia múltiple no sale en los rebotes, así que ahí no se ve. En capas() esa rugosidad ya no se distingue de 0,03.
 const float ESPEJO = .00376;
 bvec2 g_espejo = bvec2(false);   // si lo son el brillo de la base y el del barniz, en el choque de ahora
+// BloodBlender: a fire is seen in what shines, and only its lamp lights what is dull. From this width on a shine counts as dull.
 Capas sin_espejos(Capas c) {
+  if (T_.nieblas != 0ul) { if (c.a < FUEGO_MATE) c.mas = vec3(0.); if (c.ac < FUEGO_MATE) c.ac = 1e9; return c; }
   if (g_espejo.x) c.mas = vec3(0.);
   if (g_espejo.y) c.ac = 1e9;   // un lóbulo tan ancho no brilla en ninguna parte, y lo que el barniz quita debajo no cambia
   return c;

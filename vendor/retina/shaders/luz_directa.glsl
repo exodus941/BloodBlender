@@ -223,6 +223,7 @@ vec3 luz_directa(vec3 p, vec3 ng, mat3 B, vec3 wo, Capas c, int modo, float sin_
 #ifdef LUCES_BLENDER
     LamparaG l = lampara(i);
     if (L_TOPES && !recibe_lampara(l.tipo, g_rebote_luz)) continue;
+    if (T_.nieblas != 0ul && modo == 4 && L_DIRECTAS && (l.tipo & L_SIN_MIS) != 0u) continue;   // glass sees the flames themselves
     vec3 luz = toma_lampara_blender(l, p, d, t, pl); g_sin_niebla = L_DIRECTAS && (l.tipo & L_SIN_MIS) != 0u;
 #else
     vec3 luz = toma_lampara(lampara(i), p, d, t, pl);

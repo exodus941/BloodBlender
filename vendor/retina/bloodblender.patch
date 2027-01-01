@@ -11,8 +11,22 @@ index 9a469f3..a16b522 100644
  };
  // Por dónde empieza lo que ve la cámara en un rayo suyo: `d` es su dirección, de largo 1, y `eje` hacia donde mira la cámara. El plano
  // cercano va medido sobre el eje, y todos los rayos de la cámara (trazador, movimiento, cristal, faroles) cortan aquí, por el mismo
+diff --git a/shaders/lamparas_blender.glsl b/shaders/lamparas_blender.glsl
+index 2ab2edf..11d47a7 100644
+--- a/shaders/lamparas_blender.glsl
++++ b/shaders/lamparas_blender.glsl
+@@ -39,7 +39,9 @@ float caida_lampara(LamparaG l, uint marcas, float t) {
+ // lámpara sin importancia múltiple no sale en los rebotes, así que ahí no se ve. En capas() esa rugosidad ya no se distingue de 0,03.
+ const float ESPEJO = .00376;
+ bvec2 g_espejo = bvec2(false);   // si lo son el brillo de la base y el del barniz, en el choque de ahora
++// BloodBlender: a fire is seen in what shines, and only its lamp lights what is dull. From this width on a shine counts as dull.
+ Capas sin_espejos(Capas c) {
++  if (T_.nieblas != 0ul) { if (c.a < FUEGO_MATE) c.mas = vec3(0.); if (c.ac < FUEGO_MATE) c.ac = 1e9; return c; }
+   if (g_espejo.x) c.mas = vec3(0.);
+   if (g_espejo.y) c.ac = 1e9;   // un lóbulo tan ancho no brilla en ninguna parte, y lo que el barniz quita debajo no cambia
+   return c;
 diff --git a/shaders/luz_directa.glsl b/shaders/luz_directa.glsl
-index 41cbf94..9eee819 100644
+index 41cbf94..2aa2c68 100644
 --- a/shaders/luz_directa.glsl
 +++ b/shaders/luz_directa.glsl
 @@ -46,6 +46,7 @@ vec3 paso(vec3 o, vec3 d, float t) {
@@ -23,16 +37,17 @@ index 41cbf94..9eee819 100644
    return v;
  }
  
-@@ -222,7 +223,7 @@ vec3 luz_directa(vec3 p, vec3 ng, mat3 B, vec3 wo, Capas c, int modo, float sin_
+@@ -222,7 +223,8 @@ vec3 luz_directa(vec3 p, vec3 ng, mat3 B, vec3 wo, Capas c, int modo, float sin_
  #ifdef LUCES_BLENDER
      LamparaG l = lampara(i);
      if (L_TOPES && !recibe_lampara(l.tipo, g_rebote_luz)) continue;
 -    vec3 luz = toma_lampara_blender(l, p, d, t, pl);
++    if (T_.nieblas != 0ul && modo == 4 && L_DIRECTAS && (l.tipo & L_SIN_MIS) != 0u) continue;   // glass sees the flames themselves
 +    vec3 luz = toma_lampara_blender(l, p, d, t, pl); g_sin_niebla = L_DIRECTAS && (l.tipo & L_SIN_MIS) != 0u;
  #else
      vec3 luz = toma_lampara(lampara(i), p, d, t, pl);
  #endif
-@@ -240,6 +241,7 @@ vec3 luz_directa(vec3 p, vec3 ng, mat3 B, vec3 wo, Capas c, int modo, float sin_
+@@ -240,6 +242,7 @@ vec3 luz_directa(vec3 p, vec3 ng, mat3 B, vec3 wo, Capas c, int modo, float sin_
  #endif
      if (lum(f) > 0.) L += f * luz * peso_luz(pl, pb) * paso(inicio_sombra(modo, p, ng, d), d, t);
    }
@@ -59,22 +74,82 @@ index ae7ce42..dc84087 100644
      // En el cuadrado de 2 × 2, cada diagonal vio una postura distinta.
      // Si sus intervalos se solapan puede ser una pendiente real. Si quedan
 diff --git a/shaders/trazador.comp b/shaders/trazador.comp
-index dbb6ed6..d11fe66 100644
+index dbb6ed6..789e0d5 100644
 --- a/shaders/trazador.comp
 +++ b/shaders/trazador.comp
-@@ -205,6 +205,7 @@ vec3 camino(vec3 o, vec3 d, float t0, out vec3 alb, out vec3 nor) {
+@@ -109,7 +109,7 @@ vec3 camino(vec3 o, vec3 d, float t0, out vec3 alb, out vec3 nor) {
+   if (t0 > 0.) o += d * t0;
+   if (CON_PUNTOS) g_mate = -1.;
+   g_alza = 1.; g_m = -1.; g_p = 1.; g_recta = 0.;
+-  uint reb = 0u, motas = 0u; bool difuso = false, recto = true, conexion = false, primera = CON_GUIA;   // primera: aún no ha rebotado en nada mate
++  uint reb = 0u, motas = 0u; bool difuso = false, por_lampara = false, recto = true, conexion = false, primera = CON_GUIA;   // primera: aún no ha rebotado en nada mate
+   bool luces1 = CON_GUIA, de_zona = false;   // la tabla de luces vale para el primer choque que no sea un espejo; de_zona: el último la ha usado
+   // 1 al salir de una superficie que ya sumó sus cáusticas, 2 si después
+   // solo se ha pasado por cristal. El camino directo de la cámara sigue igual.
+@@ -200,11 +200,12 @@ vec3 camino(vec3 o, vec3 d, float t0, out vec3 alb, out vec3 nor) {
+         Capas c; if (CON_GUIA) g_luces = de_zona = luces1; vec3 dl = directa(p, vec3(0.), mat3(1.), -d, c, 2, 0., h.adelante) * T; if (CON_GUIA) g_luces = luces1 = false; dl = recorta(dl, reb); L += dl;
+         if (++reb > T_.rebotes && !EXACTO) break;
+         solo_fuente = false; conexion = ultima; ++motas;
+-        vec3 v = rebota_humo(d, h.adelante, azar2()); pdf = fase(dot(d, v), h.adelante); d = v; o = p; ori = p; difuso = true; primera = false; abre = 1.; if (CON_PUNTOS) rebote_ancho(L);
++        vec3 v = rebota_humo(d, h.adelante, azar2()); pdf = fase(dot(d, v), h.adelante); d = v; o = p; ori = p; difuso = true; por_lampara = true; primera = false; abre = 1.; if (CON_PUNTOS) rebote_ancho(L);
+         if (!conexion && !sigue(T, max(T.x, max(T.y, T.z)), reb, L)) break;
          continue;
        }
      }
-+    if (T_.nieblas != 0ul && !(recto && reb == 0u)) { vec4 g = niebla(o, d, largo, !difuso); if (!conexion) L += recorta(T * g.rgb, reb); T *= g.w; }
++    if (T_.nieblas != 0ul && !(recto && reb == 0u)) { vec4 g = niebla(o, d, largo, !por_lampara); if (!conexion) L += recorta(T * g.rgb, reb); T *= g.w; }
      if (al_cielo) {
        if (conexion && !CON_BUSCA_CIELO) break;
        vec3 c = cielo(d), sol = vec3(0.); if (pdf < 0. && caustica != 2u) sol = disco_sol(d, recto && reb == 0u ? T_.sol_cos : T_.sol_cos_cristal);
+@@ -234,7 +235,7 @@ vec3 camino(vec3 o, vec3 d, float t0, out vec3 alb, out vec3 nor) {
+         solo_fuente = false; conexion = ultima;
+         vec3 f = sigue_fibra(h, d, pdf);
+         if (!(pdf > 0.)) break;
+-        T *= f / pdf; o = h.p; ori = o; difuso = false; primera = false; abre = 1.; if (CON_PUNTOS) rebote_ancho(L); if (CON_CACHE) huella = -1e9;
++        T *= f / pdf; o = h.p; ori = o; difuso = false; por_lampara = true; primera = false; abre = 1.; if (CON_PUNTOS) rebote_ancho(L); if (CON_CACHE) huella = -1e9;
+         if (!conexion && !sigue(T, max(T.x, max(T.y, T.z)), reb, L)) break;
+         continue;
+       }
+@@ -288,7 +289,7 @@ vec3 camino(vec3 o, vec3 d, float t0, out vec3 alb, out vec3 nor) {
+       caustica = 0u;
+       recto = false;
+       float F = fresnel(co, s.ior); F = 2. * F / (1. + F);
+-      if (azar1() < F) { solo_fuente = false; d = reflect(d, s.n); if (dot(d, ng) <= 0.) d = reflect(d, ng); o = salida_cara(g.p, ng); ori = o; pdf = -1.; difuso = false; }
++      if (azar1() < F) { solo_fuente = false; d = reflect(d, s.n); if (dot(d, ng) <= 0.) d = reflect(d, ng); o = salida_cara(g.p, ng); ori = o; pdf = -1.; difuso = false; por_lampara = false; }
+       else { T *= s.base; o = salida_cara(g.p, -ng); }
+       continue;
+     }
+@@ -331,7 +332,7 @@ vec3 camino(vec3 o, vec3 d, float t0, out vec3 alb, out vec3 nor) {
+         T *= f / pdf;
+       }
+       solo_fuente = false; conexion = EXACTO && rugoso && ultima;
+-      ori = o; difuso = false; if (++reb > T_.rebotes + (EXACTO ? 0u : 8u) && !conexion) break; continue;
++      ori = o; difuso = false; por_lampara = false; if (++reb > T_.rebotes + (EXACTO ? 0u : 8u) && !conexion) break; continue;
+     }
+     vec3 espejo = s.n, barniz = s.n;
+     bool con_relieve_blender = CON_RELIEVE_BLENDER && any(notEqual(g.lisa, vec3(0.)));
+@@ -422,7 +423,7 @@ vec3 camino(vec3 o, vec3 d, float t0, out vec3 alb, out vec3 nor) {
+     // En Lambert puro, la única capa se sortea por coseno. Mantener el
+     // mismo orden de productos y divisiones que en evalua_capas.
+     if (ESCENA_MATE && !CON_RELIEVE_BLENDER) {
+-      il = coseno(u); d = B * il; difuso = true;
++      il = coseno(u); d = B * il; difuso = true; por_lampara = true;
+       if (dot(d, ng) <= 0. || il.z <= 0.) break;
+       if (CON_PUNTOS) rebote_ancho(L);
+       pdf = il.z / PI; vec3 f = mate_exacto(c.dif, il.z);
+@@ -435,7 +436,7 @@ vec3 camino(vec3 o, vec3 d, float t0, out vec3 alb, out vec3 nor) {
+     else u.x = sobrante_capa(c, e, dentro);
+     if (CON_GUIA && g_guia > 0.) u.y = sorteada ? sobrante(u.y, 0., g_guia) : sobrante(u.y, g_guia, 1.);
+     bool cruza = CON_HOJA && e >= c.pd && e < c.pd + c.ph;   // sigue por el otro lado de la lámina
+-    difuso = e < c.pd || cruza; if (CON_CACHE) abre = max(abre, difuso || (CON_TELA && e >= 1. - c.pt) ? 1. : min(2. * (e < c.pd + c.ph + c.ps ? c.a : c.ac), 1.));
++    difuso = e < c.pd || cruza; por_lampara = difuso || (CON_TELA && e >= 1. - c.pt) || (e < c.pd + c.ph + c.ps ? c.a : c.ac) >= FUEGO_MATE; if (CON_CACHE) abre = max(abre, difuso || (CON_TELA && e >= 1. - c.pt) ? 1. : min(2. * (e < c.pd + c.ph + c.ps ? c.a : c.ac), 1.));
+     if (CON_PUNTOS && (difuso || (CON_TELA && e >= 1. - c.pt) || (e < c.pd + c.ph + c.ps ? c.a : c.ac) > ANCHO)) rebote_ancho(L);
+     if (entra) {
+       if (conexion) break;   // el paseo bajo la piel lleva a otro punto y no compite con la muestra directa
 diff --git a/shaders/volumen.glsl b/shaders/volumen.glsl
-index afbe327..b906415 100644
+index afbe327..e8218bb 100644
 --- a/shaders/volumen.glsl
 +++ b/shaders/volumen.glsl
-@@ -35,6 +35,59 @@ float cuerda(HumoG h, vec3 o, vec3 d, inout vec2 c) {
+@@ -35,6 +35,60 @@ float cuerda(HumoG h, vec3 o, vec3 d, inout vec2 c) {
    c = vec2(max(c.x, centro - mitad), min(c.y, centro + mitad));
    return min(1., sm(sqrt(r2), 1., .4) + .00001);   // margen de redondeo
  }
@@ -88,6 +163,7 @@ index afbe327..b906415 100644
 +  vec4 brillo[32];     // what a metre of flame gives off, from the coolest to the hottest
 +};
 +layout(buffer_reference, scalar) readonly buffer Nieblas { uvec4 cuantas; NieblaG d[]; };
++const float FUEGO_MATE = .25;   // from this width on, a shine takes its fire from the lamp
 +bool g_sin_niebla = false;
 +vec2 niebla_celda(uint desde, uvec3 n, uvec3 c) {
 +  uint i = (min(c.z, n.z - 1u) * n.y + min(c.y, n.y - 1u)) * n.x + min(c.x, n.x - 1u), w = Uints(T_.nieblas).d[desde + i / 2u] >> ((i & 1u) * 16u);
@@ -125,7 +201,7 @@ index afbe327..b906415 100644
 +    for (float i = 0.; i < n && paso > .004; i++) {
 +      vec2 x = niebla_en(k, o + d * (c.x + (i + u) * h)); if (x.x + x.y <= 0.) continue;
 +      float para = x.x * N.d[k].cuerpo.w, queda = exp(-para * h); vec3 da = vec3(0.);
-+      if (llamas && x.y > .002) { float q = x.y * 31.; uint j = uint(min(q, 30.)); da = mix(N.d[k].brillo[j].rgb, N.d[k].brillo[j + 1u].rgb, q - float(j)) * h; }
++      if (llamas && x.y > .002) { float q = x.y * 31.; uint j = uint(min(q, 30.)); da = mix(N.d[k].brillo[j].rgb, N.d[k].brillo[j + 1u].rgb, q - float(j)) * (para * h > .001 ? (1. - queda) / para : h); }
 +      L += paso * (da + N.d[k].cuerpo.rgb * N.d[k].ambiente.rgb * (1. - queda)); paso *= queda;
 +    }
 +  }
