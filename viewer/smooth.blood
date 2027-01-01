@@ -151,16 +151,23 @@ pub fn Smooth.next(mut s: Smooth, d: bgpu.Device, now: u64) -> Option<(Vec<u8>, 
         s.close()
         return .Some((move t.real, t.wide, t.high))
     }
+    // Where they pile up, the window is too slow for all of them. The oldest goes unseen, so that it catches up.
+    if s.turns.len() > 4 {
+        let rest: Vec<Turn> = []
+        let first = true
+        for t in move std.mem.take(mut s.turns) { if first { first = false; if t.asking { s.too_late += 1 } } else { rest.push(move t) } }
+        s.turns = move rest
+    }
     // A pair waits behind the window's own pictures, which takes up to two beats. What comes later still is not worth the wait.
     let late = least_u64(s.needs_ns + s.gap / 2 + 2000000, s.gap * 5 / 2)
     let (came, lead) = (s.turns[0].came, s.turns[0].made.len() > 0)
-    // The one that was made goes first, also where the window comes a little late: the real one follows at its next round.
-    if lead && now + s.gap / 2 >= came + late && now < came + late + s.gap / 2 {
+    // The one that was made goes first, also where the window comes late: the real one follows at its next round.
+    if lead && now + s.gap / 2 >= came + late {
         s.made += 1
         let made = std.mem.take(mut s.turns[0].made)
         return .Some((move made, s.turns[0].wide, s.turns[0].high))
     }
-    if s.turns.len() > 4 || now >= came + late {
+    if now >= came + late {
         let rest: Vec<Turn> = []
         let first: Option<Turn> = .None
         let all = std.mem.take(mut s.turns)
