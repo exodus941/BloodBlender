@@ -265,7 +265,7 @@ def read(x, path):
     if name == "rotation":
         return [v * 57.29577951 for v in owner.rotation_euler]
     if isinstance(owner, bpy.types.NodesModifier) and name not in owner.bl_rna.properties:
-        return owner[socket_of(owner, name)]
+        return dial(owner, name)
     return getattr(owner, name)
 
 
@@ -277,13 +277,28 @@ def socket_of(m, name):
     raise Wrong(f"{m.name} has no input {name}.")
 
 
+def dial(m, name):
+    """What a geometry nodes modifier has for one of its inputs. Blender 5.3 moved them."""
+    i = socket_of(m, name)
+    return getattr(m.properties.inputs, i).value if hasattr(m, "properties") else m[i]
+
+
+def turn_dial(m, name, v):
+    i = socket_of(m, name)
+    if hasattr(m, "properties"):
+        getattr(m.properties.inputs, i).value = v
+    else:
+        m[i] = v
+    m.id_data.update_tag()
+
+
 def write(x, path, v):
     owner, name = owner_of(x, path)
     if name == "rotation":
         owner.rotation_euler = [float(a) / 57.29577951 for a in v]
         return
     if isinstance(owner, bpy.types.NodesModifier) and name not in owner.bl_rna.properties:
-        owner[socket_of(owner, name)] = v
+        turn_dial(owner, name, v)
         return
     p = owner.bl_rna.properties.get(name)
     if p is None or name in {"name", "rna_type"} or "filepath" in name:

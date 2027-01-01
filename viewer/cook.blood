@@ -78,7 +78,7 @@ priv fn complaints(said: str) -> str {
     for line in said.lines() {
         if out.len() > 3500 { out.push("(and more)\n"); break }
         if line.trim() == "" || line.starts_with("query-v2") || line.starts_with("note: store") { continue }
-        out.push(line.replace("\\", "/"))
+        out.push(if line.contains("-->") { line.replace("\\", "/") } else { line.clone() })
         out.push("\n")
     }
     if out == "" { "Blood could not build it, and did not say why." } else { out.trim() }

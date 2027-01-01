@@ -3,6 +3,7 @@
 The window sends the scene as JSON with its code. It gets a scene of its own here. Sent again, only what is different is
 made anew, so that everything else stays what it was. What is changed in Blender goes back as calls of the kit, one a line,
 and the window writes them at the end of the code."""
+import hashlib
 import json
 import math
 import os
@@ -18,9 +19,41 @@ from . import ai, sims
 
 NAME, DEF, WAS, CALLS = "bloodblender_recipe", "bloodblender_def", "bloodblender_was", "bloodblender_calls"
 STEPS = 24  # As `COOLING` in flames.blood: each step that an ember cools down in is a material.
+TAG = "bloodblender_called"  # What a recipe calls a thing. Blender may have had to name it otherwise, as names are shared by all scenes.
 CALM = 0.6  # Seconds without a change before one is written down.
 DEG = 180 / math.pi
 v3 = lambda q: (q["x"], q["y"], q["z"])
+
+
+# ── Names ────────────────────────────────────────────────────────────────────
+
+def called(x):
+    return x.get(TAG) or x.name
+
+
+def find(s, name):
+    """A recipe's thing by its name there, or one that a hand added."""
+    o = s.objects.get(name)
+    if o and (o.get(TAG) or o.name) == name:
+        return o
+    return next((o for o in s.objects if o.get(TAG) == name), None)
+
+
+def own(pool, s, name):
+    """A material or group of this recipe by its name there. What belongs to someone else is never taken for it."""
+    return next((m for m in pool if m.get(TAG) == name and m.get(NAME) == s.get(NAME)), None)
+
+
+def add(s, name, data):
+    o = bpy.data.objects.new(name, data)
+    o[TAG] = name
+    s.collection.objects.link(o)
+    return o
+
+
+def mark(x, s, name):
+    x[TAG], x[NAME] = name, s[NAME]
+    return x
 
 
 # ── Values ───────────────────────────────────────────────────────────────────
@@ -33,7 +66,7 @@ def owner_of(s, on):
         return s.world
     kind, _, name = on.partition(":")
     pool = {"material": bpy.data.materials, "group": bpy.data.node_groups}.get(kind)
-    x = pool.get(name) if pool is not None and name else s.objects.get(on)
+    x = own(pool, s, name) if pool is not None and name else find(s, on)
     if x is None:
         raise ai.Wrong(f"There is no {on} here.")
     return x
@@ -75,8 +108,8 @@ def put(x, path, v):
     """Sets one setting. `v` is what JSON gave."""
     y, name = reach(x, path)
     if isinstance(y, bpy.types.NodesModifier) and name not in y.bl_rna.properties:
-        y[ai.socket_of(y, name)] = bpy.data.objects.get(v) or bpy.data.materials.get(v) or bpy.data.collections.get(v) or v if isinstance(v, str) else v
-        y.id_data.update_tag()
+        s = bpy.context.scene
+        ai.turn_dial(y, name, find(s, v) or own(bpy.data.materials, s, v) or bpy.data.collections.get(v) or v if isinstance(v, str) else v)
         return y, name
     p = y.bl_rna.properties.get(name)
     if p is None or name == "rna_type":
@@ -87,9 +120,11 @@ def put(x, path, v):
     if p.type == "POINTER":
         if v is not None:
             pool = next((getattr(bpy.data, q) for k, q in POOLS.items() if p.fixed_type.identifier == k or p.fixed_type.identifier.startswith(k)), None)
-            if pool is None or v not in pool:
+            s = bpy.context.scene
+            x = None if pool is None else find(s, v) if pool == bpy.data.objects else own(pool, s, v) or pool.get(v)
+            if x is None:
                 raise ai.Wrong(f"{path} takes the name of something that is there, and there is no {v}.")
-            v = pool[v]
+            v = x
     elif getattr(p, "is_array", False) and isinstance(v, list):
         n = len(getattr(y, name))
         v = ([*v, 1.0] if len(v) == 3 and n == 4 else v)[:n]
@@ -239,13 +274,13 @@ def keyed(o, rows, ease):
             o.keyframe_insert(name, frame=f)
     if moving:
         for f in ai.curves_of(o):
-            n = len(f.keyframe_points)
-            f.keyframe_points.foreach_set("interpolation", [{"CONSTANT": 0, "LINEAR": 1, "BEZIER": 2}[ease]] * n)
+            for p in f.keyframe_points:
+                p.interpolation, p.handle_left_type, p.handle_right_type = ease, "AUTO_CLAMPED", "AUTO_CLAMPED"
             f.update()
 
 
-def material(m, x=None):
-    x = x or bpy.data.materials.get(m["name"]) or bpy.data.materials.new(m["name"])
+def material(s, m):
+    x = own(bpy.data.materials, s, m["name"]) or mark(bpy.data.materials.new(m["name"]), s, m["name"])
     if x.node_tree is None:
         x.use_nodes = True
     b = next((n for n in x.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
@@ -266,14 +301,14 @@ def plain_tree(t):
     t.links.new(b.outputs[0], o.inputs[0])
 
 
-def ladder(w):
+def ladder(s, w):
     """The materials that an ember cools down through, from ash to white hot, as in `ember` of flames.blood."""
     stops = ((0.05, (0.5, 0.02, 0.0)), (0.4, (1.0, 0.22, 0.02)), (0.9, (1.0, 0.75, 0.3)))
     out = []
     for i in range(STEPS):
         h = i / (STEPS - 1)
         c = [float(np.interp(h, [s[0] for s in stops], [s[1][k] for s in stops])) for k in range(3)]
-        m = material({"name": f"{w['name']} {i + 1}", "color": {"x": c[0], "y": c[1], "z": c[2]}, "metal": 0.0, "rough": 0.9, "clear": 0.0, "glow": w["glow"] * h ** 2.5})
+        m = material(s, {"name": f"{w['name']} {i + 1}", "color": {"x": c[0], "y": c[1], "z": c[2]}, "metal": 0.0, "rough": 0.9, "clear": 0.0, "glow": w["glow"] * h ** 2.5})
         next(n for n in m.node_tree.nodes if n.type == "BSDF_PRINCIPLED").inputs["Base Color"].default_value = (0.03, 0.025, 0.022, 1.0)
         out.append(m)
     return out
@@ -403,8 +438,7 @@ def swarm(s, w, o):
     way[1:][(sizes[:-1] <= 0) | (sizes[1:] <= 0)] = 0
     frames = np.concatenate([at, much, way], 1)
     if o is None:
-        o = bpy.data.objects.new(w["name"], bpy.data.meshes.new(w["name"]))
-        s.collection.objects.link(o)
+        o = add(s, w["name"], bpy.data.meshes.new(w["name"]))
     old, d = o.data, bpy.data.meshes.new(w["name"])
     d.from_pydata([tuple(p) for p in frames[0].tolist()], [], [])
     o.data = d
@@ -416,11 +450,11 @@ def swarm(s, w, o):
     sims.pc2(path, frames, s.frame_start)
     sims.cached(o, path, s.frame_start)
     shape = bpy.data.objects.new(f"{w['name']} shape", small(w["shape"]))
-    for m in ladder(w) if hot else [bpy.data.materials.get(w["stuff"])]:
+    for m in ladder(s, w) if hot else [own(bpy.data.materials, s, w["stuff"])]:
         shape.data.materials.append(m)
     m = o.modifiers.new("Particles", "NODES")
     m.node_group = sims.tree("BloodBlender sparks", sparks)
-    sims.feed(m, **{"Shape": shape, "Size": w["size"], "Steps": STEPS if hot else 1})
+    sims.feed(m, shape=shape, size=w["size"], steps=STEPS if hot else 1)
     return o
 
 
@@ -431,8 +465,7 @@ def aimed(at, aim):
 def lamp(s, l, o):
     d = o.data if o and o.type == "LIGHT" and o.data.type == l["kind"] else bpy.data.lights.new(l["name"], l["kind"])
     if o is None:
-        o = bpy.data.objects.new(l["name"], d)
-        s.collection.objects.link(o)
+        o = add(s, l["name"], d)
     o.data = d
     d.energy, d.color = l["power"], v3(l["color"])
     if l["kind"] == "AREA":
@@ -448,10 +481,9 @@ def lamp(s, l, o):
 
 
 def camera(s, shots):
-    o = s.objects.get("Camera")
+    o = find(s, "Camera")
     if o is None or o.type != "CAMERA":
-        o = bpy.data.objects.new("Camera", bpy.data.cameras.new("Camera"))
-        s.collection.objects.link(o)
+        o = add(s, "Camera", bpy.data.cameras.new("Camera"))
     clear_keys(o)
     clear_keys(o.data)
     last = None
@@ -475,7 +507,7 @@ def tree(s, g):
     on = g["on"]
     if on.startswith("group:"):
         name = on[6:]
-        t = bpy.data.node_groups.get(name) or bpy.data.node_groups.new(name, "GeometryNodeTree")
+        t = own(bpy.data.node_groups, s, name) or mark(bpy.data.node_groups.new(name, "GeometryNodeTree"), s, name)
         t.interface.clear()
         for d in g["dials"] or [{"name": "Geometry", "kind": "NodeSocketGeometry", "to": "", "out": q} for q in (False, True)]:
             q = t.interface.new_socket(d["name"], in_out="OUTPUT" if d["out"] else "INPUT", socket_type=d["kind"])
@@ -485,7 +517,7 @@ def tree(s, g):
         t = s.compositing_node_group or bpy.data.node_groups.new(s.name, "CompositorNodeTree")
         s.compositing_node_group = t
     else:
-        x = s.world if on == "world" else bpy.data.materials.get(on[9:]) or bpy.data.materials.new(on[9:])
+        x = s.world if on == "world" else own(bpy.data.materials, s, on[9:]) or mark(bpy.data.materials.new(on[9:]), s, on[9:])
         if x.node_tree is None:
             x.use_nodes = True
         t = x.node_tree
@@ -523,12 +555,11 @@ def new_data(kind, name):
 
 def part(s, p):
     if p["what"] == "object":
-        o = s.objects.get(p["name"])
+        o = find(s, p["name"])
         if o is None or o.type != p["kind"]:
             if o:
                 bpy.data.objects.remove(o)
-            o = bpy.data.objects.new(p["name"], new_data(p["kind"], p["name"]))
-            s.collection.objects.link(o)
+            o = add(s, p["name"], new_data(p["kind"], p["name"]))
         if p["on"]:
             o.parent, o.matrix_parent_inverse = owner_of(s, p["on"]), Matrix()
         settle(o, p["set"])
@@ -579,7 +610,7 @@ def curve(s, c):
 
 def fire(s, f, i, folder):
     """The flames that the window's solver has worked out already, as what Simulate makes."""
-    o = s.objects[f["of"]]
+    o = find(s, f["of"])
     with open(os.path.join(folder, f"fire {i}.bin"), "rb") as h:
         data = h.read()
     n = {k: float(f[k]) for k in sims.KINDS[f["kind"]][1] if k in f}
@@ -614,7 +645,7 @@ def build(r, code, hand, folder):
     def other(kind, x, name):
         """Whether it is not as it was the last time it was built."""
         k, text = f"{kind}:{name}", json.dumps(x, sort_keys=True)
-        have[k] = text if len(text) < 400 else sims.hashlib.blake2b(text.encode(), digest_size=16).hexdigest()
+        have[k] = text if len(text) < 400 else hashlib.blake2b(text.encode(), digest_size=16).hexdigest()
         return had.get(k) != have[k]
 
     # By hand something may have changed that is the same in the recipe: what the hand part does not hold goes back.
@@ -622,22 +653,22 @@ def build(r, code, hand, folder):
     touched = {c.split("\0")[1] for c in touched if "\0" in c}
     graphs = {g["on"] for g in r["graphs"]}
     for m in r["stuff"]:
-        if f"material:{m['name']}" not in graphs and (other("stuff", m, m["name"]) or m["name"] in touched or f"material:{m['name']}" in touched or m["name"] not in bpy.data.materials):
-            x = bpy.data.materials.get(m["name"])
+        x = own(bpy.data.materials, s, m["name"])
+        if f"material:{m['name']}" not in graphs and (other("stuff", m, m["name"]) or m["name"] in touched or f"material:{m['name']}" in touched or x is None):
             if x and x.node_tree and f"material:{m['name']}" in touched:
                 plain_tree(x.node_tree)
-            material(m)
-        else:
-            material(m) if m["name"] not in bpy.data.materials else None
+            material(s, m)
+        elif x is None:
+            material(s, m)
     names = {x["name"] for x in (*r["things"], *r["swarms"], *r["lamps"])} | {p["name"] for p in r["parts"] if p["what"] == "object"} | ({"Camera"} if r["camera"] else set())
     for o in list(s.objects):
-        if o.get(NAME) and o.name not in names:
+        if o.get(TAG) and o[TAG] not in names:
             sims.take_off(s, o)
             bpy.data.objects.remove(o, do_unlink=True)
     shared, things = {}, {t["name"]: t for t in r["things"]}
     rebuilt = set()
     for t in r["things"]:
-        o = s.objects.get(t["name"])
+        o = find(s, t["name"])
         if not other("thing", t, t["name"]) and o and t["name"] not in touched:
             continue
         rebuilt.add(t["name"])
@@ -645,10 +676,9 @@ def build(r, code, hand, folder):
         if k not in shared:
             shared[k] = mesh_of(t)
             if t["stuff"]:
-                shared[k].materials.append(bpy.data.materials[t["stuff"]])
+                shared[k].materials.append(own(bpy.data.materials, s, t["stuff"]))
         if o is None or o.type != "MESH":
-            o = bpy.data.objects.new(t["name"], shared[k])
-            s.collection.objects.link(o)
+            o = add(s, t["name"], shared[k])
         else:
             old, o.data = o.data, shared[k]
             if old.users == 0:
@@ -659,20 +689,20 @@ def build(r, code, hand, folder):
         o.rotation_mode = "XYZ"
         keyed(o, rows_of(t["keys"]), t["ease"])
     for t in r["things"]:
-        o, up = s.objects[t["name"]], s.objects.get(t["parent"]) if t["parent"] else None
+        o, up = find(s, t["name"]), find(s, t["parent"]) if t["parent"] else None
         if o.parent != up or t["name"] in rebuilt:
             o.parent, o.matrix_parent_inverse = up, Matrix()
     for w in r["swarms"]:
-        o = s.objects.get(w["name"])
+        o = find(s, w["name"])
         if other("swarm", w, w["name"]) or o is None or w["name"] in touched:
             swarm(s, w, o)
     for l in r["lamps"]:
-        o = s.objects.get(l["name"])
+        o = find(s, l["name"])
         if other("lamp", l, l["name"]) or o is None or l["name"] in touched:
             if o:
                 clear_keys(o)
             lamp(s, l, o)
-    if r["camera"] and (other("camera", r["camera"], "") or s.objects.get("Camera") is None or "Camera" in touched or "shots" in touched):
+    if r["camera"] and (other("camera", r["camera"], "") or find(s, "Camera") is None or "Camera" in touched or "shots" in touched):
         camera(s, r["camera"])
     for g in r["graphs"]:
         if other("graph", g, g["on"]) or g["on"] in touched:
@@ -685,16 +715,12 @@ def build(r, code, hand, folder):
         if other("curve", c, f"{c['on']} {c['path']} {c['index']}") or c["on"] in rebuilt or c["on"] in touched:
             curve(s, c)
     for i, f in enumerate(r["fires"]):
-        o = s.objects[f["of"]]
+        o = find(s, f["of"])
         now = json.dumps([things[f["of"]], f, r["fps"], r["frames"]], sort_keys=True)
         if other("fire", now, f["name"]) or not sims.kept(o):
             fire(s, f, i, folder)
-    for o in s.objects:
-        if o.name in names:
-            o[NAME] = r["name"]
     text = bpy.data.texts.get(f"{r['name']}.blood") or bpy.data.texts.new(f"{r['name']}.blood")
     text.from_string(code)
-    s[DEF] = json.dumps(have)
     if fresh:
         for area in window.screen.areas:
             if area.type == "VIEW_3D" and r["camera"]:
@@ -703,6 +729,8 @@ def build(r, code, hand, folder):
     bpy.context.view_layer.update()
     s[CALLS] = json.dumps(calls_of(hand))
     watch.start(s, calls_of(hand))
+    # Last, so that a build that broke off is done again.
+    s[DEF] = json.dumps(have)
     bpy.ops.ed.undo_push(message=f"Recipe {r['name']}")
     return s
 
@@ -717,7 +745,7 @@ def f32(x):
 
 
 def word(x):
-    return '"' + str(x).replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("$", "\\$") + '"'
+    return '"' + str(x).replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("$", "$$") + '"'
 
 
 def vec(q):
@@ -754,20 +782,31 @@ def calls_of(hand):
 NOT_SETTINGS = ai.HIDDEN | {"matrix_basis", "matrix_local", "matrix_world", "matrix_parent_inverse", "location", "rotation_euler", "rotation_quaternion", "rotation_axis_angle", "scale", "delta_location", "dimensions", "data", "parent", "animation_data",
                             "active_material_index", "active_shape_key_index", "active_index", "preview", "asset_data", "tag", "use_fake_user", "use_extra_user", "is_library_indirect", "is_runtime_data", "session_uid", "is_evaluated", "original", "active_material",
                             "show_wire", "show_name", "show_axis", "is_holdout_", "pass_index", "node_tree", "use_nodes", "warnings", "node_warnings", "panels", "bake_directory", "bake_target", "show_group_selector", "show_manage_panel", "text_boxes",
-                            "select_control_point", "select_left_handle", "select_right_handle", "display", "lineart", "cycles", "cycles_visibility", "location_absolute", "internal_links", "width_hidden", "is_valid", "enable_from_active", "name_full"}
+                            "select_control_point", "select_left_handle", "select_right_handle", "display", "lineart", "cycles", "cycles_visibility", "location_absolute", "internal_links", "width_hidden", "is_valid", "enable_from_active", "name_full", "angle_x", "angle_y", "texspace_location", "texspace_size"}
 
 
-def settings(x):
-    """Every setting of a thing that can be set, as JSON takes it."""
+def moving(block):
+    """What a block's keyframes drive. Its value is another one on each frame, and no hand changed it: its curve tells."""
+    return {f.data_path for f in ai.curves_of(block)} if getattr(block, "animation_data", None) else set()
+
+
+def settings(x, driven=frozenset()):
+    """Every setting of a thing that can be set, as JSON takes it, but for what its keyframes drive."""
     out = {}
+    at = ""
+    if driven and not isinstance(x, bpy.types.ID):
+        at = x.path_from_id() + "."
     for p in x.bl_rna.properties:
         k = p.identifier
+        # A lens has its length and its angle, which are one thing.
+        if driven and (at + k in driven or k in {"angle", "lens"} and driven & {"lens", "angle"}) or k == "angle" and isinstance(x, bpy.types.Camera):
+            continue
         if k in NOT_SETTINGS or p.is_readonly and k not in {"color_ramp", "mapping", "splines"} or p.is_hidden and not isinstance(x, bpy.types.Node) or p.type == "COLLECTION" and k != "splines":
             continue
         if p.type == "POINTER" and k not in {"color_ramp", "mapping"}:
             v = getattr(x, k, None)
             if v is None or isinstance(v, bpy.types.ID):
-                out[k] = v.name if v else None
+                out[k] = called(v) if v else None
             continue
         try:
             out[k] = listed(x, k) if k in {"color_ramp", "mapping", "splines"} else ai.plain(sorted(getattr(x, k)) if getattr(p, "is_enum_flag", False) else getattr(x, k))
@@ -775,16 +814,20 @@ def settings(x):
             pass
     if isinstance(x, bpy.types.NodesModifier) and x.node_group:
         for i in x.node_group.interface.items_tree:
-            if i.item_type == "SOCKET" and i.in_out == "INPUT" and i.identifier in x:
-                out[i.name] = ai.plain(x[i.identifier])
+            if i.item_type == "SOCKET" and i.in_out == "INPUT":
+                try:
+                    v = ai.dial(x, i.identifier)
+                except (AttributeError, KeyError, ai.Wrong):
+                    continue
+                out[i.name] = called(v) if isinstance(v, bpy.types.ID) else ai.plain(v)
     return out
 
 
 def tree_def(t):
-    nodes_ = []
+    nodes_, driven = [], moving(t)
     for n in t.nodes:
-        fixed = {} if n.bl_idname in {"NodeReroute"} else settings(n)
-        nodes_.append({"name": n.name, "kind": n.bl_idname, "at": [round(n.location.x), round(n.location.y)], "set": fixed, "inputs": {k: ai.plain(p.default_value) for k, p in ai.ports(n.inputs).items() if not p.is_linked and hasattr(p, "default_value")}})
+        fixed = {} if n.bl_idname in {"NodeReroute"} else settings(n, driven)
+        nodes_.append({"name": n.name, "kind": n.bl_idname, "at": [round(n.location.x), round(n.location.y)], "set": fixed, "inputs": {k: ai.plain(p.default_value) for k, p in ai.ports(n.inputs).items() if not p.is_linked and hasattr(p, "default_value") and not (driven and p.path_from_id("default_value") in driven)}})
     name = lambda ports_, p: next((k for k, q in ai.ports(ports_).items() if q == p), p.name)
     return {"nodes": nodes_, "links": sorted([l.from_node.name, name(l.from_node.outputs, l.from_socket), l.to_node.name, name(l.to_node.inputs, l.to_socket)] for l in t.links if l.is_valid),
             "dials": [[i.name, i.socket_type, ai.plain(getattr(i, "default_value", None)), i.in_out == "OUTPUT"] for i in t.interface.items_tree if i.item_type == "SOCKET"] if t.bl_idname == "GeometryNodeTree" else []}
@@ -872,7 +915,7 @@ def mesh_seal(d):
     d.vertices.foreach_get("co", co)
     at = np.empty(len(d.loops), np.int32)
     d.loops.foreach_get("vertex_index", at)
-    return sims.hashlib.blake2b(co.round(5).tobytes() + at.tobytes(), digest_size=12).hexdigest()
+    return hashlib.blake2b(co.round(5).tobytes() + at.tobytes(), digest_size=12).hexdigest()
 
 
 def look_at(s):
@@ -881,23 +924,24 @@ def look_at(s):
     out["time"] = [s.frame_end, s.render.fps]
     seen = {}
     for o in s.objects:
-        if sims.MADE in o or o.name.endswith(" shape") and o.get(NAME) is None:
+        if sims.MADE in o:
             continue
         d = o.data
         if d is not None and d not in seen:
-            seen[d] = mesh_seal(d) if o.type == "MESH" else settings(d)
+            seen[d] = mesh_seal(d) if o.type == "MESH" else settings(d, moving(d))
         rows, ease, plain = keys_of(o)
-        mine = {"type": o.type, "keys": [[round(x, 4) for x in r] for r in rows], "ease": ease, "plain": plain, "parent": o.parent.name if o.parent else "", "wears": o.material_slots[0].material.name if o.material_slots and o.material_slots[0].material else "",
-                "data": seen.get(d), "set": settings(o), "curves": curve_rows(o, () if not plain else MOVES), "mods": {m.name: [m.type, settings(m)] for m in o.modifiers}, "ties": {m.name: [m.type, settings(m)] for m in o.constraints}, "sim": (sims.kept(o) or {}).get("kind")}
+        driven = moving(o)
+        mine = {"type": o.type, "keys": [[round(x, 4) for x in r] for r in rows], "ease": ease, "plain": plain, "parent": called(o.parent) if o.parent else "", "wears": called(o.material_slots[0].material) if o.material_slots and o.material_slots[0].material else "",
+                "data": seen.get(d), "set": settings(o, driven), "curves": curve_rows(o, () if not plain else MOVES), "mods": {m.name: [m.type, settings(m, driven)] for m in o.modifiers}, "ties": {m.name: [m.type, settings(m, driven)] for m in o.constraints}, "sim": (sims.kept(o) or {}).get("kind")}
         if d is not None and d.animation_data:
             mine["data_curves"] = curve_rows(d)
-        out[f"o:{o.name}"] = mine
+        out[f"o:{called(o)}"] = mine
         groups |= {m.node_group for m in o.modifiers if m.type == "NODES" and m.node_group and not m.node_group.name.startswith("BloodBlender")}
         for q in o.material_slots:
             if q.material and q.material.node_tree and sims.LOOK not in q.material:
-                out[f"material:{q.material.name}"] = tree_def(q.material.node_tree)
+                out[f"material:{called(q.material)}"] = tree_def(q.material.node_tree)
     for g in groups:
-        out[f"group:{g.name}"] = tree_def(g)
+        out[f"group:{called(g)}"] = tree_def(g)
     if s.world and s.world.node_tree:
         out["world"] = tree_def(s.world.node_tree)
     return out
@@ -949,7 +993,7 @@ def as_thing(s, o, n):
     if len(d.loops) > 200000:
         raise ai.Wrong(f"{o.name} is too fine to be written down as code. It stays in Blender only.")
     flat = len(d.polygons) and not d.polygons[0].use_smooth
-    return (f"s.thing(kit.Thing {{ name: {word(o.name)}, shape: \"mesh\", stuff: {word(n['wears'])}, parent: {word(n['parent'])}, smooth: {'false' if flat else 'true'}, "
+    return (f"s.thing(kit.Thing {{ name: {word(called(o))}, shape: \"mesh\", stuff: {word(n['wears'])}, parent: {word(n['parent'])}, smooth: {'false' if flat else 'true'}, "
             f"corners: [{', '.join(vec(v.co) for v in d.vertices)}], faces: [{', '.join('[' + ', '.join(f'{i}u32' for i in p.vertices) + ']' for p in d.polygons)}], keys: {key_list(n['keys'])}, ease: {word(n['ease'])} }})")
 
 
@@ -976,7 +1020,7 @@ def lamp_call(o):
     d = o.data
     wide = d.size if d.type == "AREA" else d.angle * DEG if d.type == "SUN" else d.shadow_soft_size * 2
     aim = o.location + o.rotation_euler.to_matrix() @ Vector((0, 0, -1)) * max(o.location.length, 1.0)
-    return f"s.lamp(kit.Lamp {{ name: {word(o.name)}, kind: {word(d.type)}, at: {vec(o.location)}, aim: {vec(aim)}, power: {f32(d.energy)}, wide: {f32(wide)}, cone: {f32(d.spot_size * DEG if d.type == 'SPOT' else 45)}, color: {vec(d.color)} }})"
+    return f"s.lamp(kit.Lamp {{ name: {word(called(o))}, kind: {word(d.type)}, at: {vec(o.location)}, aim: {vec(aim)}, power: {f32(d.energy)}, wide: {f32(wide)}, cone: {f32(d.spot_size * DEG if d.type == 'SPOT' else 45)}, color: {vec(d.color)} }})"
 
 
 LAMP = {"type", "energy", "color", "shape", "size", "angle", "shadow_soft_size", "spot_size", "spot_blend"}
@@ -1005,7 +1049,7 @@ def calls(s, now, was):
             out.append(f"s.drop({word(k[2:])})")
     for k, n in now.items():
         if k.startswith("o:"):
-            name, o, w = k[2:], s.objects[k[2:]], was.get(k)
+            name, o, w = k[2:], find(s, k[2:]), was.get(k)
             if w is None:
                 # New here.
                 if n["type"] == "MESH":
@@ -1029,7 +1073,7 @@ def calls(s, now, was):
                 elif n["keys"] != w["keys"]:
                     n["curves"] |= curve_rows(o)
                 out += sets_of(name, "data.", {a: b for a, b in n["data"].items() if a not in LAMP}, w["data"])
-            elif n["type"] == "CAMERA" and o == s.camera and o.name == "Camera":
+            elif n["type"] == "CAMERA" and o == s.camera and called(o) == "Camera":
                 if not deep_same([n["keys"], n["data"].get("lens"), n.get("data_curves")], [w["keys"], w["data"].get("lens"), w.get("data_curves")]):
                     out.append(shots_call(o))
                 out += sets_of(name, "data.", {a: b for a, b in n["data"].items() if a != "lens"}, w["data"])
@@ -1072,6 +1116,10 @@ def calls(s, now, was):
     return out
 
 
+def written(calls_):
+    return "".join(f"    {c}\n" for c in calls_.values())
+
+
 class Watch:
     """Waits until the hand rests, and sends what it changed."""
 
@@ -1083,7 +1131,7 @@ class Watch:
         self.scene, self.base, self.due = s.name, base, 0.0
         self.was = json.loads(json.dumps(look_at(s)))
         s[WAS] = json.dumps(self.was)
-        self.sent = "\n".join(base.values())
+        self.sent = written(base)
 
     def touched(self):
         if self.scene or any(NAME in s for s in bpy.data.scenes):
@@ -1109,7 +1157,7 @@ class Watch:
             return None
         gone = {k.split("\0")[1] for k in new if k.startswith("drop\0")}
         kept = {k: c for k, c in self.base.items() if k.split("\0")[1:2] == [] or k.split("\0")[1] not in gone}
-        out = "\n".join((kept | new).values())
+        out = written(kept | new)
         if out == self.sent:
             return None
         self.sent = out

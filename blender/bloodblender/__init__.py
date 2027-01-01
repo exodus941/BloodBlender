@@ -1455,7 +1455,7 @@ def hear(kind, data):
         try:
             recipe.take(data)
             hand.note = ""
-        except (ai.Wrong, sims.NoSim, OSError, KeyError, ValueError, RuntimeError, TypeError) as e:
+        except Exception as e:  # Whatever it is, the person is told, and the rest of the link goes on.
             hand.note = f"The recipe did not come over whole: {e}"
             print("BloodBlender:", repr(e))
         fresh_baker()
