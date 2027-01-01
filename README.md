@@ -2,10 +2,10 @@
 
 # BloodBlender
 
-**The missing three-way bridge between AI, [Blood](https://github.com/anomalyco/blood) and Blender.**
+**The missing four-way bridge between humans, AI, [Blood](https://github.com/anomalyco/blood) and Blender.**
 
 An AI writes a scene as Blood code. It plays at once in a live, ray traced window, and lands in Blender as ordinary, editable
-things. Change something in Blender or in the window, and it changes in all three.
+things. Change something in Blender or in the window, and it changes everywhere.
 
 ![A flower of red metal petals and chrome balls between four fire bowls, playing in BloodBlender's window](docs/bloom-window.png)
 
