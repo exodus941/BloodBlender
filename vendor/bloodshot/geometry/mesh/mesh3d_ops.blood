@@ -578,6 +578,3 @@ pub fn mesh_subdiv_loop(m: Mesh3D, iters: u32) -> Mesh3D {
     mesh_recompute_normals(mut cur)
     cur
 }
-
-
-

@@ -578,6 +578,25 @@ fn now(i: u32) -> vec3f { return total[i].rgb / max(total[i].w, 1.0) / paint[i].
 // A pixel on the edge of things shows several at once. No one colour can be taken out of its light, so it is
 // kept as a finished colour, and marked by a count below 0.
 fn split(i: u32) -> bool { return track[i].w > 1.5; }
+fn grey(c: vec3f) -> f32 { return dot(c, vec3f(0.2126, 0.7152, 0.0722)); }
+// One path in thousands finds a lamp by chance, and leaves a white dot. A dot stands alone: it is far brighter than every
+// pixel round it, or all but one, as two may touch. It is brought down to them for as long as there are too few samples to tell it from a real glint.
+fn no_dot(at: vec2i, i: u32, c: vec3f, whole: bool) -> vec3f {
+    let size = vec2i(P.size); let n = total[i].w; if (n < 0.5 || n >= 768.0) { return c; }
+    var top = 0.0; var second = 0.0; var count = 0; var g = 0.0;
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            let q = at + vec2i(x, y); if ((x == 0 && y == 0) || any(q < vec2i(0)) || any(q >= size)) { continue; }
+            let j = u32(q.y * size.x + q.x); if (total[j].w < 0.5) { continue; }
+            if (whole) { if (split(j) || paint[j].w != paint[i].w) { continue; } g = grey(now(j)); } else { g = grey(soft[j].rgb / total[j].w); }
+            if (g > top) { second = top; top = g; } else { second = max(second, g); }
+            count += 1;
+        }
+    }
+    let most_ = second * 1.6 + 0.004; let much = grey(c);
+    if (count < 4 || much <= most_) { return c; }
+    return c * (most_ / much);
+}
 
 @compute @workgroup_size(8, 8)
 fn carry(@builtin(global_invocation_id) id: vec3u) {
@@ -645,11 +664,11 @@ fn carry(@builtin(global_invocation_id) id: vec3u) {
         // `old` is a finished colour if the pixel was already known to be split, which its paint of 0 tells.
         var h = old[i];
         if (old_paint[i].r > 0.0) { h = vec4f(min(h.rgb * old_paint[i].rgb, vec3f(3.0)), h.w); }
-        mixed[i] = vec4f(mix(h.rgb, soft[i].rgb / max(n, 1.0), n / (n + h.w)), -(n + h.w));
+        mixed[i] = vec4f(mix(h.rgb, no_dot(at, i, soft[i].rgb / max(n, 1.0), false), n / (n + h.w)), -(n + h.w));
         mixed_paint[i] = vec4f(1.0, 1.0, 1.0, paint[i].w);
     } else {
         let h = old[i]; let k = n / (n + h.w);
-        mixed[i] = vec4f(mix(h.rgb, now(i), k), n + h.w);
+        mixed[i] = vec4f(mix(h.rgb, no_dot(at, i, now(i), true), k), n + h.w);
         // Shown larger, a pixel's own colour must be the one at this picture's shift, or detail would smear.
         mixed_paint[i] = vec4f(mix(old_paint[i].rgb, paint[i].rgb, max(k, P.larger)), paint[i].w);
     }

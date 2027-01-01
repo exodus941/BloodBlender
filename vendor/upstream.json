@@ -21,8 +21,8 @@
     "licence": "MIT",
     "repo": "anomalyco/bloodshot",
     "follow": "dev",
-    "release": "dev at bc67988",
-    "commit": "bc679889deb3487fc10228a65d6ea817e763db4d",
+    "release": "dev at 6429ad0",
+    "commit": "6429ad0bf40e5f36ea7e511bc113db1738f3a103",
     "into": "vendor/bloodshot",
     "lifted": "tools/lift_bloodshot.py",
     "known_failures": []
