@@ -264,9 +264,6 @@ fn gas(o: vec3f, d: vec3f, far: f32, most_: f32) -> vec4f {
     }
     return vec4f(light, pass_);
 }
-// How much more colour the light around gives to smoke than it would by itself.
-const RICH = 0.0;
-fn rich(c: vec3f) -> vec3f { return c + (c - min(c.x, min(c.y, c.z))) * RICH; }
 const CELLS = vec3u(8u, 8u, 16u);
 fn air_at(k: u32, p: vec3f) -> vec3f {
     let q = vec4f(p, 1.0); let m = vec3f(CELLS);
@@ -296,7 +293,6 @@ fn airing(@builtin(global_invocation_id) id: vec3u) {
         sum += e / 32.0 * dot(lights[j].color.rgb, vec3f(1.0)) * open_way(p, to / far, far * 0.9999, false) / (4.0 * PI);
     }
     let old = air[id.x]; let n = min(old.w + 1.0, 10.0 + floor(F.size.w / max(F.opts.y, 1.0) + 0.5));
-    sum = rich(sum);
     if (sum.x + sum.y + sum.z < 1e9) { air[id.x] = vec4f(mix(old.rgb, sum, 1.0 / n), n); }
 }
 // The light that one thing around a point in the air sends there, the thing picked by chance.
@@ -314,11 +310,18 @@ fn poured(p: vec3f, whose: u32) -> vec3f {
     var sum = sky(up) * open_way(p, up, 100000.0, true);
     let count = u32(F.opts.z);
     if (count > 0u) {
-        let j = whose % count;
-        // The fires are in `air` already.
-        if (lights[j].at.w == 4.0 && lights[j].wide.x >= 0.0) { return sum; }
-        let b = beam(j, p, dice());
-        if (max(b.e.x, max(b.e.y, b.e.z)) > 0.0) { sum += b.e * open_way(p, b.l, b.far * 0.9999, b.smoky) * f32(count) / (4.0 * PI); }
+        // Four lamps are weighed, and the one is asked that gives most there, more or less: one taken blindly would be grain.
+        let some = min(count, 4u); let r = dice(); let pick = dice(); var all_ = 0.0; var best: Beam; var much = 0.0;
+        for (var k = 0u; k < some; k++) {
+            let j = (whose * some + k) % count;
+            // The fires are in `air` already.
+            if (lights[j].at.w == 4.0 && lights[j].wide.x >= 0.0) { continue; }
+            let b = beam(j, p, r); let w = b.e.x * 0.3 + b.e.y * 0.6 + b.e.z * 0.1;
+            if (!(w > 0.0)) { continue; }
+            all_ += w;
+            if (pick[k] * all_ < w) { best = b; much = w; }
+        }
+        if (much > 0.0) { sum += best.e * (all_ / much) * open_way(p, best.l, best.far * 0.9999, best.smoky) * f32(count) / f32(some) / (4.0 * PI); }
     }
     return sum;
 }

@@ -108,8 +108,14 @@ pub fn make() -> kit.Scene {
         })
     }
     s.swarms.push(embers())
-    s.lamps.push(kit.Lamp { name: "Key", at: kit.v(-4.0, -4.0, 5.0), aim: kit.v(0.0, 0.0, 0.6), power: 300.0, wide: 2.0, color: kit.v(1.0, 0.93, 0.88) })
-    s.lamps.push(kit.Lamp { name: "Rim", at: kit.v(0.4, 5.6, 8.4), aim: kit.v(0.0, 0.0, 0.6), power: 1300.0, wide: 1.5, color: kit.v(1.0, 0.86, 0.82) })
+    // As on a film set: a lamp in each fire helps its flames to light their smoke, and a red spot helps the petals.
+    for i in 0..4u64 {
+        let (x, y) = BOWLS[i]
+        s.lamps.push(kit.Lamp { name: "Fire light ${i + 1}", kind: "POINT", at: kit.v(x, y, 0.85), power: 15.0, wide: 0.3, color: kit.v(1.0, 0.4, 0.1) })
+        s.lamps.push(kit.Lamp { name: "Petal light ${i + 1}", kind: "SPOT", at: kit.v(x * 0.25, y * 0.25, 1.5), aim: kit.v(x, y, 2.5), power: 620.0, wide: 0.3, cone: 62.0, color: kit.v(1.0, 0.05, 0.06) })
+    }
+    s.lamps.push(kit.Lamp { name: "Key", at: kit.v(-4.0, -4.0, 5.0), aim: kit.v(0.0, 0.0, 0.6), kind: "SPOT", power: 1200.0, wide: 0.8, cone: 36.0, color: kit.v(1.0, 0.93, 0.88) })
+    s.lamps.push(kit.Lamp { name: "Rim", at: kit.v(0.4, 5.6, 8.4), aim: kit.v(0.0, 0.0, 0.6), kind: "SPOT", power: 5200.0, wide: 0.8, cone: 34.0, color: kit.v(1.0, 0.86, 0.82) })
     s.lamps.push(kit.Lamp { name: "Low", at: kit.v(-3.2, -3.6, 0.25), aim: kit.v(0.0, 0.0, 0.5), power: 170.0, wide: 1.2, color: kit.v(1.0, 0.45, 0.3) })
     s.camera.push(kit.Shot { frame: 1.0, at: kit.v(1.0, -5.2, 1.6), aim: kit.v(0.0, 0.0, 0.5), lens: 38.0 })
     s.camera.push(kit.Shot { frame: 150.0, at: kit.v(-3.0, -8.0, 3.2), aim: kit.v(0.0, 0.4, 0.55), lens: 42.0 })
