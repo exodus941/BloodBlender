@@ -445,7 +445,7 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
         look.guide.always = welcome_next()
         if updates_itself(own_path()) { look.ask = .Update }
     }
-    let (mirrored, sized_at): (bool, u64) = (look.knobs.eye != 0u32, 0)
+    let (mirrored, sized_at): (u32, u64) = (look.knobs.eye, 0)
     let finish = Finish {}
     let (out_wide, out_high, wide): (u64, u64, u64) = (0, 0, 0)
     let each: u64 = 1
@@ -601,8 +601,8 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
             look.pushed = false
             look.dropped = false
         }
-        let mirror = look.knobs.eye != 0u32
-        if look.master != master || mirror != mirrored { master = look.master; mirrored = mirror; let _ = line.tell(MASTER, [master.to_u8(), if mirror { 1u8 } else { 0u8 }]) }
+        let mirror = look.knobs.eye
+        if look.master != master || mirror != mirrored { master = look.master; mirrored = mirror; let _ = line.tell(MASTER, [master.to_u8(), mirror.to_u8()]) }
         // A new take is made once the slider rests.
         if look.shaken { shaken_at = now_ns; look.shaken = false }
         if shaken_at > 0 && now_ns - shaken_at > 400000000 {

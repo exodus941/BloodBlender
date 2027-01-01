@@ -1364,7 +1364,11 @@ pub fn on(mut s: Look, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
             s.knobs.far = most(0.001, least(100000.0, s.knobs.far * std.f32.exp(dy * 0.0015)))
         }
         .Turn(k, x) => match k { .Sky => s.knobs.sky = x, .Exposure => s.knobs.exposure = x }
-        .Eye(i) => s.knobs.eye = i
+        .Eye(i) => {
+            s.knobs.eye = i
+            // Blender's view comes along, so that both look through the same.
+            if i > 0u32 && s.connected && s.master != 0u32 { s.order = .Some(Order { what: "eye", value: i.to_f32() }) }
+        }
         .Camera(i) => {
             s.knobs.eye = 2
             s.knobs.camera = i
@@ -1393,6 +1397,18 @@ pub fn on(mut s: Look, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
 /// A camera after a drag: round what it looks at, or along the picture, `k` metres for each point.
 priv fn led(m: [f32; 12], round: bool, depth: f32, dx: f32, dy: f32, k: f32) -> [f32; 12] {
     if round { wheeled(m, depth, dx, dy) } else { wheeled_by(m, -dx * k, dy * k, 0.0) }
+}
+
+test "looking through something else takes Blender along, unless it leads" {
+    let s = Look { connected: true, master: 1 }
+    let _ = on(mut s, Msg.Eye(2), ui.Cmds.new())
+    assert s.knobs.eye == 2 && s.order is .Some(o) && o.what == "eye" && o.value == 2.0
+    s.order = .None
+    let _ = on(mut s, Msg.Eye(0), ui.Cmds.new())
+    assert s.order is .None
+    s.master = 0
+    let _ = on(mut s, Msg.Eye(1), ui.Cmds.new())
+    assert s.order is .None
 }
 
 /// Moves the camera that is looked through, and takes hold of it like anything else.

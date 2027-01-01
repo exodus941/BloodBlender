@@ -615,7 +615,8 @@ def outline():
     if not (link and link.connected and hand.mirror) or c.space_data != eye():
         return
     r, region = c.region_data, c.region
-    if r.view_perspective == "CAMERA":
+    # Through the camera, or from beside it: what the window shows is the camera's picture either way.
+    if r.view_perspective == "CAMERA" or hand.mirror == 2:
         o = c.scene.camera
         if o is None or o.type != "CAMERA":
             return
@@ -687,7 +688,7 @@ class Hand:
         self.heard = ""  # The sound that the window last made or changed.
         self.playing = False  # A step of the timeline is no move by hand.
         self.steps = 0  # How many times anything has been changed or undone, by anyone.
-        self.mirror = True  # The window shows this view, not one of its own.
+        self.mirror = 1  # What the window looks through: 0 a view of its own, 1 this view, 2 the camera.
         self.edit = 0  # The number of the window's last change that is in the scene.
         self.master = 1  # 0 Blender, 1 both alike, 2 the window.
         self.held, self.note = {}, ""
@@ -894,6 +895,13 @@ def hear_camera(data):
         bpy.context.view_layer.update()
         only(o)
         bpy.ops.ed.undo_push(message="Add light in BloodBlender")
+        return
+    if e["what"] == "eye":
+        space = eye()
+        if space and (e["value"] == 1 or scene.camera):
+            want = "CAMERA" if e["value"] == 2 else "PERSP"
+            if (space.region_3d.view_perspective == "CAMERA") != (want == "CAMERA"):
+                space.region_3d.view_perspective = want
         return
     if e["what"] == "studio":
         add_studio()
@@ -1424,7 +1432,7 @@ def hear(kind, data):
         elif kind == PICK:
             pick(data)
         elif kind == MASTER:
-            hand.master, hand.mirror, hand.note = data[0], data[1] != 0, ""
+            hand.master, hand.mirror, hand.note = data[0], data[1], ""
             redraw()
             hand.held.clear()
         else:

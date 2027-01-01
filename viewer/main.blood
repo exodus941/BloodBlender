@@ -41,6 +41,12 @@ pub fn main() -> u8 {
             try { export_all(args[1], args[2], if args.len() > 3 { args[3].clone() } else { "" })? } catch { _ => { std.sys.Stdio.eprintln("Could not read the scene or write the files"); return 1u8 } }
             return 0u8
         }
+        if args.len() >= 3 && args[0] == "--run" {
+            let bytes = std.sys.Fs.read(args[1]) catch { _ => return 1u8 }
+            let program = Program.read(move bytes) catch { h => { std.sys.Stdio.eprintln(h.words()); return 1u8 } }
+            let said = (move program).run(400000000) catch { h => { std.sys.Stdio.eprintln(h.words()); return 1u8 } }
+            return if (try { std.sys.Fs.write(args[2], said)? }) is .Ok(_) { 0u8 } else { 1u8 }
+        }
         if args.len() >= 3 && args[0] == "--solve" {
             if solve(args[1], args[2]) is .Some(why) { std.sys.Stdio.eprintln(why); return 1u8 }
             return 0u8
