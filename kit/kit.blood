@@ -91,6 +91,50 @@ pub fn Swarm.glowing(mut s: Swarm, places: Vec<V>, sizes: Vec<f32>, heats: Vec<f
 /// Where the camera is at a frame, what it looks at, and its lens in millimetres. One shot stands still.
 @derive(Copy, std.Json) pub struct Shot { pub frame: f32 = 1.0, pub at: V = V { x: 0.0, y: -8.0, z: 2.0 }, pub aim: V = V {}, pub lens: f32 = 50.0 }
 
+// ── All the rest of Blender ────────────────────────────────────────────────
+// What BloodBlender does not draw by itself goes to Blender as it is, by Blender's own names, and shows once Blender is
+// linked. `blender_parts` lists every kind there is with its settings, ranges and choices.
+
+/// A value on a frame, as JSON.
+@derive(std.Json) pub struct Beat { pub frame: f32 = 1.0, pub to: str = "" }
+
+/// One setting. `to` is JSON: `1.5`, `true`, `[1, 0, 0]`, `"SMOOTH"`, or a thing's name in quotes. With `keys` it moves.
+@derive(std.Json) pub struct Set { pub path: str = "", pub to: str = "", pub keys: Vec<Beat> = [], pub ease: str = "BEZIER" }
+
+pub fn number(path: str, x: f32) -> Set { Set { path: path.clone(), to: "$x" } }
+pub fn whole(path: str, x: u32) -> Set { Set { path: path.clone(), to: "$x" } }
+pub fn yes(path: str, x: bool) -> Set { Set { path: path.clone(), to: "$x" } }
+pub fn word(path: str, x: str) -> Set { Set { path: path.clone(), to: std.json.encode(x) } }
+pub fn three(path: str, a: V) -> Set { Set { path: path.clone(), to: "[${a.x}, ${a.y}, ${a.z}]" } }
+/// A number that moves: frames and values in pairs.
+pub fn moving(path: str, keys: Vec<(f32, f32)>) -> Set {
+    let all_: Vec<Beat> = []
+    for (frame, x) in keys { all_.push(Beat { frame, to: "$x" }) }
+    Set { path: path.clone(), keys: move all_ }
+}
+
+/// Something of Blender's. `what` says what it is:
+/// `object`, of a `kind` that is no mesh: FONT, CURVE, CURVES, META, EMPTY, LATTICE, ARMATURE, LIGHT_PROBE, GREASEPENCIL and on;
+/// `modifier` or `constraint` of a `kind`, put on the thing `on`;
+/// `simulate`, a `kind` of BloodBlender's (Jelly, Snow, Water, Silk, Shatter and on) for the thing `on`;
+/// `set`, only settings, for what is there: a thing's name, `material:NAME`, `world`, `scene`, `group:NAME`.
+/// Settings are paths from there: `data.body`, `modifiers.Wave.height`, `render.film_transparent`.
+@derive(std.Json) pub struct Part { pub what: str = "set", pub kind: str = "", pub on: str = "", pub name: str = "", pub set: Vec<Set> = [] }
+
+/// A node: its settings by their names, its inputs as `inputs.NAME`.
+@derive(std.Json) pub struct Node { pub name: str = "", pub kind: str = "", pub x: f32 = 0.0, pub y: f32 = 0.0, pub set: Vec<Set> = [] }
+/// From an output to an input, by their names. Of several with one name the second is `Value 2`, and on.
+@derive(std.Json) pub struct Link { pub from: str = "", pub out: str = "", pub to: str = "", pub into: str = "" }
+/// A slider that a node group shows.
+@derive(std.Json) pub struct Dial { pub name: str = "", pub kind: str = "NodeSocketFloat", pub to: str = "", pub out: bool = false }
+/// A whole tree of nodes, in the place of the one there: `on` is `material:NAME`, `world`, `compositor`, or `group:NAME` for
+/// geometry nodes, which a modifier of kind NODES takes with `word("node_group", NAME)`.
+@derive(std.Json) pub struct Graph { pub on: str = "", pub nodes: Vec<Node> = [], pub links: Vec<Link> = [], pub dials: Vec<Dial> = [] }
+
+/// One curve of an animation as Blender has it, handles and all: a number of six for each key, which is frame, value, the
+/// left handle's frame and value, and the right one's.
+@derive(std.Json) pub struct Curve { pub on: str = "", pub path: str = "", pub index: u32 = 0, pub how: str = "BEZIER", pub points: Vec<f32> = [] }
+
 @derive(std.Json) pub struct Scene {
     pub name: str = "Recipe"
     pub fps: u32 = 30
@@ -103,6 +147,9 @@ pub fn Swarm.glowing(mut s: Swarm, places: Vec<V>, sizes: Vec<f32>, heats: Vec<f
     pub fires: Vec<Fire> = []
     pub lamps: Vec<Lamp> = []
     pub camera: Vec<Shot> = []
+    pub parts: Vec<Part> = []
+    pub graphs: Vec<Graph> = []
+    pub curves: Vec<Curve> = []
 }
 
 // ── What a hand changed in Blender, as code ────────────────────────────────
@@ -130,6 +177,18 @@ pub fn Scene.thing(mut s: Scene, move t: Thing) { for i in 0..s.things.len() { i
 pub fn Scene.material(mut s: Scene, move t: Stuff) { for i in 0..s.stuff.len() { if s.stuff[i].name == t.name { s.stuff[i] = move t; return } }; s.stuff.push(move t) }
 pub fn Scene.lamp(mut s: Scene, move t: Lamp) { for i in 0..s.lamps.len() { if s.lamps[i].name == t.name { s.lamps[i] = move t; return } }; s.lamps.push(move t) }
 pub fn Scene.shots(mut s: Scene, move shots: Vec<Shot>) { s.camera = move shots }
+
+/// Sets something by Blender's own name for it. The last word on a setting counts.
+pub fn Scene.set(mut s: Scene, on: str, path: str, to: str) { s.parts.push(Part { on: on.clone(), set: [Set { path: path.clone(), to: to.clone() }] }) }
+pub fn Scene.part(mut s: Scene, move p: Part) {
+    if p.name != "" { for i in 0..s.parts.len() { if s.parts[i].name == p.name && s.parts[i].on == p.on { s.parts[i] = move p; return } } }
+    s.parts.push(move p)
+}
+pub fn Scene.graph(mut s: Scene, move g: Graph) { for i in 0..s.graphs.len() { if s.graphs[i].on == g.on { s.graphs[i] = move g; return } }; s.graphs.push(move g) }
+pub fn Scene.curve(mut s: Scene, move c: Curve) { for i in 0..s.curves.len() { if s.curves[i].on == c.on && s.curves[i].path == c.path && s.curves[i].index == c.index { s.curves[i] = move c; return } }; s.curves.push(move c) }
+/// The length of the timeline, its speed, and the world's colour.
+pub fn Scene.time(mut s: Scene, frames: u32, fps: u32) { s.frames = frames; s.fps = fps }
+pub fn Scene.dark(mut s: Scene, sky: V) { s.sky = sky }
 
 // ── What Blender asks of a scene ───────────────────────────────────────────
 
@@ -164,6 +223,14 @@ priv fn named(name: str, what: str, mut seen: Map<str, u64>, mut out: Vec<str>) 
     if name.len() > 60 { out.push("$what \"$name\": a name has at most 60 letters.") }
     if seen.contains(name) { out.push("Two things are called \"$name\". Blender gives each its own name, so count them: \"$name 1\", \"$name 2\".") }
     seen.insert(name.clone(), 1)
+}
+
+priv fn set_faults(x: Set, who: str, mut out: Vec<str>) {
+    if x.path == "" { out.push("$who has a setting without a path."); return }
+    if x.to == "" && x.keys.len() == 0 { out.push("$who: ${x.path} has neither a value nor keys.") }
+    let values: Vec<str> = if x.to == "" { [] } else { [x.to.clone()] }
+    for k in x.keys { values.push(k.to.clone()) }
+    for v in values { let _ = std.json.decode<std.json.Value>(v) catch { _ => { out.push("$who: ${x.path} is $v, which is no JSON. Words need quotes: use word()."); return } } }
 }
 
 priv fn keyed(keys: Vec<Key>, who: str, mut out: Vec<str>) {
@@ -235,6 +302,21 @@ pub fn Scene.faults(s: Scene) -> Vec<str> {
         for x in w.paths { if !fine(x) { out.push("Swarm \"${w.name}\" has a place that is no number."); break } }
         numbers += w.paths.len() + w.sizes.len() + w.heats.len()
     }
+    for p in s.parts {
+        if out.len() > 20 { break }
+        let who = "Part \"${if p.name != "" { p.name } else { p.on }}\""
+        if p.what != "set" && p.what != "object" && p.what != "modifier" && p.what != "constraint" && p.what != "simulate" { out.push("$who: what is object, modifier, constraint, simulate or set, not ${p.what}."); continue }
+        if p.what == "object" { named(p.name, "object", mut names, mut out) } else if p.on == "" { out.push("$who does not say what it is on.") }
+        if p.what != "set" && p.kind == "" { out.push("$who has no kind. blender_parts lists them.") }
+        for x in p.set { set_faults(x, who, mut out) }
+    }
+    for g in s.graphs {
+        let have: Map<str, u64> = Map.new()
+        for n in g.nodes { named(n.name, "node", mut have, mut out); if n.kind == "" { out.push("Node \"${n.name}\" has no kind, such as ShaderNodeTexNoise.") }; for x in n.set { set_faults(x, "Node \"${n.name}\"", mut out) } }
+        for l in g.links { for n in [l.from.clone(), l.to.clone()] { if !have.contains(n) { out.push("A link of ${g.on} names the node \"$n\", which is not in it.") } } }
+        if g.on != "world" && g.on != "compositor" && !g.on.starts_with("material:") && !g.on.starts_with("group:") { out.push("A graph is on material:NAME, group:NAME, world or compositor, not \"${g.on}\".") }
+    }
+    for c in s.curves { if c.points.len() == 0 || c.points.len() % 6 != 0 { out.push("The curve ${c.path} of \"${c.on}\" needs six numbers for each key.") } }
     if numbers > MOST_NUMBERS { out.push("The scene has $numbers numbers. $MOST_NUMBERS is the most; use fewer particles, frames or corners.") }
     if s.fires.len() > MOST_FIRES { out.push("$MOST_FIRES fires are the most, not ${s.fires.len()}.") }
     for f in s.fires {

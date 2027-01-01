@@ -358,17 +358,25 @@ fn beam(i: u32, from_: vec3f, r: vec4f) -> Beam {
     return b;
 }
 
-// One light seen from a surface. A pixel goes round them in turn, so that a few samples already hold them all.
+// One light seen from a surface, picked by what it would give there if nothing stood in between: a pixel that took any of
+// them alike would rarely have the one that matters, and the calming would take its light for a stray dot. With very many
+// lights only some are looked at, and a pixel goes round them in turn.
 fn lamp(h: Hit, v: vec3f) -> vec3f {
     let count = u32(F.opts.z);
     if (count == 0u) { return vec3f(0.0); }
-    let r = dice();
-    let i = go % count;
-    go += 1u;
-    let b = beam(i, h.at, r);
-    let seen = throws(h, v, b.l) * b.e;
-    if (max(seen.x, max(seen.y, seen.z)) <= 0.0) { return vec3f(0.0); }
-    return seen * open_way(h.at + h.face * h.gap, b.l, b.far * 0.9999 - h.gap, b.smoky) * f32(count);
+    let r = dice(); let some = min(count, 16u);
+    var all_ = 0.0; var best = vec3f(0.0); var much = 0.0; var b: Beam; var chance = vec4f(0.0);
+    for (var k = 0u; k < some; k++) {
+        if (k % 4u == 0u && some > 1u) { chance = dice(); }
+        let one = beam((go + k) % count, h.at, r);
+        let gives = throws(h, v, one.l) * one.e; let w = gives.x * 0.3 + gives.y * 0.6 + gives.z * 0.1;
+        if (!(w > 0.0)) { continue; }
+        all_ += w;
+        if (chance[k % 4u] * all_ < w) { b = one; best = gives; much = w; }
+    }
+    go += some;
+    if (much <= 0.0) { return vec3f(0.0); }
+    return best * (all_ / much) * open_way(h.at + h.face * h.gap, b.l, b.far * 0.9999 - h.gap, b.smoky) * f32(count) / f32(some);
 }
 
 // A microfacet normal among those that `v` can see (Heitz 2018).
@@ -448,6 +456,24 @@ fn follow(o_: vec3f, d_: vec3f, first: Hit) -> vec3f {
     return light;
 }
 
+// What the eye follows at a pixel. In a flat mirror that is the thing in it and not the glass, as if that stood behind it:
+// as far off as the light went, and turned as its image is. `id` is from `MIRRORED` up then.
+const MIRRORED = 1048576.0;
+struct Seen { was: vec3f, n: vec3f, far: f32, sharp: f32, id: f32 }
+fn was_at(thing: u32, p: vec3f) -> vec3f { let k = thing * 3u; let q = vec4f(p, 1.0); return vec3f(dot(backs[k], q), dot(backs[k + 1u], q), dot(backs[k + 2u], q)); }
+fn followed(h: Hit, o: vec3f, d: vec3f) -> Seen {
+    var e: Seen; e.was = o + d * 100000.0; e.far = 1e9; if (h.t < 0.0) { return e; }
+    let p = o + d * h.t; e.was = was_at(h.thing, p); e.n = h.n; e.far = h.t; e.sharp = sharpness(h, -d); e.id = f32(h.thing) + 1.0;
+    // Only glass that stands still: one that turns moves its image twice as far.
+    if (h.metal < 0.5 || h.rough > 0.15 || abs(dot(h.n, h.face)) < 0.9999 || distance(e.was, p) > 0.00001 * h.t) { return e; }
+    let l = reflect(d, h.n); let m = look(h.at + h.face * h.gap, l);
+    let there_ = select(100000.0, m.t, m.t >= 0.0); var w = h.at + l * there_; var who = 0u;
+    if (m.t >= 0.0) { w = was_at(m.thing, w); who = m.thing + 1u; e.n = reflect(m.n, h.n); e.sharp = sharpness(m, -l); }
+    e.was = w - 2.0 * dot(w - h.at, h.n) * h.n; e.far = h.t + there_;
+    e.id = MIRRORED + f32(((h.thing + 1u) * 7919u + who * 31u) % 7000000u);
+    return e;
+}
+
 @compute @workgroup_size(8, 8)
 fn trace(@builtin(global_invocation_id) id: vec3u) {
     if (f32(id.x) >= F.size.x || f32(id.y) >= F.size.y) { return; }
@@ -471,15 +497,14 @@ fn trace(@builtin(global_invocation_id) id: vec3u) {
         var d = normalize(F.eye.xyz + aim * F.right.w - o);
         if (F.plane.z > 0.5) { o = F.eye.xyz + F.right.xyz * spot.x - F.up.xyz * spot.y; d = normalize(F.ahead.xyz); }
         let h = look(o, d);
-        let own = select(vec4f(1.0, 1.0, 1.0, 0.0), vec4f(whole(h, -d), f32(h.thing) + 1.0), h.t >= 0.0);
+        let e = followed(h, o, d);
+        let own = select(vec4f(1.0, 1.0, 1.0, 0.0), vec4f(whole(h, -d), e.id), h.t >= 0.0);
         if (first) {
-            var p = o + d * select(100000.0, h.t, h.t >= 0.0);
-            if (h.t >= 0.0) { let k = h.thing * 3u; let q = vec4f(p, 1.0); p = vec3f(dot(backs[k], q), dot(backs[k + 1u], q), dot(backs[k + 2u], q)); }
-            let v = p - F.was_eye.xyz; let z = dot(v, F.was_ahead.xyz);
+            let v = e.was - F.was_eye.xyz; let z = dot(v, F.was_ahead.xyz);
             let flat_ = F.plane.w > 0.5;
             let seen = (vec2f(dot(v, F.was_right.xyz), -dot(v, F.was_up.xyz)) / select(max(z, 1e-9), 1.0, flat_) - vec2f(F.was_right.w, -F.was_up.w)) / (2.0 * F.was_ahead.w) * F.size.y + F.size.xy * 0.5;
             track[i] = vec4f(seen, select(length(v), z, flat_), select(0.0, F.was_eye.w, z > 0.0));
-            guide[i] = select(vec4f(0.0, 0.0, 0.0, 1e9), vec4f(fold(h.n), sharpness(h, -d), h.t), h.t >= 0.0);
+            guide[i] = select(vec4f(0.0, 0.0, 0.0, 1e9), vec4f(fold(e.n), e.sharp, e.far), h.t >= 0.0);
             paint[i] = own;
         } else {
             // The colour is averaged like the light is, or edges in it would stay jagged.
@@ -545,7 +570,7 @@ fn veil(@builtin(global_invocation_id) id: vec3u) {
     sheen[i] = vec4f(mix(sheen[i].rgb, shine, 1.0 / (had + 1.0)), 0.0);
     if (had == 0.0) { sheen[i] = vec4f(shine, 0.0); }
     var g = vec4f(0.0, 0.0, 0.0, 1.0);
-    if (mists.count.x > 0u) { let r = aim_at(mid); g = gas(r[0], r[1], guide[i].w, 72.0); }
+    if (mists.count.x > 0u) { let r = aim_at(mid); var far = guide[i].w; if (paint[i].w >= MIRRORED) { far = look(r[0], r[1]).t; } g = gas(r[0], r[1], far, 72.0); }
     if (!(g.x + g.y + g.z < 1e9)) { g = vec4f(0.0, 0.0, 0.0, 1.0); }
     if (had > 0.0) { g = mix(haze[i], g, 1.0 / (had + 1.0)); } else if (F.opts.w > 0.5) { g = mix(haze[i], g, 0.45); }
     haze[i] = g;
@@ -574,6 +599,7 @@ struct Carry {
 @group(0) @binding(9) var<storage, read_write> mixed: array<vec4f>;
 @group(0) @binding(10) var<storage, read_write> mixed_paint: array<vec4f>;
 @group(0) @binding(11) var<storage, read> soft: array<vec4f>;
+@group(0) @binding(12) var<storage, read> guide: array<vec4f>;
 
 
 // Light without the surface's colour, for a pixel that shows one thing only.
@@ -650,7 +676,10 @@ fn carry(@builtin(global_invocation_id) id: vec3u) {
             // With nothing new to compare with, or nothing changing, the past stands as it is.
             if (total[i].w < 0.5 || P.still > 0.5) { wide = vec3f(1e9); }
             // The upscaler smooths edges itself, and does it better with ones that are not smoothed yet.
-            let most_ = select(P.most_, min(P.most_, 6.0), edge && P.larger > 0.5 && P.still < 0.5);
+            var most_ = select(P.most_, min(P.most_, 6.0), edge && P.larger > 0.5 && P.still < 0.5);
+            // What a bent mirror shows does not go along with its surface: a light in a ball that rolls stays where it is. So
+            // little of the past is of use there. A flat one is followed by what is in it (see `followed`).
+            if (P.still < 0.5 && paint[i].w < 1048576.0) { most_ = mix(most_, min(most_, 3.0), smoothstep(0.3, 0.8, guide[i].z)); }
             old[i] = vec4f(clamp(sum.rgb, mean - wide, mean + wide), min(sum.w, most_));
             old_paint[i] = vec4f(select(max(tint, vec3f(0.0001)), vec3f(0.0), edge), 0.0);
         }

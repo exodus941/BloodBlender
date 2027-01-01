@@ -9,7 +9,7 @@
 namespace bloodblender
 
 @derive(std.Json) pub struct Mark { pub name: str = "", pub frame: u32 = 0 }
-@derive(std.Json) priv struct Bend { priv mesh: str = "", priv verts: u64 = 0, priv corners: u64 = 0, priv loose: bool = false, priv smooth: bool = false }
+@derive(std.Json) priv struct Bend { priv mesh: str = "", priv verts: u64 = 0, priv corners: u64 = 0, priv loose: bool = false, priv smooth: bool = false, priv worn: bool = false }
 priv fn Bend.size(b: Bend, frames: u64) -> u64 { if b.loose { 24 + frames * (b.corners * 4 + padded(b.verts * 6)) } else { b.corners * 4 + 24 + padded(frames * b.verts * 6) } }
 @derive(std.Json) priv struct Heading {
     priv fps: f32 = 24.0
@@ -56,6 +56,7 @@ pub fn read_motion(b: [u8]) -> Motion fails { Bad } {
         if x.verts > 10000000 || x.corners > 60000000 { fail Bad.TooLong }
         size += x.size(h.frames)
     }
+    for x in h.bends { if x.worn { size += padded(h.frames * (x.corners / 3)) } }
     if h.steps { size += padded(h.frames * h.objects.len()) }
     if size != b.len { fail Bad.CutShort }
     let marks: Vec<Mark> = []
@@ -150,6 +151,15 @@ pub fn Stage.pose(mut s: Stage, time: f32) {
             if s.meshes[i].slots.len() * 3 == corners { s.bend(i, at, verts, corners, f, part, loose, s.motion.heading.bends[b].smooth) }
         }
         at += s.motion.heading.bends[b].size(s.motion.frames)
+    }
+    // After them, which material each triangle has on each frame, for those where that changes.
+    for b in 0..s.motion.heading.bends.len() {
+        if !s.motion.heading.bends[b].worn { continue }
+        let each = s.motion.heading.bends[b].corners / 3
+        if s.mesh(s.motion.heading.bends[b].mesh) is .Some(i) {
+            if s.meshes[i].slots.len() == each { for k in 0..each { s.meshes[i].slots[k] = s.motion.raw[at + f * each + k].to_u32() } }
+        }
+        at += padded(s.motion.frames * each)
     }
     s.air(f)
     // Only places and glows are different, which is much less work than a new scene.

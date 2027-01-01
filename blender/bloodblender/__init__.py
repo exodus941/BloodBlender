@@ -31,10 +31,10 @@ from gpu_extras.batch import batch_for_shader
 from mathutils import Matrix, Vector
 
 # After an update the old parts are still in memory. A part that is new has nothing to be read again.
-for _part in ("film", "grip", "sims", "foley", "mist", "strands", "welcome", "night", "ai"):
+for _part in ("film", "grip", "sims", "foley", "mist", "strands", "welcome", "night", "ai", "recipe"):
     if f"{__name__}.{_part}" in sys.modules:
         importlib.reload(sys.modules[f"{__name__}.{_part}"])
-from . import ai, film, foley, grip, mist, night, sims, strands, welcome
+from . import ai, film, foley, grip, mist, night, recipe, sims, strands, welcome
 
 bl_info = {
     "name": "BloodBlender",
@@ -50,6 +50,7 @@ HOST, PORT = "127.0.0.1", 9797
 MAGIC = b"BB01"
 HELLO, MESH, SCENE, IMAGE, DROP, VIEW, MOTION, SOUND, MIST, MISTS = 1, 2, 3, 4, 5, 6, 8, 9, 11, 12
 RECORD, AGAIN, EDIT, PICK, MASTER, UNDO, REDO, CAMERA, LOOK, PICTURE, FOCUS = 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32
+RECIPE, HAND_CODE = 33, 13  # A scene that an AI wrote, and what a hand changed in it, as code.
 WANT = 10  # Asks the window for the picture it shows.
 TICK = 0.03
 LARGEST_IMAGE = 2048
@@ -1299,6 +1300,7 @@ def record():
     bends = {mesh_key(o): o for o in scene.objects if o.type in {"MESH", "CURVES"} and o.visible_get() and not helper(o)
              and (o.type == "CURVES" or o.data.shape_keys or any(m.type in BENDERS and m.show_viewport for m in o.modifiers))}
     names, mats, places, glows, extras, shapes, corners, ways = None, None, [], [], [], {k: [] for k in bends}, {}, {}
+    worn = {k: [] for k in bends}  # Which material each triangle has.
     smooth = set()  # Without a flat face or a sharp edge.
     lamps = [o["name"] for o in json.loads(sent.scene)["lights"]] if sent.scene else []
     eyes, active = cameras(), []
@@ -1357,6 +1359,11 @@ def record():
                     m.loop_triangles.foreach_get("vertices", tris)
                     had.append(tris)
                     ways[key] = faces
+                if len(e.material_slots) > 1 and len(m.materials) > 1:
+                    m.calc_loop_triangles()
+                    which = np.empty(len(m.loop_triangles), np.int32)
+                    m.loop_triangles.foreach_get("material_index", which)
+                    worn[key].append(which.astype(np.uint8))
                 shapes[key].append(co.reshape(-1, 3))
                 e.to_mesh_clear()
     finally:
@@ -1368,11 +1375,12 @@ def record():
     if heavy:
         hand.note = "Too fine to play along the whole timeline, so it stands still in the preview's exports: " + ", ".join(sorted(bends[k].name for k in heavy)) + "."
     good = [k for k in good if k not in heavy]
+    worn = {k: w for k, w in worn.items() if len(w) == len(shapes[k]) and any(len(a) != len(w[0]) or not np.array_equal(a, w[0]) for a in w)}
     same = lambda x: all(np.array_equal(x[0], y) for y in x[1:])
-    still = same(places) and same(glows) and same(extras) and len(set(active)) == 1 and not loose and all(same(shapes[k]) for k in good) and all(len(d) == 1 for d in drift.values())
+    still = not worn and same(places) and same(glows) and same(extras) and len(set(active)) == 1 and not loose and all(same(shapes[k]) for k in good) and all(len(d) == 1 for d in drift.values())
     head = json.dumps({"cameras": [o.name for o in eyes], "active": active, "lights": lamps, "still": still, "fps": scene.render.fps / scene.render.fps_base, "first": first, "frames": len(places), "objects": names, "materials": mats,
                        "marks": [{"name": m.name, "frame": m.frame} for m in sorted(scene.timeline_markers, key=lambda m: m.frame) if first <= m.frame <= last],
-                       "bends": [{"mesh": k, "verts": max(len(c) for c in shapes[k]), "corners": max(len(c) for c in corners[k]), "loose": k in loose, "smooth": bends[k].name in smooth} for k in good]}).encode()
+                       "bends": [{"mesh": k, "verts": max(len(c) for c in shapes[k]), "corners": max(len(c) for c in corners[k]), "loose": k in loose, "smooth": bends[k].name in smooth, "worn": k in worn} for k in good]}).encode()
     parts = [struct.pack("<I", len(head)), head, np.stack(places).astype("<f4").tobytes(), np.array(glows, "<f4").tobytes(), np.array(extras, "<f4").tobytes()]
     for k in good:
         if k in loose:
@@ -1392,6 +1400,10 @@ def record():
         size = np.maximum(all_.max(axis=(0, 1)) - lo, 1e-9)
         data = np.round((all_ - lo) / size * 65535).astype("<u2").tobytes()
         parts += [corners[k][0].astype("<u4").tobytes(), lo.astype("<f4").tobytes(), size.astype("<f4").tobytes(), data, b"\0" * (-len(data) % 4)]
+    for k in (k for k in good if k in worn):
+        most = max(len(c) for c in corners[k]) // 3
+        data = b"".join(np.pad(w, (0, most - len(w))).tobytes() for w in worn[k])
+        parts += [data, b"\0" * (-len(data) % 4)]
     # The window starts on the timeline, so the sound goes first.
     link.send(SOUND, sound())
     link.send(MOTION, *parts)
@@ -1437,6 +1449,16 @@ def hear(kind, data):
             hand.held.clear()
         else:
             step_back(kind == REDO)
+        changed_scene()
+        return
+    if kind == RECIPE:
+        try:
+            recipe.take(data)
+            hand.note = ""
+        except (ai.Wrong, sims.NoSim, OSError, KeyError, ValueError, RuntimeError, TypeError) as e:
+            hand.note = f"The recipe did not come over whole: {e}"
+            print("BloodBlender:", repr(e))
+        fresh_baker()
         changed_scene()
         return
     if kind == RECORD:
@@ -1489,6 +1511,14 @@ def tick():
                 lead()
             if dirty_scene or dirty_meshes:
                 push()
+            # Blender stands still while it is written down, so never in the middle of something.
+            if not busy():
+                words = recipe.watch.step()
+                if words is not None:
+                    link.send(HAND_CODE, words.encode())
+                if recipe.watch.note != hand.note and recipe.watch.note:
+                    hand.note, recipe.watch.note = recipe.watch.note, ""
+                    changed_scene()
             v = view()
             if v and v != sent.view:
                 link.send(VIEW, json.dumps(v).encode())
@@ -1511,6 +1541,8 @@ def changed(scene, deps):
     if welcome.state.shown and time.monotonic() - hand.moved > 1.0 and not hand.playing and welcome.moved(deps):
         welcome.tick("here")
     if deps.updates:
+        if not hand.playing:
+            recipe.watch.touched()
         hand.steps += 1
         if baker:
             baker.since = time.monotonic()

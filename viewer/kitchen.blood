@@ -92,9 +92,9 @@ pub fn Kitchen.step(mut k: Kitchen, mut door: Door, linked: bool, now: u64) -> O
 }
 
 /// The message that takes a recipe to Blender: its name, its code, and the scene without and with what a hand changed.
-@derive(std.Json) priv struct Parcel { priv name: str, priv code: str, priv hand: str }
-pub fn Kitchen.parcel(k: Kitchen) -> Vec<u8> {
-    let head = std.json.encode(Parcel { name: k.name.clone(), code: whole_recipe(k.code, k.hand), hand: k.hand.clone() })
+@derive(std.Json) priv struct Parcel { priv name: str, priv code: str, priv hand: str, priv folder: str }
+pub fn Kitchen.parcel(k: Kitchen) -> Vec<u8> needs { std.sys.Host } {
+    let head = std.json.encode(Parcel { name: k.name.clone(), code: whole_recipe(k.code, k.hand), hand: k.hand.clone(), folder: studio_folder() })
     let b = std.bytes.Bytes.with_capacity(head.len() + k.first.len() + k.last.len() + 8)
     put_u32(mut b, head.len().to_u32())
     put_u32(mut b, k.first.len().to_u32())
