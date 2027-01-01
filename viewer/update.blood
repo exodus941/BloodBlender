@@ -9,7 +9,7 @@
 namespace bloodblender
 
 /// The version of the program and of the add-on, which are always the same.
-pub const VERSION: str = "1.0.0"
+pub const VERSION: str = "1.0.1"
 priv const RELEASES: str = "https://api.github.com/repos/exodus941/BloodBlender/releases?per_page=20"
 priv const PROGRAM: str = "BloodBlender.exe"
 /// What the window ends with when it wants to be started again.
