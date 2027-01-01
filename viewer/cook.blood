@@ -31,7 +31,7 @@ pub fn studio_files() -> Vec<(str, Vec<u8>)> needs { Around, std.sys.Host } {
     let from = std.sys.Env.var("BLOODBLENDER_STUDIO") ?? ""
     if from == "" { return unpacked(carried_as(102)) }
     let out: Vec<(str, Vec<u8>)> = []
-    for (name, path) in [("kit/kit.blood", "kit/kit.blood"), ("kit/package.blood", "kit/package.blood"), ("host/host.blood", "studio/host.blood")] {
+    for (name, path) in [("kit/kit.blood", "kit/kit.blood"), ("kit/package.blood", "kit/package.blood"), ("host/host.blood", "studio/host.blood"), ("blender.txt", "studio/blender.txt")] {
         out.push((name.clone(), std.sys.Fs.read("$from/$path") catch { _ => continue }))
     }
     out
@@ -64,6 +64,7 @@ priv fn lay_out(folder: str, hand: bool) -> bool needs { Around, std.sys.Host } 
     files.push(("host/package.blood", std.bytes.of_str(HOST_PACKAGE)))
     files.push(("host/hand.blood", std.bytes.of_str("namespace host\n\npub const HAND: bool = $hand\n")))
     for (name, bytes) in files {
+        if name == "blender.txt" { continue }
         let path = "$folder/$name"
         if (std.sys.Fs.read(path) catch { _ => [] }) == bytes { continue }
         if name.contains("/") { let _ = try { std.sys.Fs.make_dir_all("$folder/${name.split("/")[0]}")? } }
@@ -113,6 +114,7 @@ priv fn cooked(folder: str) -> Option<str> needs { Around, Card, std.Unsafe, Pro
     let last = if cut + 1 < text.len() { text[cut + 1..text.len()].clone() } else { first.clone() }
     let scene = std.json.decode<kit.Scene>(last) catch { _ => return .Some("The scene has a number that is none: something was divided by nothing, or grew without end.") }
     let faults = scene.faults()
+    if (try { std.json.decode<kit.Scene>(first)? }) is .Ok(own) { for f in part_faults(part_lines(), own) { faults.push(f.clone()) } }
     if faults.len() > 0 { return .Some("Blender would not take this scene:\n- ${std.text.join(faults, "\n- ")}") }
     if burn_all(folder, scene) is .Some(why) { return .Some(why) }
     if (try { std.sys.Fs.write("$folder/first.json", std.bytes.of_str(first))?; std.sys.Fs.write("$folder/last.json", std.bytes.of_str(last))? }) is .Err(_) { return .Some("The scene could not be written to disk.") }

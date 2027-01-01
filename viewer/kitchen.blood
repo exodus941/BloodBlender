@@ -11,12 +11,16 @@ pub struct Kitchen {
     pub last: str = ""
     /// The scene is not in Blender yet.
     pub waits: bool = false
+    /// It is from before this window was opened. Blender may have another file open now, so it goes there only when asked.
+    pub old: bool = false
     /// The copy at work, when it began, what it cooks, and who asked for it.
     priv helper: u64 = 0
     priv begun: u64 = 0
     priv trial: str = ""
     priv trial_hand: str = ""
     priv asker: u64 = 0
+    /// The copy that fetches Blood, if it is not there.
+    priv fetcher: u64 = 0
     /// Who wants to see the picture, at which frame, and since when.
     pub seer: Option<(u64, u32, u64)> = .None
 }
@@ -29,7 +33,7 @@ priv fn told(s: kit.Scene, linked: bool) -> str {
     if s.swarms.len() > 0 { let n: u64 = 0; for w in s.swarms { n += w.count.to_u64() }; parts.push("${s.swarms.len()} swarms of $n particles") }
     if s.fires.len() > 0 { parts.push("${s.fires.len()} fires") }
     parts.push("${s.lamps.len()} lamps")
-    "\"${s.name}\" plays now: ${std.text.join(parts, ", ")}, ${s.frames} frames at ${s.fps} a second. ${if linked { "It is on its way to Blender." } else { "It is only here until Blender is linked." }}${if s.camera.len() == 0 { " It has no camera, so one that sees everything stands in." } else { "" }} Look at it with see."
+    "\"${s.name}\" plays now: ${std.text.join(parts, ", ")}, ${s.frames} frames at ${s.fps} a second. ${if linked { "It is on its way to Blender." } else { "It is only here until Blender is linked." }}${if s.camera.len() == 0 { " It has no camera, so one that sees everything stands in." } else { "" }}${if linked { "" } else { waits_for_blender(s) }} Look at it with see."
 }
 
 /// Takes what an AI asked for. What needs no work is answered here.
@@ -52,6 +56,13 @@ pub fn Kitchen.take(mut k: Kitchen, mut door: Door, to: u64, wish: Wish, now: u6
 }
 
 priv fn Kitchen.begin(mut k: Kitchen, mut door: Door, to: u64, code: str, hand: str, now: u64) needs { OwnFile, Programs, std.sys.Host } {
+    if tools() is .None {
+        // What went wrong the last time is said before there is another try.
+        let trouble = if k.fetching() { "" } else { std.sys.Fs.read_text(tools_said()) catch { _ => "" } }
+        k.provide_tools()
+        door.reply(to, if trouble != "" { "Blood's build tools could not be fetched: $trouble. BloodBlender tries once more now. If it goes on like this, tell the person." } else { "BloodBlender is fetching Blood's build tools, 140 MB, which it does once. Wait a minute and call make again." }, true)
+        return
+    }
     if k.helper != 0 { door.reply(to, "The code before is still being built. Try again in a moment.", true); return }
     let folder = studio_folder()
     // What the last one left must not pass for an answer, should this one break off.
@@ -60,9 +71,38 @@ priv fn Kitchen.begin(mut k: Kitchen, mut door: Door, to: u64, code: str, hand: 
     if wrote is .Ok(_) { k.helper = start_quiet("\"${own_path()}\" --cook \"$folder\"") }
     if k.helper == 0 { door.reply(to, "BloodBlender could not start to build it.", true); return }
     k.begun = now
+    k.old = false
     k.trial = without_hand(code)
     k.trial_hand = hand.clone()
     k.asker = to
+}
+
+/// Writes down what is played, for the next time the window opens.
+pub fn Kitchen.keep(k: Kitchen) needs { std.sys.Host } {
+    let folder = studio_folder()
+    let _ = try { std.sys.Fs.write("$folder\\played.blood", std.bytes.of_str(k.code))?; std.sys.Fs.write("$folder\\played.hand", std.bytes.of_str(k.hand))? }
+}
+
+/// Takes up what was played the last time.
+pub fn Kitchen.wake(mut k: Kitchen, mut door: Door, now: u64) needs { OwnFile, Programs, std.sys.Host } {
+    let code = std.sys.Fs.read_text("${studio_folder()}\\played.blood") catch { _ => return }
+    if k.helper != 0 || k.code != "" || code == "" { return }
+    let hand = std.sys.Fs.read_text("${studio_folder()}\\played.hand") catch { _ => "" }
+    k.begin(mut door, 0, code, hand, now)
+    k.old = true
+}
+
+/// Fetches Blood in the background, if it is not on this computer.
+pub fn Kitchen.provide_tools(mut k: Kitchen) needs { OwnFile, Programs, std.sys.Host } {
+    if k.fetcher == 0 && tools() is .None { let _ = try { std.sys.Fs.remove(tools_said())? }; k.fetcher = start_quiet("\"${own_path()}\" --tools") }
+}
+/// Whether that is still going on.
+pub fn Kitchen.fetching(mut k: Kitchen) -> bool needs { Programs } {
+    if k.fetcher == 0 { return false }
+    if Programs.wait(k.fetcher, 0u32) == 258u32 { return true }
+    let _ = Programs.close(k.fetcher)
+    k.fetcher = 0
+    false
 }
 
 /// Whether something is being built.
@@ -86,7 +126,8 @@ pub fn Kitchen.step(mut k: Kitchen, mut door: Door, linked: bool, now: u64) -> O
     k.first = move first
     k.last = move last
     k.name = scene.name.clone()
-    k.waits = true
+    k.waits = !k.old
+    k.keep()
     door.reply(k.asker, told(scene, linked), false)
     .Some(move scene)
 }

@@ -1,5 +1,7 @@
 """Smoke and fire for the window: Blender's volumes as two bytes a cell, how thick and how hot, and what their material
 makes of that. The program's side is `Cloud` in `wire.blood` and `gas` in `shader.blood`."""
+import collections
+import threading
 import json
 import math
 import os
@@ -155,9 +157,35 @@ def file_of(e):
     return path if os.path.isfile(path) else ""
 
 
+class Shelf:
+    """Smoke that was made ready for the window once. Reading a file and working it out takes longer than a frame lasts, and a
+    timeline goes round and round. What was used longest ago goes first when it gets too much."""
+
+    def __init__(self, most=900_000_000):
+        self.most, self.size, self.all, self.lock = most, 0, collections.OrderedDict(), threading.Lock()
+
+    def get(self, k):
+        with self.lock:
+            if k in self.all:
+                self.all.move_to_end(k)
+                return True, self.all[k]
+        return False, None
+
+    def put(self, k, v):
+        with self.lock:
+            if k not in self.all:
+                self.all[k] = v
+                self.size += len(v) if v else 64
+            while self.size > self.most and len(self.all) > 1:
+                _, old = self.all.popitem(last=False)
+                self.size -= len(old) if old else 64
+
+
+shelf, tops_of, ahead = Shelf(), {}, {"worker": None}
+
+
 def read(o, e, matrix, limit=MOST):
     """One volume, as the program takes it: its name, its heading and its cells. `None` if there is nothing to see."""
-    import openvdb
     path = file_of(e)
     if not path:
         return None
@@ -166,6 +194,95 @@ def read(o, e, matrix, limit=MOST):
     asked = [n for n in used_names(m.node_tree if m else None) if n in names and n != "density"]
     hot = next(iter(asked), next((n for n in HOT if n in names), ""))
     dense = next((n for n in ("density", names[0] if names else "") if n in names and n != hot), "")
+    world = tuple(round(float(v), 6) for r in matrix for v in r)
+    top = tops_of.get((path, hot))
+    if top is None:
+        top = tops_of[path, hot] = hottest(path, hot)
+    made = look(m, hot, max(top, 1e-9))
+    looks = (made[0], tuple(made[1]), made[2].tobytes())
+    data = made_ready(path, dense, hot, world, looks, key(o), limit)
+    if limit == MOST:
+        prepare(path, dense, hot, world, m, key(o))
+    return data
+
+
+def hottest(path, hot):
+    import openvdb
+    if not hot:
+        return 0.0
+    g = openvdb.read(path, hot)
+    return max(0.0, float(g.evalMinMax()[1])) if isinstance(g, openvdb.FloatGrid) and g.activeVoxelCount() else 0.0
+
+
+def made_ready(path, dense, hot, world, looks, name, limit):
+    k = (path, dense, hot, world, looks, name, limit)
+    there, data = shelf.get(k)
+    if not there:
+        data = worked_out(path, dense, hot, world, looks, name, limit)
+        shelf.put(k, data)
+    return data
+
+
+def prepare(path, dense, hot, world, m, name):
+    """Has the other frames of a volume made ready meanwhile, by a thread that touches nothing of Blender's."""
+    folder = os.path.dirname(path)
+    stem = os.path.basename(path)[:-4].rstrip("0123456789")
+    want = (folder, dense, hot, world, name, m.name if m else "")
+    if want in done_ahead:
+        return
+    done_ahead.add(want)
+    files = sorted(f for f in os.listdir(folder) if f.startswith(stem) and f.endswith(".vdb"))
+    # How it looks hangs on how hot each frame gets, and only Blender's own thread can ask a material. So the thread finds the
+    # heat, `step` the look, and the thread the rest.
+    todo.extend((os.path.join(folder, f), dense, hot, world, name, want) for f in files)
+    materials[want] = m
+    if ahead["worker"] is None or not ahead["worker"].is_alive():
+        ahead["worker"] = threading.Thread(target=work, daemon=True)
+        ahead["worker"].start()
+
+
+todo, done_ahead, materials, heats = collections.deque(), set(), {}, collections.deque()
+
+
+def work():
+    """The slow half of it: what each file holds. `step` gives it its look."""
+    while todo or heats:
+        if heats:
+            path, dense, hot, world, looks, name = heats.popleft()
+            try:
+                made_ready(path, dense, hot, world, looks, name, MOST)
+            except Exception as e:
+                print("BloodBlender: smoke,", e)
+            continue
+        path, dense, hot, world, name, want = todo.popleft()
+        try:
+            if (path, hot) not in tops_of:
+                tops_of[path, hot] = hottest(path, hot)
+        except Exception:
+            continue
+        ready.append((path, dense, hot, world, name, want))
+
+
+ready = collections.deque()
+
+
+def step():
+    """On Blender's own thread, now and then: gives the next frames their look, which takes no time."""
+    for _ in range(min(len(ready), 20)):
+        path, dense, hot, world, name, want = ready.popleft()
+        try:
+            made = look(materials[want], hot, max(tops_of[path, hot], 1e-9))
+        except ReferenceError:
+            continue
+        heats.append((path, dense, hot, world, (made[0], tuple(made[1]), made[2].tobytes()), name))
+    if heats and not ahead["worker"].is_alive():
+        ahead["worker"] = threading.Thread(target=work, daemon=True)
+        ahead["worker"].start()
+
+
+def worked_out(path, dense, hot, world, looks, name, limit):
+    import openvdb
+    thick, color, glow = looks[0], list(looks[1]), np.frombuffer(looks[2], float).reshape(STEPS, 3)
     grids = [openvdb.read(path, n) if n else None for n in (dense, hot)]
     grids = [g if g is not None and isinstance(g, openvdb.FloatGrid) and g.activeVoxelCount() else None for g in grids]
     if not any(grids):
@@ -190,10 +307,9 @@ def read(o, e, matrix, limit=MOST):
     place = next(g for g in grids if g).transform
     corner = np.array(place.indexToWorld(tuple(float(v) for v in lo - 0.5)))
     ways = np.stack([np.array(place.indexToWorld(tuple(float(v) for v in lo - 0.5 + np.eye(3)[k] * shape_[k] * step))) - corner for k in range(3)], -1)
-    world = np.array(matrix, float)
+    world = np.array(world, float).reshape(4, 4)
     to = np.concatenate([world[:3, :3] @ ways, (world[:3, :3] @ corner + world[:3, 3])[:, None]], 1)
     cell = float(np.mean(np.linalg.norm(to[:, :3], axis=0) / shape_))
-    thick, color, glow = look(m, hot, max(tops[1], 1e-9))
     if tops[1] <= 0:
         glow = np.zeros((STEPS, 3))
     thick *= tops[0]
@@ -201,7 +317,7 @@ def read(o, e, matrix, limit=MOST):
             "glow": [round(float(v), 6) for v in glow.reshape(-1)], "lamp": lamp(cells[0], cells[1], thick, glow, to, cell)}
     if thick <= 0 and glow.max() <= 0:
         return None
-    text, name = json.dumps(head).encode(), key(o).encode()
+    text, name = json.dumps(head).encode(), name.encode()
     return struct.pack("<I", len(name)) + name + struct.pack("<I", len(text)) + text + np.stack(cells, -1).transpose(2, 1, 0, 3).tobytes()
 
 

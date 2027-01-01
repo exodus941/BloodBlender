@@ -408,10 +408,13 @@ priv fn still_step(mut r: Still, stage: Stage, d: bgpu.Device, mut t: Tracer) ->
     .Some("Saved ${leaf(r.path)} in ${span((std.perf.now_ns() - r.begun).to_f32() / 1000000000.0)}")
 }
 
+/// How fast a picture comes, for the top bar: most people think in frames, and not in how long one takes.
+pub fn told_rate(ms: f32) -> str { "${std.f32.round(1000.0 / most(ms, 1.0)).to_u64()} fps (${std.f32.round(ms).to_u64()} ms)" }
+
 // ── The loop ────────────────────────────────────────────────────────────────
 
 priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut pipe: Pipe, mut look: Look, d: bgpu.Device, mut t: Tracer, mut sh: ui.Window, mut smooth: Smooth, mut door: Door, mut kitchen: Kitchen) -> u8
-    needs { Around, Card, Engine, Library, OwnFile, Programs, ui.WindowHost, std.Unsafe, std.sys.Host } fails { bgpu.Error } {
+    needs { Around, Card, OwnFile, Programs, ui.WindowHost, std.Unsafe, std.sys.Host } fails { bgpu.Error } {
     let w = ui.Scene.open<Msg>(1024, look.wide, look.high)
     let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
     let text = ui.OutlineText { advance: 7.0 }
@@ -419,6 +422,7 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
     let arriving = std.bytes.Bytes.with_capacity(0)
     let rates: str = ""
     let (was_linked, hands, resumes): (bool, u64, bool) = (false, 0, false)
+    let (woken, drawn_ns, asked_tools): (bool, u64, bool) = (false, 0, false)
     let (keep, clean, filming, posing) = if rehearsal is .Some(r) { (r.keep.clone(), r.keep.ends_with("clean"), r.film, r.still) } else { ("", false, false, false) }
     let reel = new_reel()
     let still = Still {}
@@ -485,9 +489,12 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
         if line.connected && !was_linked {
             // Blender's own scene takes the stage, and a recipe goes there at once.
             look.own = false
-            kitchen.waits = kitchen.code != ""
+            kitchen.waits = kitchen.code != "" && !kitchen.old
         }
         was_linked = line.connected
+        // Once it is clear that no Blender is there, as its scene would take the stage.
+        if !woken && drawn_ns == 0 { drawn_ns = std.perf.now_ns() }
+        if !woken && std.perf.now_ns() - drawn_ns > 1500000000 { woken = true; if !look.alone && !line.connected { kitchen.wake(mut door, std.perf.now_ns()) } }
         if door.listen(std.perf.now_ns()) is .Some((to, wish)) { kitchen.take(mut door, to, wish, std.perf.now_ns()) }
         if kitchen.step(mut door, line.connected, std.perf.now_ns()) is .Some(scene) {
             if !line.connected {
@@ -511,10 +518,10 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
                 look.knobs.frame = (least_u64(frame.to_u64(), look.frames) - 1).to_f32()
             }
         }
-        if look.sends { look.sends = false; if line.connected { kitchen.waits = true } else { look.note = "Open Blender and press Open preview. The scene goes there by itself." } }
+        if look.sends { look.sends = false; if line.connected { kitchen.waits = true; kitchen.old = false } else { look.note = "Open Blender and press Open preview. The scene goes there by itself." } }
         if line.connected && kitchen.waits && kitchen.code != "" { if line.tell(RECIPE, kitchen.parcel()) { kitchen.waits = false } }
-        if stage.hands != hands { hands = stage.hands; if kitchen.code != "" { kitchen.hand = stage.hand.clone() } }
-        look.sendable = kitchen.code != "" && kitchen.waits
+        if stage.hands != hands { hands = stage.hands; if kitchen.code != "" { kitchen.hand = stage.hand.clone(); kitchen.keep() } }
+        look.sendable = kitchen.code != "" && (kitchen.waits || kitchen.old)
         // ── The bridge ──
         let now_ns = std.perf.now_ns()
         // Blender's scene lags a little behind the hand. Until it has the last change, that change goes on top.
@@ -665,7 +672,7 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
             look.focus = stage.scene.focus.clone()
         }
         if !line.connected { look.ai = ""; look.doing = "" }
-        if door.who != "" { look.ai = door.who.clone(); if kitchen.busy() { look.doing = "is cooking" } else if look.doing == "is cooking" { look.doing = "" } }
+        if door.who != "" { look.ai = door.who.clone(); if !asked_tools { asked_tools = true; kitchen.provide_tools() }; let now_doing = if kitchen.fetching() { "waits for Blood's tools" } else if kitchen.busy() { "is cooking" } else { "" }; if now_doing != "" { look.doing = now_doing } else if look.doing == "is cooking" || look.doing.starts_with("waits for Blood") { look.doing = "" } }
         look.empty = stage.scene.objects.len() == 0
         // ── The helper ──
         if helper != 0 && now_ns - asked_at > 200000000 {
@@ -902,18 +909,18 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
                     b.push_bytes(pixels)
                     let _ = line.tell(PICTURE, b.view_of())
                 }
-                if frames % 10 == 0 { look.pace = "$out_wide × $out_high, ${std.f32.round(ms).to_u64()} ms${rates}" }
+                if frames % 10 == 0 { look.pace = "$out_wide × $out_high, ${told_rate(ms)}${rates}" }
                 if keep != "" && frames > 10 { let _ = try { std.sys.Fs.write("$keep/${1000 + frames}_${look.knobs.frame.to_u64()}_${out_wide}x$out_high.raw", pixels.clone())? } catch { _ => return 8u8 } }
                 let from = std.perf.now_ns()
                 // What moves may wait for the picture made before it. What only gets clearer shows at once.
-                let show = if stale && smooth.want(look.knobs.smooth) { smooth.give(move pixels, out_wide, out_high, from) } else { smooth.rest(); Option<Vec<u8>>.Some(move pixels) }
+                let show = if stale && smooth.want(d, look.knobs.smooth) { smooth.give(d, move pixels, out_wide, out_high, from) } else { smooth.rest(); Option<Vec<u8>>.Some(move pixels) }
                 if show is .Some(p) { if !sh.upload_external(slot, p.view_of(), out_wide, out_high, ui.PixelOrder.Bgra8) { return 6u8 } }
                 upload_ns += std.perf.now_ns() - from
             }
             let told = smooth.count(std.perf.now_ns())
             if told != rates { look.pace = if rates == "" { "${look.pace}$told" } else { look.pace.replace(rates, told) }; rates = told }
-            if !look.knobs.smooth { let _ = smooth.want(false) } else if smooth.trouble != "" { look.rough = smooth.trouble.clone(); look.knobs.smooth = false }
-            if smooth.next(std.perf.now_ns()) is .Some((p, w_, h_)) { if !sh.upload_external(slot, p.view_of(), w_, h_, ui.PixelOrder.Bgra8) { return 6u8 } }
+            if !look.knobs.smooth { let _ = smooth.want(d, false) } else if smooth.trouble != "" { look.rough = smooth.trouble.clone(); look.knobs.smooth = false }
+            if smooth.next(d, std.perf.now_ns()) is .Some((p, w_, h_)) { if !sh.upload_external(slot, p.view_of(), w_, h_, ui.PixelOrder.Bgra8) { return 6u8 } }
         }
         last = now
 
@@ -944,7 +951,8 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
 }
 
 /// Opens the window, or draws it unseen for a rehearsal.
-pub fn window(rehearsal: Option<Rehearsal>, start_hidden: bool, move smooth: Smooth) -> u8 needs { Around, Card, Engine, Library, OwnFile, Programs, ui.WindowHost, std.Unsafe, std.sys.Host } {
+pub fn window(rehearsal: Option<Rehearsal>, start_hidden: bool) -> u8 needs { Around, Card, OwnFile, Programs, ui.WindowHost, std.Unsafe, std.sys.Host } {
+    let smooth = Smooth {}
     let stage = Stage {}
     let look = Look {}
     let (w, h) = if rehearsal is .Some(r) { (r.wide, r.high) } else { (1100.0f32, 760.0f32) }

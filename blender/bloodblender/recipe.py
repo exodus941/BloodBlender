@@ -689,6 +689,7 @@ def build(r, code, hand, folder):
             for m in list(o.modifiers):
                 o.modifiers.remove(m)
             clear_keys(o)
+            o.constraints.clear()
         o.rotation_mode = "XYZ"
         keyed(o, rows_of(t["keys"]), t["ease"])
     for t in r["things"]:
@@ -804,7 +805,7 @@ def settings(x, driven=frozenset()):
         # A lens has its length and its angle, which are one thing.
         if driven and (at + k in driven or k in {"angle", "lens"} and driven & {"lens", "angle"}) or k == "angle" and isinstance(x, bpy.types.Camera):
             continue
-        if k in NOT_SETTINGS or p.is_readonly and k not in {"color_ramp", "mapping", "splines"} or p.is_hidden and not isinstance(x, bpy.types.Node) or p.type == "COLLECTION" and k != "splines":
+        if k.startswith("bl_") or k in NOT_SETTINGS or p.is_readonly and k not in {"color_ramp", "mapping", "splines"} or p.is_hidden and not isinstance(x, bpy.types.Node) or p.type == "COLLECTION" and k != "splines":
             continue
         if p.type == "POINTER" and k not in {"color_ramp", "mapping"}:
             v = getattr(x, k, None)
@@ -886,13 +887,24 @@ def curve_rows(block, skip=()):
 MOVES = ("location", "rotation_euler", "scale")
 
 
+def offset(o, rows):
+    """Blender keeps how a parent stood when a hand put something under it. The kit counts from the parent itself."""
+    if o.parent is None or o.matrix_parent_inverse == Matrix():
+        return rows
+    out = []
+    for r in rows:
+        at, turn, size = (o.matrix_parent_inverse @ Matrix.LocRotScale(Vector(r[1:4]), Euler([a / DEG for a in r[4:7]]), Vector(r[7:10]))).decompose()
+        out.append([r[0], *at, *(a * DEG for a in turn.to_euler("XYZ")), *size])
+    return out
+
+
 def keys_of(o):
     """A thing's keys as the kit has them, or none where its curves are more than that can say."""
     curves_ = [f for f in ai.curves_of(o) if f.data_path in MOVES]
     turn = o.rotation_euler if o.rotation_mode == "XYZ" else o.matrix_basis.to_euler("XYZ")
     still = [[1.0, *o.location, *(a * DEG for a in turn), *o.scale]]
     if not curves_:
-        return still, "BEZIER", True
+        return offset(o, still), "BEZIER", True
     frames = sorted({round(p.co[0], 3) for f in curves_ for p in f.keyframe_points})
     how = {p.interpolation for f in curves_ for p in f.keyframe_points}
     # The kit has one key for all three at a time, with handles that Blender sets itself.
@@ -906,7 +918,7 @@ def keys_of(o):
                 x = by[name, i].evaluate(t) if (name, i) in by else getattr(o, name)[i]
                 row.append(x * DEG if name == "rotation_euler" else x)
         rows.append(row)
-    return rows, next(iter(how)) if len(how) == 1 else "BEZIER", plain
+    return offset(o, rows), next(iter(how)) if len(how) == 1 else "BEZIER", plain
 
 
 def key_list(rows):
@@ -1088,6 +1100,8 @@ def calls(s, now, was):
                         out.append(f"s.keys({word(name)}, {key_list(n['keys'])}, {word(n['ease'])})")
                     else:
                         out += [f"s.set({word(name)}, {word(p)}, {text(ai.plain(getattr(o, p)))})" for p in MOVES]
+                if n["parent"] != w["parent"] and n["type"] == "MESH" and n["data"] == w["data"]:
+                    out.append(f"s.under({word(name)}, {word(n['parent'])})")
                 if n["wears"] != w["wears"] and n["type"] == "MESH" and n["data"] == w["data"]:
                     out.append(f"s.wears({word(name)}, {word(n['wears'])})")
                 if isinstance(n["data"], dict) and isinstance(w["data"], dict):

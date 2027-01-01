@@ -47,7 +47,7 @@ pub extern service Around {
 
 pub enum Trouble { Offline, Busy, Answer(u32), Broken(str) }
 
-priv fn Trouble.words(t: Trouble) -> str {
+pub fn Trouble.words(t: Trouble) -> str {
     match t {
         .Offline => "GitHub could not be reached"
         .Busy => "GitHub allows no more checks right now. Try again later"

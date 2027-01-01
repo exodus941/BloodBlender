@@ -1,4 +1,4 @@
-"""python stamp.py program.exe smooth.dll: puts icon.ico, the Blender add-on and the smoothing library into a Windows
+"""python stamp.py program.exe: puts icon.ico, the Blender add-on, the kit and the smoothing model into a Windows
 program. Copies of it keep them."""
 import ctypes, pathlib, struct, sys
 from ctypes import wintypes as w
@@ -19,11 +19,12 @@ for name in [*sorted(p.name for p in addon.glob('*.py') if p.name != '__init__.p
 if not k.UpdateResourceW(h, 10, 100, 1033, parts, len(parts)): sys.exit(f'add-on: {ctypes.get_last_error()}')
 # The kit that recipes are built with, packed the same way.
 home, kit = pathlib.Path(__file__).resolve().parents[2], b''
-for name, path in (('kit/kit.blood', 'kit/kit.blood'), ('kit/package.blood', 'kit/package.blood'), ('host/host.blood', 'studio/host.blood')):
+for name, path in (('kit/kit.blood', 'kit/kit.blood'), ('kit/package.blood', 'kit/package.blood'), ('host/host.blood', 'studio/host.blood'), ('blender.txt', 'studio/blender.txt')):
     data = (home / path).read_bytes().replace(b'\r\n', b'\n')
     kit += struct.pack('<I', len(name)) + name.encode() + struct.pack('<I', len(data)) + data
 if not k.UpdateResourceW(h, 10, 102, 1033, kit, len(kit)): sys.exit(f'kit: {ctypes.get_last_error()}')
-smooth = pathlib.Path(sys.argv[2]).read_bytes()
+# The model of EZS Smooth Motion.
+smooth = (home / "smooth" / "flownet.bin").read_bytes()
 if not k.UpdateResourceW(h, 10, 101, 1033, smooth, len(smooth)): sys.exit(f'smoothing: {ctypes.get_last_error()}')
 group = struct.pack('<HHH', 0, 1, n)
 for i in range(n):

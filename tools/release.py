@@ -1,5 +1,6 @@
 """Makes a release: python tools/release.py [--publish notes.md] [--take NAME] [--keep NAME]
-With --upstream it only does step 4.
+With --upstream it only does step 4. With --tools it packs Blood and what it needs of LLVM into preview/, for computers that do
+not have them, and writes its checksum into the program. Do that once for each version of Blood, before a release.
 
 Without --publish it builds everything into preview/release and sends nothing. With it:
 1. refuses changes that are not committed, or a commit that is not on GitHub,
@@ -11,8 +12,8 @@ Without --publish it builds everything into preview/release and sends nothing. W
    and stops until it is told `--take NAME` or `--keep NAME`,
 5. puts the patches on the branch `patches`, which has no history, and the program, the add-on and the list of patches
    on the release,
-6. removes older releases.
-Needs Python 3.14 or later for zstd, LLVM, Blood and Rust on PATH, and gh.
+6. removes older releases, but never those of the tools.
+Needs Python 3.14 or later for zstd, LLVM and Blood on PATH, and gh.
 """
 import ast, compression.zstd as zstd, hashlib, json, os, pathlib, re, shutil, subprocess, sys, tempfile, time, zipfile
 
@@ -144,14 +145,6 @@ def same_sounds():
     if json.loads('[' + re.search(r'SOUNDS: \[str; \d+\] = \[(.*?)\]', text)[1] + ']') != theirs: sys.exit('the sounds differ between sound.blood and foley.py')
 
 
-def smoothing():
-    """The library round EZS-Core. Nothing of this computer's folders stays in it."""
-    to, home = pathlib.Path(os.environ['LOCALAPPDATA']) / 'bloodblender-target', str(pathlib.Path.home())
-    flags = ' '.join(f'--remap-path-prefix={a}={b}' for a, b in ((home, '~'), (str(HOME), 'bloodblender')))
-    run('cargo', 'build', '--release', '--locked', '--quiet', cwd=HOME / 'smooth', env={**os.environ, 'CARGO_TARGET_DIR': str(to), 'RUSTFLAGS': flags})
-    return to / 'release' / 'smooth.dll'
-
-
 def build(v):
     same_looks()
     same_sounds()
@@ -159,7 +152,7 @@ def build(v):
     OUT.mkdir(parents=True)
     exe, plain = OUT / 'BloodBlender.exe', OUT / 'plain.exe'
     run('blood', 'build', 'bloodblender.main', '--release', '-o', plain)
-    print(run(sys.executable, HOME / 'viewer' / 'icon' / 'stamp.py', plain, smoothing()))
+    print(run(sys.executable, HOME / 'viewer' / 'icon' / 'stamp.py', plain))
     run(plain, '--windowed', exe)
     for _ in range(50):  # A virus scanner may hold it for a moment.
         try: plain.unlink(); break
@@ -184,12 +177,48 @@ def build(v):
     print(f'{v}: {len(new) / 1e6:.1f} MB, {sha(new)}')
 
 
+def toolbox():
+    """The file of tools for this version of Blood, and the checksum that the program asks for."""
+    v = one('viewer/update.blood', r'TOOLS: str = "([\d.]+)"')
+    return v, HOME / 'preview' / f'tools-{v}.bin', one('viewer/toolbox.blood', r'TOOLS_SHA: str = "(\w*)"')
+
+
+def pack_tools():
+    v, to, _ = toolbox()
+    if f'{v}' not in run('blood', '--version'): sys.exit(f'this is not Blood {v}')
+    blood, files = pathlib.Path(shutil.which('blood')).resolve().parents[1], {}
+    for name in ('blood', 'clang', 'wasm-ld'): files[f'bin/{name}.exe'] = pathlib.Path(shutil.which(name)).resolve()
+    for p in (blood / 'share' / 'blood').rglob('*'):
+        if p.is_file() and p.relative_to(blood / 'share' / 'blood').parts[0].startswith('std-store'): files[p.relative_to(blood).as_posix()] = p
+    for name in ('LICENSE', 'THIRD-PARTY-NOTICES.md', 'UNICODE-LICENSE.txt'): files[f'blood-{name}'] = blood / name
+    files['llvm-LICENSE.txt'] = HOME / 'vendor' / 'LLVM-LICENSE.txt'
+    all_ = b''.join(len(n.encode()).to_bytes(4, 'little') + n.encode() + len(d).to_bytes(4, 'little') + d for n, d in ((n, p.read_bytes()) for n, p in sorted(files.items())))
+    C = zstd.CompressionParameter
+    to.parent.mkdir(exist_ok=True)
+    to.write_bytes(zstd.compress(all_, options={C.compression_level: 17, C.window_log: 27, C.nb_workers: 8, C.content_size_flag: 1}))
+    p = HOME / 'viewer' / 'toolbox.blood'
+    p.write_text(re.sub(r'TOOLS_SHA: str = "\w*"', f'TOOLS_SHA: str = "{sha(to.read_bytes())}"', p.read_text(encoding='utf-8')), encoding='utf-8', newline='\n')
+    print(f'{len(files)} files, {len(all_) / 1e6:.0f} MB, packed {to.stat().st_size / 1e6:.0f} MB')
+
+
+def ship_tools():
+    """Puts the tools on GitHub, if this version's are not there, and makes sure that they are the ones the program wants."""
+    v, file, want = toolbox()
+    if not file.exists() or sha(file.read_bytes()) != want: sys.exit('the tools are not those the program asks for: run --tools, commit, and start again')
+    if f'tools-{v}' not in [r['tagName'] for r in json.loads(run('gh', 'release', 'list', '-R', REPO, '--limit', '100', '--json', 'tagName'))]:
+        print(run('gh', 'release', 'create', f'tools-{v}', file, '-R', REPO, '--prerelease', '--latest=false', '--title', f'Build tools, Blood {v}',
+                  '--notes', 'Blood and the parts of LLVM that it builds with. BloodBlender fetches this by itself, once. Blood is under the MIT licence, and LLVM under Apache 2.0 with LLVM exceptions; both texts are in the file.'))
+    up = {a['name']: a['digest'] for a in json.loads(run('gh', 'release', 'view', f'tools-{v}', '-R', REPO, '--json', 'assets'))['assets']}
+    if up.get(file.name) != 'sha256:' + want: sys.exit('the tools on GitHub are not those the program asks for')
+
+
 def publish(v, notes):
     if run('git', 'status', '--porcelain'): sys.exit('there are changes that are not committed')
     run('git', 'fetch', '-q', 'origin')
     if run('git', 'rev-parse', 'HEAD') != run('git', 'rev-parse', 'origin/main'): sys.exit('this commit is not on GitHub')
     if (KEPT / v).exists(): sys.exit(f'{v} was published before')
     if not upstream(named('--take'), named('--keep')): sys.exit('decide on the newer releases above first')
+    ship_tools()
     build(v)
     patches = list((OUT / 'patches').iterdir())
     if patches:
@@ -208,9 +237,10 @@ def publish(v, notes):
     up = {a['name']: a['digest'] for a in json.loads(run('gh', 'release', 'view', f'v{v}', '-R', REPO, '--json', 'assets'))['assets']}
     if up.get('BloodBlender.exe') != 'sha256:' + sha((OUT / 'BloodBlender.exe').read_bytes()): sys.exit('what is on GitHub is not what was built; older releases stay')
     for r in json.loads(run('gh', 'release', 'list', '-R', REPO, '--limit', '100', '--json', 'tagName')):
-        if r['tagName'] != f'v{v}': run('gh', 'release', 'delete', r['tagName'], '-R', REPO, '--yes', '--cleanup-tag'); print('removed', r['tagName'])
+        if r['tagName'] != f'v{v}' and not r['tagName'].startswith('tools-'): run('gh', 'release', 'delete', r['tagName'], '-R', REPO, '--yes', '--cleanup-tag'); print('removed', r['tagName'])
 
 
 if '--upstream' in sys.argv: sys.exit(0 if upstream(named('--take'), named('--keep')) else 1)
+elif '--tools' in sys.argv: pack_tools()
 elif '--publish' in sys.argv: publish(version(), pathlib.Path(sys.argv[sys.argv.index('--publish') + 1]).resolve(strict=True))
 else: build(version())

@@ -67,7 +67,7 @@ def settings_of(x):
     """Each setting a part has: its kind, its range or choices, and its value."""
     out = {}
     for p in x.bl_rna.properties:
-        if p.identifier in HIDDEN or p.is_readonly or p.is_hidden or p.type in {"COLLECTION"}:
+        if p.identifier.startswith("bl_") or p.identifier in HIDDEN or p.is_readonly or p.is_hidden or p.type in {"COLLECTION"}:
             continue
         row = {"kind": p.type.lower(), "value": plain(getattr(x, p.identifier, None))}
         if p.type in {"FLOAT", "INT"}:
@@ -105,7 +105,8 @@ def inputs_of(n):
 
 
 def node_classes(prefix):
-    return sorted(c.bl_rna.identifier for c in bpy.types.Node.__subclasses__() for c in [c, *c.__subclasses__()] if c.bl_rna.identifier.startswith(prefix))
+    # By their names: Blender makes the classes only when they are asked for.
+    return sorted(n for n in dir(bpy.types) if n.startswith(prefix) and issubclass(getattr(bpy.types, n), bpy.types.Node) and n not in {"GeometryNode", "ShaderNode", "FunctionNode", "CompositorNode"})
 
 
 def find_parts(kind, name=""):

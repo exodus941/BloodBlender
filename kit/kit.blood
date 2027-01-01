@@ -157,6 +157,8 @@ pub fn moving(path: str, keys: Vec<(f32, f32)>) -> Set {
 
 /// Puts a thing on other keys.
 pub fn Scene.keys(mut s: Scene, name: str, keys: Vec<Key>, ease: str) { for i in 0..s.things.len() { if s.things[i].name == name { s.things[i].keys = keys.clone(); s.things[i].ease = ease.clone() } } }
+/// Puts a thing under another, from where its places count then. An empty name takes it out again.
+pub fn Scene.under(mut s: Scene, name: str, parent: str) { for i in 0..s.things.len() { if s.things[i].name == name { s.things[i].parent = parent.clone() } } }
 /// Gives a thing another material.
 pub fn Scene.wears(mut s: Scene, name: str, stuff: str) { for i in 0..s.things.len() { if s.things[i].name == name { s.things[i].stuff = stuff.clone() } } }
 /// Takes a thing, a swarm, a fire or a lamp out.
@@ -207,7 +209,7 @@ pub fn limits() -> str {
 - Keys and camera shots go up in frames, never two on one. No number is beyond a million, and none comes from dividing by nothing.
 - A material, parent or fire names what is in the same scene. Nothing is its own parent.
 - bevel is for cubes, 0 to 1. Corners and faces are for shape mesh, 3 corners or more to a face. A swarm cannot be of meshes.
-- Each step of a swarm has as many places as the first, and there are no more steps than frames. With glowing, every step has a size (0 or more) and a heat (0 to 1) for each.
+- Each step of a swarm has as many places as the first. With glowing, every step has a size (0 or more) and a heat (0 to 1) for each.
 - A fire: one for each thing; height 1 to 12, wild 0 to 2, smoke 0 to 4, burst 1 to 9, detail 5 to 30. It starts on frame 1, from a closed shape, and does not follow one that moves. Each takes some seconds to work out, once.
 - The code: no index past the end of a list, no number that outgrows its kind (use wrapping_mul for random numbers, or kit.chance), one gigabyte of memory, and two minutes with the fires."
 }
@@ -293,7 +295,6 @@ pub fn Scene.faults(s: Scene) -> Vec<str> {
         if !SHAPES.to_vec().contains(w.shape) || w.shape == "mesh" { out.push("Swarm \"${w.name}\": there is no shape ${w.shape} for it.") }
         if w.stuff != "" && !stuffs.contains(w.stuff) { out.push("Swarm \"${w.name}\" wears \"${w.stuff}\", which is not in stuff.") }
         if one == 0 || w.paths.len() == 0 || w.paths.len() % one != 0 { out.push("Swarm \"${w.name}\": each step needs as many places as the first.") }
-        else if w.paths.len() / one > s.frames.to_u64() { out.push("Swarm \"${w.name}\" has ${w.paths.len() / one} steps for ${s.frames} frames.") }
         if w.sizes.len() + w.heats.len() > 0 && (w.sizes.len() * 3 != w.paths.len() || w.heats.len() * 3 != w.paths.len()) { out.push("Swarm \"${w.name}\": embers need a size and a heat for each place. Use glowing for every step, not step.") }
         for x in w.sizes { if !(x >= 0.0 && x < 1000.0) { out.push("Swarm \"${w.name}\" has a size below 0, or one that is no number."); break } }
         for x in w.heats { if !(x >= 0.0 && x <= 1.0) { out.push("Swarm \"${w.name}\" has a heat that is not from 0 to 1."); break } }

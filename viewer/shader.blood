@@ -464,8 +464,9 @@ fn was_at(thing: u32, p: vec3f) -> vec3f { let k = thing * 3u; let q = vec4f(p, 
 fn followed(h: Hit, o: vec3f, d: vec3f) -> Seen {
     var e: Seen; e.was = o + d * 100000.0; e.far = 1e9; if (h.t < 0.0) { return e; }
     let p = o + d * h.t; e.was = was_at(h.thing, p); e.n = h.n; e.far = h.t; e.sharp = sharpness(h, -d); e.id = f32(h.thing) + 1.0;
-    // Only glass that stands still: one that turns moves its image twice as far.
-    if (h.metal < 0.5 || h.rough > 0.15 || abs(dot(h.n, h.face)) < 0.9999 || distance(e.was, p) > 0.00001 * h.t) { return e; }
+    // Only glass that stands still: one that turns moves its image twice as far. And only sharp glass: in satin the outlines
+    // of what is mirrored would show as cracks, where the eye sees none.
+    if (h.metal < 0.5 || h.rough > 0.06 || abs(dot(h.n, h.face)) < 0.9999 || distance(e.was, p) > 0.00001 * h.t) { return e; }
     let l = reflect(d, h.n); let m = look(h.at + h.face * h.gap, l);
     let there_ = select(100000.0, m.t, m.t >= 0.0); var w = h.at + l * there_; var who = 0u;
     if (m.t >= 0.0) { w = was_at(m.thing, w); who = m.thing + 1u; e.n = reflect(m.n, h.n); e.sharp = sharpness(m, -l); }

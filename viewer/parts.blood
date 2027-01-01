@@ -1,0 +1,122 @@
+/// Everything of Blender's that a recipe can name: what kinds there are, and each one's settings with their ranges and
+/// choices. `tools/list_parts.py` reads them out of Blender, one kind a line: what it is, its kind, its name for people, and
+/// JSON. So an AI knows all of it with no Blender open, and is told of a mistake before Blender sees it.
+namespace bloodblender
+
+pub const PART_KINDS: [str; 6] = ["object", "modifier", "constraint", "shader_node", "geometry_node", "compositor_node"]
+
+/// The list, which this program carries among the kit's files.
+pub fn part_lines() -> Vec<str> needs { Around, std.sys.Host } {
+    for (name, bytes) in studio_files() {
+        if name != "blender.txt" { continue }
+        let out: Vec<str> = []
+        for line in (std.text.from_utf8_slice(bytes) catch { _ => "" }).lines() { out.push(line.clone()) }
+        return out
+    }
+    []
+}
+
+priv fn line_of(lines: Vec<str>, what: str, kind: str) -> Option<str> {
+    let start = "$what\t$kind\t"
+    for l in lines { if l.starts_with(start) { return .Some(l.split("\t")[3].clone()) } }
+    .None
+}
+
+/// What an AI gets to read: all kinds of a sort, or all about one.
+pub fn parts_told(lines: Vec<str>, what: str, kind: str) -> (str, bool) {
+    if !PART_KINDS.to_vec().contains(what) { return ("There is no sort \"$what\". There are ${std.text.join(PART_KINDS.to_vec(), ", ")}.", true) }
+    if kind != "" {
+        if line_of(lines, what, kind) is .Some(all_) { return (all_.clone(), false) }
+        return ("There is no $what $kind.${near(lines, what, kind)}", true)
+    }
+    let names: Vec<str> = []
+    for l in lines { let p = l.split("\t"); if p[0] == what { names.push(if p[2] == "" { p[1].clone() } else { "${p[1]} (${p[2]})" }) } }
+    (std.text.join(names, "\n"), false)
+}
+
+/// Kinds with a part of the word in them, for one who nearly had it.
+priv fn near(lines: Vec<str>, what: str, kind: str) -> str {
+    let small = kind.replace("_", "").lower()
+    let found: Vec<str> = []
+    for l in lines {
+        let p = l.split("\t")
+        if p[0] != what || found.len() > 5 { continue }
+        let one = p[1].replace("_", "").lower()
+        if one.contains(small) || small.contains(one) || p[2].replace(" ", "").lower().contains(small) { found.push(p[1].clone()) }
+    }
+    if found.len() == 0 { " blender_parts lists them." } else { " Did you mean ${std.text.join(found, ", ")}?" }
+}
+
+priv fn setting_faults(all_: std.json.Value, sets: Vec<kit.Set>, who: str, kind: str, mut out: Vec<str>) {
+    let settings = all_.get("settings") catch { _ => return }
+    for s in sets {
+        if s.path.starts_with("inputs.") { continue }
+        let row = settings.get(s.path) catch { _ => {
+            // A path into something deeper, or to a place in the world, is Blender's to judge.
+            if !s.path.contains(".") && s.path != "location" && s.path != "rotation_euler" && s.path != "scale" && !s.path.starts_with("show_") && s.path != "hide_render" && s.path != "influence" { out.push("$who: $kind has no setting ${s.path}. blender_parts says which it has.") }
+            continue
+        } }
+        let values: Vec<str> = if s.to == "" { [] } else { [s.to.clone()] }
+        for k in s.keys { values.push(k.to.clone()) }
+        for v in values {
+            let x = std.json.decode<std.json.Value>(v) catch { _ => continue }
+            if row.get_view("one_of") is .Some(names) {
+                let word = x.as_str() ?? ""
+                let (found, list): (bool, Vec<str>) = (false, [])
+                for i in 0..names.len() { let n = (names.at(i) catch { _ => break }).as_str() ?? ""; if n == word { found = true }; list.push(n) }
+                if x.is_str() && !found && list.len() > 0 { out.push("$who: ${s.path} is one of ${std.text.join(list, ", ")}, not $word.") }
+            }
+            if row.get_view("range") is .Some(ends) {
+                let .Some(n) = x.as_f64() else { continue }
+                let (lo, hi) = ((ends.at(0) catch { _ => continue }).as_f64(), (ends.at(1) catch { _ => continue }).as_f64())
+                if lo is .Some(a) { if n < a { out.push("$who: ${s.path} is $a or more, not $n.") } }
+                if hi is .Some(a) { if n > a { out.push("$who: ${s.path} is at most $a, not $n.") } }
+            }
+        }
+    }
+}
+
+/// What Blender would not take of the parts and nodes that an AI named itself. What a hand did in Blender is never judged.
+pub fn part_faults(lines: Vec<str>, s: kit.Scene) -> Vec<str> {
+    let out: Vec<str> = []
+    if lines.len() == 0 { return move out }
+    for p in s.parts {
+        if p.what != "object" && p.what != "modifier" && p.what != "constraint" { continue }
+        let who = "Part \"${if p.name != "" { p.name } else { p.on }}\""
+        let .Some(all_) = line_of(lines, p.what, p.kind) else { out.push("$who: there is no ${p.what} ${p.kind}.${near(lines, p.what, p.kind)}"); continue }
+        // A node group shows its own sliders there.
+        if p.kind == "NODES" { continue }
+        setting_faults(std.json.decode<std.json.Value>(all_) catch { _ => continue }, p.set, who, p.kind, mut out)
+    }
+    for g in s.graphs {
+        let what = if g.on.starts_with("group:") { "geometry_node" } else if g.on == "compositor" { "compositor_node" } else { "shader_node" }
+        for n in g.nodes {
+            let who = "Node \"${n.name}\" of ${g.on}"
+            let .Some(all_) = line_of(lines, what, n.kind) else { out.push("$who: there is no $what ${n.kind}.${near(lines, what, n.kind)}"); continue }
+            setting_faults(std.json.decode<std.json.Value>(all_) catch { _ => continue }, n.set, who, n.kind, mut out)
+        }
+    }
+    if out.len() > 20 { out.truncate(20) }
+    out
+}
+
+/// Which parts wait for Blender, as the window does not draw them by itself.
+pub fn waits_for_blender(s: kit.Scene) -> str {
+    let n = s.parts.len() + s.graphs.len() + s.curves.len()
+    if n == 0 { "" } else { " $n parts, node trees and curves of Blender's own show once Blender is linked." }
+}
+
+test "a part is checked against Blender's own list" {
+    let lines: Vec<str> = ["modifier\tWAVE\tWave\t{\"settings\":{\"height\":{\"is\":\"float\"},\"narrowness\":{\"is\":\"float\",\"range\":[0.0,10.0]},\"falloff\":{\"is\":\"enum\",\"one_of\":[\"SMOOTH\",\"SHARP\"]}}}", "shader_node\tShaderNodeTexNoise\tNoise Texture\t{\"settings\":{},\"inputs\":{}}"]
+    let s = kit.Scene {}
+    s.part(kit.Part { what: "modifier", kind: "WAVE", on: "Sheet", name: "W", set: [kit.number("height", 2.0), kit.number("narrowness", 3.0), kit.word("falloff", "SHARP")] })
+    s.graph(kit.Graph { on: "material:M", nodes: [kit.Node { name: "N", kind: "ShaderNodeTexNoise" }] })
+    assert part_faults(lines, s).len() == 0
+    s.parts[0].set = [kit.number("hight", 2.0), kit.number("narrowness", 30.0), kit.word("falloff", "ROUND")]
+    s.graphs[0].nodes[0].kind = "ShaderNodeNoise"
+    let f = part_faults(lines, s)
+    assert f.len() == 4 && f[0].contains("hight") && f[1].contains("at most 10") && f[2].contains("SMOOTH, SHARP")
+    let (one, bad) = parts_told(lines, "modifier", "wav")
+    assert bad && one.contains("WAVE")
+    assert parts_told(lines, "modifier", "").0 == "WAVE (Wave)"
+}

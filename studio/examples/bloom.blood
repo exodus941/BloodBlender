@@ -1,4 +1,4 @@
-/// A flower that blooms out of metal seeds on a black mirror, between four fire bowls that throw embers.
+/// A flower that blooms out of metal seeds on a dark satin floor, between four fire bowls that throw embers.
 namespace recipe
 
 priv const BOWLS: [(f32, f32); 4] = [(-3.3, 1.5), (-1.5, 3.4), (1.7, 3.3), (3.4, 1.3)]
@@ -67,10 +67,10 @@ pub fn make() -> kit.Scene {
     let s = kit.Scene { name: "Bloom", frames: 150, sky: kit.v(0.012, 0.009, 0.01) }
     s.stuff.push(kit.Stuff { name: "Chrome", color: kit.v(0.4, 0.39, 0.4), metal: 1.0, rough: 0.07 })
     s.stuff.push(kit.Stuff { name: "Blood", color: kit.v(0.62, 0.006, 0.018), metal: 1.0, rough: 0.24 })
-    s.stuff.push(kit.Stuff { name: "Mirror", color: kit.v(0.6, 0.62, 0.66), metal: 1.0, rough: 0.03 })
+    s.stuff.push(kit.Stuff { name: "Satin floor", color: kit.v(0.2, 0.195, 0.2), metal: 1.0, rough: 0.19 })
     s.stuff.push(kit.Stuff { name: "Iron", color: kit.v(0.09, 0.085, 0.08), metal: 1.0, rough: 0.42 })
     s.stuff.push(kit.Stuff { name: "Coal", color: kit.v(0.02, 0.018, 0.016), rough: 0.95 })
-    s.things.push(kit.Thing { name: "Floor", shape: "plane", stuff: "Mirror", keys: [kit.Key { size: kit.v(40.0, 40.0, 1.0) }] })
+    s.things.push(kit.Thing { name: "Floor", shape: "plane", stuff: "Satin floor", keys: [kit.Key { size: kit.v(40.0, 40.0, 1.0) }] })
     // Two panels of light out of the picture, for the chrome to mirror.
     s.stuff.push(kit.Stuff { name: "Softbox", color: kit.v(1.0, 0.95, 0.92), glow: 0.75 })
     s.things.push(kit.Thing { name: "Softbox above", shape: "plane", stuff: "Softbox", keys: [kit.Key { at: kit.v(0.0, 0.5, 9.0), turn: kit.v(180.0, 0.0, 0.0), size: kit.v(8.0, 6.5, 1.0) }] })
@@ -109,7 +109,7 @@ pub fn make() -> kit.Scene {
     }
     s.swarms.push(embers())
     s.lamps.push(kit.Lamp { name: "Key", at: kit.v(-4.0, -4.0, 5.0), aim: kit.v(0.0, 0.0, 0.6), power: 300.0, wide: 2.0, color: kit.v(1.0, 0.93, 0.88) })
-    s.lamps.push(kit.Lamp { name: "Rim", at: kit.v(2.2, 8.5, 6.0), aim: kit.v(0.0, 0.0, 0.6), power: 900.0, wide: 1.5, color: kit.v(1.0, 0.86, 0.82) })
+    s.lamps.push(kit.Lamp { name: "Rim", at: kit.v(0.4, 5.6, 8.4), aim: kit.v(0.0, 0.0, 0.6), power: 1300.0, wide: 1.5, color: kit.v(1.0, 0.86, 0.82) })
     s.lamps.push(kit.Lamp { name: "Low", at: kit.v(-3.2, -3.6, 0.25), aim: kit.v(0.0, 0.0, 0.5), power: 170.0, wide: 1.2, color: kit.v(1.0, 0.45, 0.3) })
     s.camera.push(kit.Shot { frame: 1.0, at: kit.v(1.0, -5.2, 1.6), aim: kit.v(0.0, 0.0, 0.5), lens: 38.0 })
     s.camera.push(kit.Shot { frame: 150.0, at: kit.v(-3.0, -8.0, 3.2), aim: kit.v(0.0, 0.4, 0.55), lens: 42.0 })

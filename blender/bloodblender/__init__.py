@@ -1481,6 +1481,7 @@ def tick():
         # An AI's work goes on without a preview too.
         if desk:
             desk.step()
+        mist.step()
         if not busy():
             simulated()
             skied()

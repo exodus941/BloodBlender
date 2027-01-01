@@ -1,0 +1,35 @@
+/// Blood itself and the two programs of LLVM that it needs to build a recipe. They are large, so they are fetched once, when an
+/// AI first links, and only if Blood is not on this computer. The file has to be the very one this program was made with.
+namespace bloodblender
+
+/// What that file has to be. `python tools/release.py --tools` makes it and writes this.
+pub const TOOLS_SHA: str = "073c8831edf528199305aa80b26b44e12a8e94f175ef234f79b1a81abf23af5c"
+
+/// Where to put in words what went wrong; empty once all is there.
+pub fn tools_said() -> str needs { std.sys.Host } { "${state_folder()}\\tools.txt" }
+
+priv fn tools_url() -> str needs { std.sys.Host } { std.sys.Env.var("BLOODBLENDER_TOOLS_URL") ?? "https://github.com/exodus941/BloodBlender/releases/download/tools-$TOOLS/tools-$TOOLS.bin" }
+
+/// `BloodBlender --tools`: fetches, looks whether it is the right file, unpacks it, and only then says that it is whole.
+pub fn get_tools() -> u8 needs { Web, std.sys.Host } {
+    let folder = tools_folder()
+    if here("$folder\\whole.txt") { return 0u8 }
+    let _ = try { std.sys.Fs.make_dir_all(state_folder())? }
+    let done = try {
+        let packed = fetch(tools_url(), 400000000)?
+        if sha(packed) != TOOLS_SHA { fail Trouble.Broken("What came is not what was made") }
+        let all_ = std.compress.zstd.decompress(packed, 900000000) catch { _ => fail Trouble.Broken("It could not be unpacked") }
+        for (name, bytes) in unpacked(all_) {
+            // Names are ours, yet none may lead out of the folder.
+            if name.contains("..") || name.contains(":") || name.starts_with("/") || name.starts_with("\\") { fail Trouble.Broken("It has a name that leads elsewhere") }
+            let path = "$folder\\${name.replace("/", "\\")}"
+            let wrote = try { std.sys.Fs.make_dir_all(folder_of(path))?; std.sys.Fs.write(path, bytes)? }
+            if wrote is .Err(_) { fail Trouble.Broken("There may be no room for it: it takes 400 MB") }
+        }
+        let marked = try { std.sys.Fs.write("$folder\\whole.txt", std.bytes.of_str(TOOLS_SHA))? }
+        if marked is .Err(_) { fail Trouble.Broken("It could not be written down") }
+    }
+    let words = match done { .Ok(_) => "", .Err(t) => t.words() }
+    let _ = try { std.sys.Fs.write(tools_said(), std.bytes.of_str(words))? }
+    if words == "" { 0u8 } else { 1u8 }
+}
