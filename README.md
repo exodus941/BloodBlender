@@ -72,6 +72,7 @@ crane shot, a film look and sound. Every part of it is an ordinary Blender thing
 | Drag, right drag, wheel | Turns, slides and zooms, for Blender's view or camera too |
 | Blender / Both / BloodBlender | Sets who leads. The other one follows |
 | Settings, View | Looks through Blender's 3D view, any camera, or a view of your own |
+| Settings, View, EZS Smooth Motion | Doubles the frames of what moves, a few hundredths of a second late |
 | Settings, Look | Gives it a film look: glow, grain, print colours. One tick puts the same look on Blender's own render |
 | Settings, Frame | Sets the picture's size and shape, in Blender too. Blender's view marks the frame in red |
 | Settings, Sky | Gives the scene a night: a moon, stars and clouds all round, and a lamp for the moonlight |
@@ -127,7 +128,7 @@ what changed, checks it against GitHub's checksum, and renews itself and the add
 
 ## Build
 
-LLVM, Python 3.14 and Blood 0.0.30 on PATH, then `python tools\release.py`. The program and the add-on land in
+LLVM, Rust, Python 3.14 and Blood 0.0.30 on PATH, then `python tools\release.py`. The program and the add-on land in
 `preview\release`.
 
 ## Credits
@@ -139,6 +140,9 @@ LLVM, Python 3.14 and Blood 0.0.30 on PATH, then `python tools\release.py`. The 
   instruments of the Sound tab, and the solvers and measured numbers of the Simulate tab.
 - [bgpu](https://github.com/Joseluk/bgpu) by **José García** (MIT): the way to the graphics card.
 - [Blood](https://github.com/anomalyco/blood) by **Anomaly** (MIT): the language, its interface kit and its compiler.
+- [EZS-Core](https://github.com/mhassan999/EZS-Core) by **mhassan999**, used with the author's permission: EZS Smooth
+  Motion, which doubles the frames of what moves. Its motion model is from
+  [Practical-RIFE](https://github.com/hzwer/Practical-RIFE) by **hzwer** (MIT).
 - FSR 3.1 by **AMD** (MIT), Tabler icons by **Paweł Kuna** (MIT), Five-Pixel-Font by **Christopher Stones** (public domain).
 
 ## Licence

@@ -169,17 +169,19 @@ priv fn fetch_text(url: str) -> str needs { Web } fails { Trouble } {
 
 /// The add-on's files as `viewer/icon/stamp.py` put them into this program, `__init__.py` last. Empty in a build
 /// that was not stamped.
-pub fn carried() -> Vec<(str, Vec<u8>)> needs { Around } {
-    let out: Vec<(str, Vec<u8>)> = []
+pub fn carried() -> Vec<(str, Vec<u8>)> needs { Around } { unpacked(carried_as(100)) }
+
+/// What this program carries under a number; empty if that is nothing.
+pub fn carried_as(number: u64) -> Vec<u8> needs { Around } {
     // `RT_RCDATA`
-    let found = Around.find(0, 100, 10)
-    if found == 0 { return out }
+    let found = Around.find(0, number, 10)
+    if found == 0 { return [] }
     let long = Around.size(0, found).to_u64()
     let from = Around.lock(Around.load(0, found))
-    if from == 0 { return out }
+    if from == 0 { return [] }
     let all: Vec<u8> = Vec.filled(long, 0u8)
     Around.copy(mut all, from, long)
-    unpacked(all)
+    all
 }
 
 /// A name and a content, each behind its length in four bytes, again and again.

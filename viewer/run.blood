@@ -410,13 +410,14 @@ priv fn still_step(mut r: Still, stage: Stage, d: bgpu.Device, mut t: Tracer) ->
 
 // ── The loop ────────────────────────────────────────────────────────────────
 
-priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut pipe: Pipe, mut look: Look, d: bgpu.Device, mut t: Tracer, mut sh: ui.Window) -> u8
-    needs { Around, Card, OwnFile, Programs, ui.WindowHost, std.sys.Host } fails { bgpu.Error } {
+priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut pipe: Pipe, mut look: Look, d: bgpu.Device, mut t: Tracer, mut sh: ui.Window, mut smooth: Smooth) -> u8
+    needs { Around, Card, Engine, Library, OwnFile, Programs, ui.WindowHost, std.Unsafe, std.sys.Host } fails { bgpu.Error } {
     let w = ui.Scene.open<Msg>(1024, look.wide, look.high)
     let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
     let text = ui.OutlineText { advance: 7.0 }
     let slot = ui.ExternalSlot { raw: SLOT }
     let arriving = std.bytes.Bytes.with_capacity(0)
+    let rates: str = ""
     let (keep, clean, filming, posing) = if rehearsal is .Some(r) { (r.keep.clone(), r.keep.ends_with("clean"), r.film, r.still) } else { ("", false, false, false) }
     let reel = new_reel()
     let still = Still {}
@@ -813,7 +814,7 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
             let new_finish = Finish { exposure: look.knobs.exposure, tone: look.knobs.tone, stock: look.knobs.stock, film: look.knobs.film }
             let resized = new_out_wide != out_wide || new_out_high != out_high || new_wide != wide
             let stale = heard || handled || moved || resized || shot != look.shot || new_finish != finish || !t.lit_by(light)
-            if stage.scene.objects.len() > 0 && (stale || (t.gathered < ENOUGH && !playing) || stage.wanted != given) {
+            if stage.scene.objects.len() > 0 && (stale || (t.gathered < ENOUGH && !playing && !smooth.busy(std.perf.now_ns())) || stage.wanted != given) {
                 out_wide = new_out_wide
                 out_high = new_out_high
                 wide = new_wide
@@ -857,12 +858,18 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
                     b.push_bytes(pixels)
                     let _ = line.tell(PICTURE, b.view_of())
                 }
-                if frames % 10 == 0 { look.pace = "$out_wide × $out_high, ${std.f32.round(ms).to_u64()} ms" }
+                if frames % 10 == 0 { look.pace = "$out_wide × $out_high, ${std.f32.round(ms).to_u64()} ms${rates}" }
                 if keep != "" && frames > 10 { let _ = try { std.sys.Fs.write("$keep/${1000 + frames}_${look.knobs.frame.to_u64()}_${out_wide}x$out_high.raw", pixels.clone())? } catch { _ => return 8u8 } }
                 let from = std.perf.now_ns()
-                if !sh.upload_external(slot, pixels.view_of(), out_wide, out_high, ui.PixelOrder.Bgra8) { return 6u8 }
+                // What moves may wait for the picture made before it. What only gets clearer shows at once.
+                let show = if stale && smooth.want(look.knobs.smooth) { smooth.give(move pixels, out_wide, out_high, from) } else { smooth.rest(); Option<Vec<u8>>.Some(move pixels) }
+                if show is .Some(p) { if !sh.upload_external(slot, p.view_of(), out_wide, out_high, ui.PixelOrder.Bgra8) { return 6u8 } }
                 upload_ns += std.perf.now_ns() - from
             }
+            let told = smooth.count(std.perf.now_ns())
+            if told != rates { look.pace = if rates == "" { "${look.pace}$told" } else { look.pace.replace(rates, told) }; rates = told }
+            if !look.knobs.smooth { let _ = smooth.want(false) } else if smooth.trouble != "" { look.rough = smooth.trouble.clone(); look.knobs.smooth = false }
+            if smooth.next(std.perf.now_ns()) is .Some((p, w_, h_)) { if !sh.upload_external(slot, p.view_of(), w_, h_, ui.PixelOrder.Bgra8) { return 6u8 } }
         }
         last = now
 
@@ -877,7 +884,7 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
         frames += 1
         if rehearsal is .Some(r) {
             if frames >= r.frames {
-                std.sys.Stdio.eprintln("stage ${look.wide} x ${look.high} pt, ${look.pace}, drawn at $wide wide, $quick at a time, rung $rung, $whole whole and $filled_in between in ${(std.perf.now_ns() - started) / 1000000} ms")
+                std.sys.Stdio.eprintln("smooth ${smooth.trouble} ${smooth.made} made in ${smooth.ms} ms, ${smooth.held_back} not. stage ${look.wide} x ${look.high} pt, ${look.pace}, drawn at $wide wide, $quick at a time, rung $rung, $whole whole and $filled_in between in ${(std.perf.now_ns() - started) / 1000000} ms")
                 let n = most_u64(whole + filled_in, 1) * 1000
                 std.sys.Stdio.eprintln("microseconds a picture: pose ${posing_ns / n}, shapes ${t.spent[0] / n}, place ${t.spent[1] / n}, hand over ${t.spent[2] / n}, card and back ${t.spent[3] / n}, upload ${upload_ns / n}, window ${window_ns / n}")
                 if r.scene == "live" {
@@ -893,7 +900,7 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
 }
 
 /// Opens the window, or draws it unseen for a rehearsal.
-pub fn window(rehearsal: Option<Rehearsal>, start_hidden: bool) -> u8 needs { Around, Card, OwnFile, Programs, ui.WindowHost, std.Unsafe, std.sys.Host } {
+pub fn window(rehearsal: Option<Rehearsal>, start_hidden: bool, move smooth: Smooth) -> u8 needs { Around, Card, Engine, Library, OwnFile, Programs, ui.WindowHost, std.Unsafe, std.sys.Host } {
     let stage = Stage {}
     let look = Look {}
     let (w, h) = if rehearsal is .Some(r) { (r.wide, r.high) } else { (1100.0f32, 760.0f32) }
@@ -938,8 +945,9 @@ pub fn window(rehearsal: Option<Rehearsal>, start_hidden: bool) -> u8 needs { Ar
     let pipe = Pipe.idle()
     let sh = ui.Window.open(w, h, title, .Dark, mode)
     let code = if !sh.is_open() { 2u8 } else {
-        run(rehearsal, mut stage, mut line, mut pipe, mut look, device, mut t, mut sh) catch { bgpu.Error { message, .. } => { std.sys.Stdio.eprintln("The card gave up: $message"); 1u8 } }
+        run(rehearsal, mut stage, mut line, mut pipe, mut look, device, mut t, mut sh, mut smooth) catch { bgpu.Error { message, .. } => { std.sys.Stdio.eprintln("The card gave up: $message"); 1u8 } }
     }
+    smooth.close()
     sh.close()
     line.close()
     pipe.close()

@@ -1,0 +1,21 @@
+[package]
+name = "bloodblender-smooth"
+version = "0.1.0"
+edition = "2021"
+description = "EZS-Core for BloodBlender: takes pictures, and makes the one between each two on a thread of its own."
+publish = false
+
+[lib]
+name = "smooth"
+crate-type = ["cdylib", "rlib"]
+
+# By mhassan999, used with the author's permission.
+[dependencies]
+ezs-core = { git = "https://github.com/mhassan999/EZS-Core", rev = "4b85de0" }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+panic = "unwind"

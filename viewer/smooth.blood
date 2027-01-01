@@ -1,0 +1,186 @@
+/// EZS Smooth Motion: a picture made between each two that are drawn, so that motion has twice the frames. The engine is
+/// EZS-Core by mhassan999, in a library that this program carries and that works on a thread of its own (`smooth/`).
+///
+/// All that is shown comes a little late, and always by the same: as long as the engine takes, and half a beat. So the beat
+/// stays even. Each made picture shows half a beat before the real one it leads to. Where the engine finds that two
+/// pictures do not belong together, or is too slow, the one before stays up instead.
+namespace bloodblender
+
+pub extern service Library {
+    fn open(@ptr path: [u16]) -> u64 = "LoadLibraryW"
+    fn named(library: u64, name: std.ffi.CStr) -> u64 = "GetProcAddress"
+}
+
+/// What the library offers, each called by its address.
+pub extern service Engine {
+    @indirect fn begin(at: u64) -> u64
+    @indirect fn push(at: u64, engine: u64, @ptr pixels: [u8], long: u64, wide: u32, high: u32, fresh: i32) -> i64
+    @indirect fn take(at: u64, engine: u64, number: u64, @ptr mut to: [u8], long: u64, mut ms: f32) -> i32
+    @indirect fn why(at: u64, engine: u64, @ptr mut to: [u8], long: u64) -> u64
+    @indirect fn end(at: u64, engine: u64)
+}
+
+/// Slower than this is no motion but one picture after the other, and faster needs no help.
+priv const SLOWEST: u64 = 150000000
+priv const FASTEST: u64 = 12000000
+
+/// A real picture that waits for its turn, and the one that goes before it, once that is there.
+priv struct Turn { priv real: Vec<u8>, priv made: Vec<u8> = [], priv wide: u64, priv high: u64, priv came: u64, priv number: u64, priv asking: bool = true }
+
+pub struct Smooth {
+    /// Addresses in the library: begin, push, take, why, end. Empty until it is loaded.
+    priv calls: Vec<u64> = []
+    priv engine: u64 = 0
+    /// Why it cannot be used here, if so. It is not tried again.
+    pub trouble: str = ""
+    priv turns: Vec<Turn> = []
+    priv wide: u64 = 0
+    priv high: u64 = 0
+    /// How long the engine takes from a picture to its answer.
+    priv needs_ns: u64 = 0
+    /// The time from one picture to the next, and whether there is one before this.
+    priv gap: u64 = 0
+    priv last: u64 = 0
+    /// For the top bar and for tests: pictures made, and how long the last took.
+    pub made: u64 = 0
+    pub held_back: u64 = 0
+    pub ms: f32 = 0.0
+    /// The rates for the top bar: when counting began, how many came and were made since, and what that was a second.
+    priv since: u64 = 0
+    priv came_in: u64 = 0
+    priv made_then: u64 = 0
+    pub real: u64 = 0
+    pub shown: u64 = 0
+}
+
+/// Counts for a second at a time. The answer is words for the top bar, while something moves.
+pub fn Smooth.count(mut s: Smooth, now: u64) -> str {
+    if now - s.since >= 1000000000 {
+        let long = (now - s.since).to_f32() / 1000000000.0
+        s.real = std.f32.round(s.came_in.to_f32() / long).to_u64()
+        s.shown = std.f32.round((s.came_in + s.made - s.made_then).to_f32() / long).to_u64()
+        s.since = now
+        s.came_in = 0
+        s.made_then = s.made
+    }
+    if s.engine == 0 || s.real < 5 { "" } else { ", ${s.real} → ${s.shown} fps" }
+}
+
+/// Writes the library beside this program's own notes, under a name that its content decides, and loads it.
+priv fn Smooth.load(mut s: Smooth) -> Option<str> needs { Around, Library, std.sys.Host } {
+    let path = std.sys.Env.var("BLOODBLENDER_SMOOTH") ?? ""
+    if path == "" {
+        let inside = carried_as(101)
+        if inside.len() == 0 { return .Some("This build came without EZS Smooth Motion") }
+        path = "${state_folder()}\\smooth-${sha(inside)[0..12]}.dll"
+        if !here(path) {
+            let _ = try { std.sys.Fs.make_dir_all(state_folder())? }
+            if (try { std.sys.Fs.write(path, inside)? }) is .Err(_) { return .Some("EZS Smooth Motion could not be written to disk") }
+        }
+    }
+    let wide = std.utf16.utf8_to_utf16(path)
+    wide.push(0u16)
+    let library = Library.open(wide)
+    if library == 0 { return .Some("EZS Smooth Motion could not be loaded") }
+    for name in [c"smooth_open", c"smooth_push", c"smooth_take", c"smooth_why", c"smooth_close"] {
+        let at = Library.named(library, name)
+        if at == 0 { s.calls = []; return .Some("EZS Smooth Motion is not the version this program knows") }
+        s.calls.push(at)
+    }
+    .None
+}
+
+/// Loads the library, which has to be done before `keep_hooks_out`. Nothing runs yet.
+pub fn Smooth.ready() -> Smooth needs { Around, Library, std.sys.Host } {
+    let s = Smooth {}
+    if s.load() is .Some(why) { s.trouble = why }
+    s
+}
+
+/// Starts or ends it. The answer is whether it runs.
+pub fn Smooth.want(mut s: Smooth, on: bool) -> bool needs { Engine, std.Unsafe } {
+    if on == (s.engine != 0) { return on }
+    if !on { s.close(); return false }
+    if s.trouble != "" { return false }
+    if s.calls.len() == 0 { s.trouble = "EZS Smooth Motion is not loaded"; return false }
+    s.engine = Engine.begin(s.calls[0])
+    if s.engine == 0 { s.trouble = "EZS Smooth Motion could not start" }
+    s.last = 0
+    s.engine != 0
+}
+
+pub fn Smooth.close(mut s: Smooth) needs { Engine, std.Unsafe } {
+    if s.engine != 0 { Engine.end(s.calls[4], s.engine) }
+    s.engine = 0
+    s.turns = []
+}
+
+/// Takes a new picture of something that moves. The answer is the picture to show at once, if this is not one to wait.
+pub fn Smooth.give(mut s: Smooth, move pixels: Vec<u8>, wide: u64, high: u64, now: u64) -> Option<Vec<u8>> needs { Engine, std.Unsafe } {
+    if s.engine == 0 { return .Some(move pixels) }
+    let since = now - s.last
+    s.came_in += 1
+    let fresh = s.last == 0 || since > SLOWEST || wide != s.wide || high != s.high
+    s.last = now
+    s.wide = wide
+    s.high = high
+    if !fresh { s.gap = if s.gap == 0 { since } else { (s.gap * 3 + since) / 4 } } else { s.gap = 0 }
+    let number = Engine.push(s.calls[1], s.engine, pixels, pixels.len(), wide.to_u32(), high.to_u32(), if fresh { 1 } else { 0 })
+    if number < 0 { s.give_up(); return .Some(move pixels) }
+    if fresh || s.gap < FASTEST { s.turns = []; return .Some(move pixels) }
+    s.turns.push(Turn { real: move pixels, wide, high, came: now, number: number.to_u64() })
+    .None
+}
+
+/// Whether something is moving: the next picture is due, or some still wait. The one that stands meanwhile need not get
+/// clearer, which leaves the card to the engine.
+pub fn Smooth.busy(s: Smooth, now: u64) -> bool { s.engine != 0 && s.gap > 0 && (s.turns.len() > 0 || now - s.last < s.gap * 2) }
+
+/// Forgets what waits, as a picture that stands still took its place.
+pub fn Smooth.rest(mut s: Smooth) { s.turns = [] }
+
+priv fn Smooth.give_up(mut s: Smooth) needs { Engine, std.Unsafe } {
+    let said: Vec<u8> = Vec.filled(300, 0u8)
+    let n = Engine.why(s.calls[3], s.engine, mut said, 300)
+    s.trouble = "EZS Smooth Motion stopped: ${std.text.from_utf8_slice(said[0..least_u64(n, 300)]) catch { _ => "" }}"
+    s.close()
+}
+
+/// The picture whose turn it is, with its size, if there is one.
+pub fn Smooth.next(mut s: Smooth, now: u64) -> Option<(Vec<u8>, u64, u64)> needs { Engine, std.Unsafe } {
+    if s.turns.len() == 0 || s.engine == 0 { return .None }
+    for i in 0..s.turns.len() {
+        if !s.turns[i].asking { continue }
+        let long = s.turns[i].real.len()
+        let to: Vec<u8> = Vec.filled(long, 0u8)
+        let answer = Engine.take(s.calls[2], s.engine, s.turns[i].number, mut to, long, mut s.ms)
+        if answer == 0 { break }
+        s.turns[i].asking = false
+        if answer < 0 {
+            let t = s.turns.pop() catch { _ => return .None }
+            s.give_up()
+            return .Some((move t.real, t.wide, t.high))
+        }
+        let took = now - s.turns[i].came
+        s.needs_ns = if s.needs_ns == 0 { took } else { (s.needs_ns * 7 + took) / 8 }
+        if answer == 1 { s.turns[i].made = move to } else { s.held_back += 1 }
+    }
+    // At most a beat and a half: what comes later than that is not worth the wait.
+    let late = least_u64(s.needs_ns + s.gap / 2 + 2000000, s.gap * 3 / 2)
+    let (came, lead) = (s.turns[0].came, s.turns[0].made.len() > 0)
+    if s.turns.len() > 3 || now >= came + late {
+        let rest: Vec<Turn> = []
+        let first: Option<Turn> = .None
+        let all = std.mem.take(mut s.turns)
+        for t in move all { if first is .None { first = .Some(move t) } else { rest.push(move t) } }
+        s.turns = move rest
+        let .Some(t) = move first else { return .None }
+        return .Some((move t.real, t.wide, t.high))
+    }
+    if lead && now + s.gap / 2 >= came + late {
+        s.made += 1
+        let made = std.mem.take(mut s.turns[0].made)
+        return .Some((move made, s.turns[0].wide, s.turns[0].high))
+    }
+    .None
+}

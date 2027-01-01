@@ -27,6 +27,8 @@ pub struct Knobs {
     pub quality: u32 = 1
     /// How it is enlarged: 0 this program's own way, 1 AMD's FSR 3.
     pub enlarge: u32 = 1
+    /// EZS Smooth Motion: a picture made between each two.
+    pub smooth: bool = false
     pub at_x: f32 = 0.0
     pub at_y: f32 = 0.0
     pub at_z: f32 = 0.6
@@ -91,7 +93,7 @@ pub enum Msg {
     Frame, Do(Job), Open(Drawer), Bar, Play, Seek(f32)
     AddCamera, AddLight(u64), SetLamp(u64, f32), Studio, Focus(bool), SeatLens(f32), Side(u64, u32), Shape(u32), Set(u64, f32), Hands(bool)
     Tool(u32), Master(u32), Back, Again, Escape, Hush(u64)
-    Ask(Ask), Tab(u64), Stock(u64), Film(f32), Filmed(bool), Kind(u64), Tune(u64, f32), Sound(bool), Listen(u64), Silence, Night, Skied(u64, f32), Day, Sim(u64), Simmed(u64, f32), Unsim, Hold(u64), Shake(f32), Retake, LetGo, Lead(Lead)
+    Ask(Ask), Tab(u64), Stock(u64), Film(f32), Filmed(bool), Kind(u64), Tune(u64, f32), Sound(bool), Listen(u64), Silence, Smooth(bool), Night, Skied(u64, f32), Day, Sim(u64), Simmed(u64, f32), Unsim, Hold(u64), Shake(f32), Retake, LetGo, Lead(Lead)
 }
 
 /// Everything the window draws from.
@@ -193,6 +195,8 @@ pub struct Look {
     pub sims: Vec<Vec<str>> = []
     /// The night sky in Blender, with its sliders; without a kind if there is none.
     pub night: Sim = Sim {}
+    /// Why smooth motion cannot be had, if so.
+    pub rough: str = ""
     /// The sounds on the timeline, the one that is picked by its name, or empty for the next one, and what it is:
     /// its kind, then pitch, seconds, room and volume.
     pub sounds: Vec<Sounding> = []
@@ -806,6 +810,8 @@ priv fn settings(s: Look, mut v: ui.View<Msg>) {
         choice(mut v, "quality", "Quality", ["Fast", "Balanced", "Full"], s.knobs.quality, INNER, |i| Msg.Quality(i.to_u32()))
         // Every pixel drawn leaves nothing to enlarge.
         if s.knobs.quality != 2u32 { choice(mut v, "enlarge", "Upscaler", ["Built-in", "FSR 3"], s.knobs.enlarge, INNER, |i| Msg.Enlarge(i.to_u32())) }
+        ui.kit.checkbox(mut v, "smooth", "EZS Smooth Motion (2x frames)", if s.knobs.smooth { .Checked } else { .Unchecked }, Msg.Smooth(!s.knobs.smooth), .Dark)
+        if s.rough != "" { v.text_box("rough", s.rough, .Fill, .Hug, ink(mut v, 12.0, 0u8, ui.Theme.dark().muted)) }
         press(mut v, "frame", "Show everything", ICON_FOCUS, false, .Fill, Msg.Frame)
     }
 }
@@ -1379,6 +1385,7 @@ pub fn on(mut s: Look, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
         .Tone(i) => s.knobs.tone = i
         .Quality(i) => s.knobs.quality = i
         .Enlarge(i) => s.knobs.enlarge = i
+        .Smooth(on) => s.knobs.smooth = on
         .Codec(i) => s.knobs.codec = i
         .Size(i) => s.knobs.size = i
         .Care(i) => s.knobs.care = i

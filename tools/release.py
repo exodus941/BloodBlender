@@ -12,7 +12,7 @@ Without --publish it builds everything into preview/release and sends nothing. W
 5. puts the patches on the branch `patches`, which has no history, and the program, the add-on and the list of patches
    on the release,
 6. removes older releases.
-Needs Python 3.14 or later for zstd, LLVM and Blood on PATH, and gh.
+Needs Python 3.14 or later for zstd, LLVM, Blood and Rust on PATH, and gh.
 """
 import ast, compression.zstd as zstd, hashlib, json, os, pathlib, re, shutil, subprocess, sys, tempfile, time, zipfile
 
@@ -144,6 +144,14 @@ def same_sounds():
     if json.loads('[' + re.search(r'SOUNDS: \[str; \d+\] = \[(.*?)\]', text)[1] + ']') != theirs: sys.exit('the sounds differ between sound.blood and foley.py')
 
 
+def smoothing():
+    """The library round EZS-Core. Nothing of this computer's folders stays in it."""
+    to, home = pathlib.Path(os.environ['LOCALAPPDATA']) / 'bloodblender-target', str(pathlib.Path.home())
+    flags = ' '.join(f'--remap-path-prefix={a}={b}' for a, b in ((home, '~'), (str(HOME), 'bloodblender')))
+    run('cargo', 'build', '--release', '--locked', '--quiet', cwd=HOME / 'smooth', env={**os.environ, 'CARGO_TARGET_DIR': str(to), 'RUSTFLAGS': flags})
+    return to / 'release' / 'smooth.dll'
+
+
 def build(v):
     same_looks()
     same_sounds()
@@ -151,7 +159,7 @@ def build(v):
     OUT.mkdir(parents=True)
     exe, plain = OUT / 'BloodBlender.exe', OUT / 'plain.exe'
     run('blood', 'build', 'bloodblender.main', '--release', '-o', plain)
-    print(run(sys.executable, HOME / 'viewer' / 'icon' / 'stamp.py', plain))
+    print(run(sys.executable, HOME / 'viewer' / 'icon' / 'stamp.py', plain, smoothing()))
     run(plain, '--windowed', exe)
     for _ in range(50):  # A virus scanner may hold it for a moment.
         try: plain.unlink(); break

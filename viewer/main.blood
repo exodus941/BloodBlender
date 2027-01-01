@@ -19,7 +19,7 @@ priv fn number(args: Vec<str>, i: u64, other: u64) -> u64 {
 }
 
 pub fn main() -> u8 {
-    provide { std.Unsafe } { provide { bgpu.Gpu, std.Log.Null, ui.WindowHost, OwnFile, Programs, Web, Around, std.sys.Host } {
+    provide { std.Unsafe } { provide { bgpu.Gpu, std.Log.Null, ui.WindowHost, OwnFile, Programs, Web, Around, Engine, Library, std.sys.Host } {
         let args = std.os.args()
         if args.len() >= 2 && args[0] == "--update" { return update(args[1]) }
         if args.len() >= 3 && args[0] == "--grip" { return grip(args[1], args[2]) }
@@ -29,13 +29,16 @@ pub fn main() -> u8 {
             let _ = try { std.sys.Fs.write(args[2], std.bytes.of_str(words))? }
             return if well { 0u8 } else { 1u8 }
         }
+        // The guard below would keep our own library out, as it is not signed by Microsoft.
+        let seen = args.len() == 0 || args[0] == "--beside" || args[0] == "--window" || args[0] == "--unguarded"
+        let smooth = if seen { Smooth.ready() } else { Smooth {} }
         if args.len() > 0 && args[0] == "--unguarded" {
             let rest: Vec<str> = []
             for i in 1..args.len() { rest.push(args[i].clone()) }
             args = move rest
         } else { keep_hooks_out() }
         if args.len() >= 3 && args[0] == "--window" {
-            return window(.Some(Rehearsal { scene: args[1].clone(), picture: args[2].clone(), wide: number(args, 3, 1440).to_f32(), high: number(args, 4, 900).to_f32(), frames: number(args, 5, 60), settings: if args.len() > 6 { args[6].clone() } else { "" }, keep: if args.len() > 7 { args[7].clone() } else { "" } }), false)
+            return window(.Some(Rehearsal { scene: args[1].clone(), picture: args[2].clone(), wide: number(args, 3, 1440).to_f32(), high: number(args, 4, 900).to_f32(), frames: number(args, 5, 60), settings: if args.len() > 6 { args[6].clone() } else { "" }, keep: if args.len() > 7 { args[7].clone() } else { "" } }), false, move smooth)
         }
         if args.len() >= 3 && args[0] == "--export" {
             try { export_all(args[1], args[2], if args.len() > 3 { args[3].clone() } else { "" })? } catch { _ => { std.sys.Stdio.eprintln("Could not read the scene or write the files"); return 1u8 } }
@@ -60,13 +63,13 @@ pub fn main() -> u8 {
             return 0u8
         }
         if args.len() >= 3 && args[0] == "--still" {
-            return window(.Some(Rehearsal { scene: args[1].clone(), picture: args[2].clone(), wide: 960.0, high: 588.0, frames: 1000000000, settings: if args.len() > 3 { args[3].clone() } else { "" }, still: true }), false)
+            return window(.Some(Rehearsal { scene: args[1].clone(), picture: args[2].clone(), wide: 960.0, high: 588.0, frames: 1000000000, settings: if args.len() > 3 { args[3].clone() } else { "" }, still: true }), false, Smooth {})
         }
         if args.len() >= 3 && args[0] == "--film" {
-            return window(.Some(Rehearsal { scene: args[1].clone(), picture: args[2].clone(), wide: 960.0, high: 600.0, frames: 1000000000, settings: if args.len() > 3 { args[3].clone() } else { "" }, film: true }), false)
+            return window(.Some(Rehearsal { scene: args[1].clone(), picture: args[2].clone(), wide: 960.0, high: 600.0, frames: 1000000000, settings: if args.len() > 3 { args[3].clone() } else { "" }, film: true }), false, Smooth {})
         }
         let beside = args.len() > 0 && args[0] == "--beside"
-        let code = window(.None, beside)
+        let code = window(.None, beside, move smooth)
         // The add-on starts the new version itself.
         if code == RESTART && !beside { let _ = Programs.close(start_quiet("\"${own_path()}\"")); return 0u8 }
         // 4 and 5 are a card that is missing or cannot trace rays. The guard may be why, once.
