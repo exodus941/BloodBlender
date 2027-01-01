@@ -1,7 +1,7 @@
 /// The BloodBlender render window.
 Package {
     name: "bloodblender"
-    version: "1.2.6"
+    version: "1.2.7"
     entry: "bloodblender.main"
     deps: [
         Dep { name: "bgpu", allow_ffi: true, caps: [.Env] },
