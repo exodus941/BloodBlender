@@ -107,8 +107,10 @@ pub struct Rife {
     /// Pictures taken, and whether the last one has one before it.
     priv taken: u64 = 0
     priv paired: bool = false
-    /// The pair at work: its number. `back` holds what came of it, then the tiles and the disagreement.
-    priv flying: Option<u64> = .None
+    /// The pairs at work, the first one first: their numbers, and which `back` takes what comes of them: the picture, then the
+    /// tiles and the disagreement. The card does one thing after the other, and a pair waits behind the window's own pictures.
+    /// So some are on their way at a time, each with a `back` of its own.
+    priv flying: Vec<(u64, u64)> = []
     priv tiles: u64 = 0
 }
 
@@ -137,7 +139,9 @@ priv const B_CHOSEN: u64 = 19
 priv const B_FIXED: u64 = 20
 priv const B_SHOWN: u64 = 21
 priv const B_TIME: u64 = 22
+/// The first of them.
 priv const B_BACK: u64 = 23
+priv const BACKS: u64 = 3
 
 priv fn up_to(a: u64, b: u64) -> u64 { (a + b - 1) / b }
 
@@ -215,7 +219,7 @@ pub fn Rife.lay(mut r: Rife, d: bgpu.Device, w: u64, h: u64, shrink: u64) needs 
     d.write_buffer(time, 0, bgpu.bytes_of([0.5f32, 0.0, 0.0, 0.0]))
     r.buffers.push(time)
     r.tiles = tw * th
-    r.buffers.push(d.create_buffer(label: "rife back", size: up_to(w * h, 2) * 8 + tw * th * TILE_NUMBERS * 4 + 16, usage: bgpu_types.BufferUsages.COPY_DST | bgpu_types.BufferUsages.MAP_READ))
+    for _ in 0..BACKS { r.buffers.push(d.create_buffer(label: "rife back", size: up_to(w * h, 2) * 8 + tw * th * TILE_NUMBERS * 4 + 16, usage: bgpu_types.BufferUsages.COPY_DST | bgpu_types.BufferUsages.MAP_READ)) }
     let size = bgpu_types.Extent3d { width: w.to_u32(), height: h.to_u32() }
     for _ in 0..2u64 { r.pictures.push(d.create_texture(label: "rife picture", size: size, format: .Bgra8Unorm, usage: bgpu_types.TextureUsages.TEXTURE_BINDING | bgpu_types.TextureUsages.COPY_DST)) }
 
@@ -283,11 +287,20 @@ priv fn Rife.clear(mut r: Rife, d: bgpu.Device) needs { Card } {
     r.wide = 0
     r.taken = 0
     r.paired = false
-    r.flying = .None
+    r.flying = []
 }
 
-/// Whether it works on a pair.
-pub fn Rife.at_work(r: Rife) -> bool { r.flying is .Some(_) }
+/// Whether it has all it can take.
+pub fn Rife.at_work(r: Rife) -> bool { r.flying.len() >= BACKS }
+
+priv fn Rife.free_back(r: Rife) -> u64 {
+    for k in 0..BACKS {
+        let used = false
+        for (_, b) in r.flying { if b == k { used = true } }
+        if !used { return k }
+    }
+    0
+}
 
 /// Takes the next picture, and starts on what goes between it and the one before. `fresh` has none before. The answer is
 /// whether something will come of it.
@@ -308,26 +321,31 @@ pub fn Rife.push(mut r: Rife, d: bgpu.Device, pixels: [u8], fresh: bool, number:
     }
     c.end(mut e)
     let (shown, room, tiles) = (r.wide * r.high * 4, up_to(r.wide * r.high, 2) * 8, r.tiles * TILE_NUMBERS * 4)
-    e.copy_buffer_to_buffer(r.buffers[B_SHOWN], 0, r.buffers[B_BACK], 0, .Some(shown))
-    e.copy_buffer_to_buffer(r.buffers[B_TILES], 0, r.buffers[B_BACK], room, .Some(tiles))
-    e.copy_buffer_to_buffer(r.buffers[B_STATS], 0, r.buffers[B_BACK], room + tiles, .Some(16))
+    let back = r.free_back()
+    let to = r.buffers[B_BACK + back]
+    e.copy_buffer_to_buffer(r.buffers[B_SHOWN], 0, to, 0, .Some(shown))
+    e.copy_buffer_to_buffer(r.buffers[B_TILES], 0, to, room, .Some(tiles))
+    e.copy_buffer_to_buffer(r.buffers[B_STATS], 0, to, room + tiles, .Some(16))
     let _ = d.submit([e.finish()])
-    let _ = d.map_async(r.buffers[B_BACK], .Read, 0, .Some(room + tiles + 16))
-    r.flying = .Some(number)
+    let _ = d.map_async(to, .Read, 0, .Some(room + tiles + 16))
+    r.flying.push((number, back))
     true
 }
 
 /// What came of a pair, once it is there: its number, and the picture between, or none where the two do not belong together.
 pub fn Rife.take(mut r: Rife, d: bgpu.Device) -> Option<(u64, Option<Vec<u8>>)> needs { Card } fails { bgpu.Error } {
-    let .Some(number) = r.flying else { return .None }
-    let b = r.buffers[B_BACK]
+    if r.flying.len() == 0 { return .None }
+    let (number, back) = r.flying[0]
+    let b = r.buffers[B_BACK + back]
     let _ = try { d.poll(.Poll)? } catch { e => fail bgpu.Error { kind: .DeviceLost, message: e.text() } }
     match d.map_status(b) {
         .Mapped(_) => {}
         .Failed(why) => fail bgpu.Error { kind: .Validation, message: why.clone() }
         _ => return .None
     }
-    r.flying = .None
+    let rest: Vec<(u64, u64)> = []
+    for k in 1..r.flying.len() { rest.push(r.flying[k]) }
+    r.flying = move rest
     let (shown, room, tiles) = (r.wide * r.high * 4, up_to(r.wide * r.high, 2) * 8, r.tiles * TILE_NUMBERS * 4)
     let about = bgpu.to_f32s(d.read_mapped(b, room, .Some(tiles))?)
     let apart = u32_at(d.read_mapped(b, room + tiles, .Some(16))?, 0)

@@ -781,6 +781,14 @@ pub fn Tracer.warm_fsr(mut t: Tracer, d: bgpu.Device) needs { Card } {
 }
 pub fn Tracer.fsr_ready(t: Tracer, d: bgpu.Device) -> bool { !d.features().contains(fsr_features()) || (t.fsr.len() > 0 && t.fsr[0].ready()) }
 
+/// Whether the picture that is on its way back is there, so that the next one would not have to wait for it.
+pub fn Tracer.landed(t: Tracer, d: bgpu.Device) -> bool needs { Card } {
+    let .Some((k, _)) = t.flight else { return true }
+    if t.sheets.len() == 0 { return true }
+    let _ = try { d.poll(.Poll)? }
+    match d.map_status(if k == 0 { t.sheets[0].back } else { t.sheets[0].other }) { .Mapped(_) => true, .Failed(_) => true, _ => false }
+}
+
 /// Whether the picture so far was lit this way.
 pub fn Tracer.lit_by(t: Tracer, l: Lighting) -> bool { t.light == l }
 

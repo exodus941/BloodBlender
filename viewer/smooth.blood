@@ -35,6 +35,9 @@ pub struct Smooth {
     /// For the top bar and for tests: pictures made, and how long the last took.
     pub made: u64 = 0
     pub held_back: u64 = 0
+    /// Pictures the engine had no room for, and pairs whose turn was over before they were made.
+    priv passed: u64 = 0
+    priv too_late: u64 = 0
     pub ms: f32 = 0.0
     /// The rates for the top bar: when counting began, how many came and were made since, and what that was a second.
     priv since: u64 = 0
@@ -45,16 +48,17 @@ pub struct Smooth {
 }
 
 /// Counts for a second at a time. The answer is words for the top bar, while something moves.
-pub fn Smooth.count(mut s: Smooth, now: u64) -> str {
+pub fn Smooth.count(mut s: Smooth, now: u64) -> str needs { std.sys.Host } {
     if now - s.since >= 1000000000 {
         let long = (now - s.since).to_f32() / 1000000000.0
         s.real = std.f32.round(s.came_in.to_f32() / long).to_u64()
         s.shown = std.f32.round((s.came_in + s.made - s.made_then).to_f32() / long).to_u64()
+        if std.sys.Env.var("BLOODBLENDER_RATES") is .Some(_) { std.sys.Stdio.eprintln("${s.real} in, ${s.shown} out, made ${s.made}, apart ${s.held_back}, passed over ${s.passed}, too late ${s.too_late}, engine ${s.needs_ns / 1000000} ms, beat ${s.gap / 1000000} ms, waiting ${s.turns.len()}") }
         s.since = now
         s.came_in = 0
         s.made_then = s.made
     }
-    if !s.on || s.real < 5 { "" } else { ", smoothed ${s.real} → ${s.shown} fps" }
+    if !s.on || s.real < 5 { "" } else { "${s.real} → ${s.shown}" }
 }
 
 /// Starts or ends it. The answer is whether it runs.
@@ -88,9 +92,11 @@ pub fn Smooth.give(mut s: Smooth, d: bgpu.Device, move pixels: Vec<u8>, wide: u6
     s.wide = wide
     s.high = high
     if !fresh { s.gap = if s.gap == 0 { since } else { (s.gap * 3 + since) / 4 } } else { s.gap = 0 }
+    let _ = s.gather(d, now)
     if s.engine[0].at_work() {
         // It is not done with the one before, so this one goes without. Again and again is too slow for this card.
         s.missed = true
+        s.passed += 1
         s.late_in_a_row += 1
         if s.late_in_a_row > 20 && !s.slow { s.slow = true }
         if fresh { s.turns = []; return .Some(move pixels) }
@@ -98,15 +104,36 @@ pub fn Smooth.give(mut s: Smooth, d: bgpu.Device, move pixels: Vec<u8>, wide: u6
         return .None
     }
     // The model sees half the picture: as good on a screen, and it is there in time.
+    if fresh { for i in 0..s.turns.len() { s.turns[i].asking = false } }
     s.engine[0].lay(d, wide, high, if s.slow { 4 } else if wide * high > 600000 { 2 } else { 1 })
     s.pushed += 1
     let number = s.pushed
     let comes = s.engine[0].push(d, pixels, fresh || s.missed, number)
     s.missed = false
-    if comes { s.late_in_a_row = 0 }
+    // Where the engine takes most of a beat, the card is full, and nobody gets to see what it makes. A quarter of the picture is
+    // enough to work the motion out then. Once it was so, it stays so: to and fro would show.
+    if comes { if s.needs_ns * 5 > s.gap * 4 { s.late_in_a_row += 1 } else { s.late_in_a_row = 0 } }
+    if s.late_in_a_row > 20 && !s.slow { s.slow = true; s.needs_ns = 0 }
     if fresh || s.gap < FASTEST { s.turns = []; return .Some(move pixels) }
     s.turns.push(Turn { real: move pixels, wide, high, came: now, number, asking: comes })
     .None
+}
+
+/// Takes what the engine has done to the picture that it goes before. The answer is no if the card gave up.
+priv fn Smooth.gather(mut s: Smooth, d: bgpu.Device, now: u64) -> bool needs { Card } {
+    let came_out: Option<(u64, Option<Vec<u8>>)> = s.engine[0].take(d) catch { bgpu.Error { message, .. } => { s.trouble = "EZS Smooth Motion stopped: $message"; return false } }
+    if move came_out is .Some((number, made)) {
+        for i in 0..s.turns.len() {
+            if !s.turns[i].asking || s.turns[i].number != number { continue }
+            s.turns[i].asking = false
+            let took = now - s.turns[i].came
+            s.ms = took.to_f32() / 1000000.0
+            s.needs_ns = if s.needs_ns == 0 { took } else { (s.needs_ns * 7 + took) / 8 }
+            if move made is .Some(p) { s.turns[i].made = move p } else { s.held_back += 1 }
+            break
+        }
+    }
+    true
 }
 
 /// Whether something is moving: the next picture is due, or some still wait. The one that stands meanwhile need not get
@@ -119,39 +146,29 @@ pub fn Smooth.rest(mut s: Smooth) { s.turns = [] }
 /// The picture whose turn it is, with its size, if there is one.
 pub fn Smooth.next(mut s: Smooth, d: bgpu.Device, now: u64) -> Option<(Vec<u8>, u64, u64)> needs { Card } {
     if s.turns.len() == 0 || !s.on { return .None }
-    let came_out: Option<(u64, Option<Vec<u8>>)> = s.engine[0].take(d) catch { bgpu.Error { message, .. } => {
-        s.trouble = "EZS Smooth Motion stopped: $message"
+    if !s.gather(d, now) {
         let t = s.turns.pop() catch { _ => return .None }
         s.close()
         return .Some((move t.real, t.wide, t.high))
-    } }
-    if move came_out is .Some((number, made)) {
-        for i in 0..s.turns.len() {
-            if !s.turns[i].asking || s.turns[i].number != number { continue }
-            s.turns[i].asking = false
-            let took = now - s.turns[i].came
-            s.ms = took.to_f32() / 1000000.0
-            s.needs_ns = if s.needs_ns == 0 { took } else { (s.needs_ns * 7 + took) / 8 }
-            if move made is .Some(p) { s.turns[i].made = move p } else { s.held_back += 1 }
-            break
-        }
     }
-    // At most a beat and a half: what comes later than that is not worth the wait.
-    let late = least_u64(s.needs_ns + s.gap / 2 + 2000000, s.gap * 3 / 2)
+    // A pair waits behind the window's own pictures, which takes up to two beats. What comes later still is not worth the wait.
+    let late = least_u64(s.needs_ns + s.gap / 2 + 2000000, s.gap * 5 / 2)
     let (came, lead) = (s.turns[0].came, s.turns[0].made.len() > 0)
-    if s.turns.len() > 3 || now >= came + late {
+    // The one that was made goes first, also where the window comes a little late: the real one follows at its next round.
+    if lead && now + s.gap / 2 >= came + late && now < came + late + s.gap / 2 {
+        s.made += 1
+        let made = std.mem.take(mut s.turns[0].made)
+        return .Some((move made, s.turns[0].wide, s.turns[0].high))
+    }
+    if s.turns.len() > 4 || now >= came + late {
         let rest: Vec<Turn> = []
         let first: Option<Turn> = .None
         let all = std.mem.take(mut s.turns)
         for t in move all { if first is .None { first = .Some(move t) } else { rest.push(move t) } }
         s.turns = move rest
         let .Some(t) = move first else { return .None }
+        if t.asking { s.too_late += 1 }
         return .Some((move t.real, t.wide, t.high))
-    }
-    if lead && now + s.gap / 2 >= came + late {
-        s.made += 1
-        let made = std.mem.take(mut s.turns[0].made)
-        return .Some((move made, s.turns[0].wide, s.turns[0].high))
     }
     .None
 }

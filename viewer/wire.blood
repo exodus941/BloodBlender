@@ -35,6 +35,12 @@ pub const PICTURE: u32 = 31
 pub const WANT: u32 = 10
 /// A recipe for Blender to build: see `Kitchen.parcel`. Blender answers with what a hand changed, as code.
 pub const RECIPE: u32 = 33
+/// What comes between a `KEEP` with a frame's number and the next, which has none, belongs to that frame. `SHOW` takes it again,
+/// and `FORGET` lets go of all. So a timeline that goes round is sent once.
+pub const KEEP: u32 = 14
+pub const SHOW: u32 = 16
+pub const FORGET: u32 = 17
+priv const NO_FRAME: u32 = 4294967295
 pub const HAND_CODE: u32 = 13
 /// `BB01`, the kind, the length.
 pub const HEAD: u64 = 12
@@ -219,6 +225,9 @@ pub struct Stage {
     /// Counts changes in them. A timeline has them as messages, each with its frame.
     pub fogs: u64 = 0
     pub tape: Vec<(u64, Vec<u8>)> = []
+    /// Frames that Blender has sent before, as they came, and the one that is coming in now.
+    priv reel: Map<u32, Vec<(u32, Vec<u8>)>> = Map.new()
+    priv keeping: u32 = 4294967295
     /// How often a picture was asked for.
     pub wanted: u64 = 0
     /// What a hand changed in a recipe, as calls of the kit, and how often that came.
@@ -338,8 +347,34 @@ pub fn Stage.air(mut s: Stage, frame: u64) {
     s.places += 1
 }
 
+/// Whether another scene has the same things, lamps and world, wherever they are.
+priv fn Scene.built_alike(a: Scene, b: Scene) -> bool {
+    if a.objects.len() != b.objects.len() || a.lights.len() != b.lights.len() { return false }
+    for i in 0..a.objects.len() { if a.objects[i].name != b.objects[i].name || a.objects[i].mesh != b.objects[i].mesh || a.objects[i].materials != b.objects[i].materials { return false } }
+    for i in 0..a.lights.len() { if a.lights[i].name != b.lights[i].name || a.lights[i].kind != b.lights[i].kind { return false } }
+    std.json.encode(a.world) == std.json.encode(b.world)
+}
+
 /// Takes one message in. A kind this version does not know is skipped.
 pub fn Stage.take(mut s: Stage, kind: u32, b: [u8]) fails { Bad } {
+    if kind == KEEP {
+        if b.len < 4 { fail Bad.CutShort }
+        s.keeping = u32_at(b, 0)
+        if s.keeping != NO_FRAME { s.reel.insert(s.keeping, []) }
+        return
+    }
+    if kind == FORGET { s.reel = Map.new(); s.keeping = NO_FRAME; return }
+    if kind == SHOW {
+        if b.len < 4 { fail Bad.CutShort }
+        s.keeping = NO_FRAME
+        if s.reel.lookup(u32_at(b, 0)) is .Some(all_) { for (k, m) in all_ { s.take(k, m)? } }
+        return
+    }
+    if s.keeping != NO_FRAME && (kind == SCENE || kind == MESH || kind == MIST || kind == DROP) {
+        let all_ = s.reel.lookup(s.keeping) ?? []
+        all_.push((kind, b.to_vec()))
+        s.reel.insert(s.keeping, move all_)
+    }
     if kind == HELLO {
         // A new Blender starts from nothing.
         let hello = std.json.decode<Hello>(text(b)?) catch { _ => fail Bad.NotJson }
@@ -359,10 +394,12 @@ pub fn Stage.take(mut s: Stage, kind: u32, b: [u8]) fails { Bad } {
         }
         s.meshes.push(move m)
     } else if kind == SCENE {
-        let before = std.json.encode(s.scene.materials)
-        s.scene = std.json.decode<Scene>(text(b)?) catch { _ => fail Bad.NotJson }
-        if std.json.encode(s.scene.materials) != before { s.paints += 1 }
-        s.looks += 1
+        let new = std.json.decode<Scene>(text(b)?) catch { _ => fail Bad.NotJson }
+        let painted = std.json.encode(new.materials) != std.json.encode(s.scene.materials)
+        if painted { s.paints += 1 }
+        // Where only places are different, as on each frame that Blender plays, there is much less to do.
+        if painted || !s.scene.built_alike(new) { s.looks += 1 }
+        s.scene = move new
         s.places += 1
         // Baked pages come under new names each time, so one that nothing uses is not needed again. Nor is a sky.
         let kept: Vec<Picture> = []
@@ -549,4 +586,23 @@ test "a broken stream is refused, and half a message waits" {
     let s = Stage {}
     let short = try s.take(MESH, [9u8, 0, 0, 0, 1])
     assert short is .Err(.CutShort)
+}
+
+test "a frame that was sent once is shown by its number" {
+    let s = Stage {}
+    let put = ["{\"name\":\"A\",\"objects\":[{\"name\":\"Ball\",\"mesh\":\"m\",\"matrix\":[1,0,0,5,0,1,0,0,0,0,1,0]}]}", "{\"name\":\"A\",\"objects\":[{\"name\":\"Ball\",\"mesh\":\"m\",\"matrix\":[1,0,0,7,0,1,0,0,0,0,1,0]}]}"]
+    for f in 0..2u64 {
+        s.take(KEEP, [f.to_u8(), 0u8, 0, 0])?
+        s.take(SCENE, std.bytes.of_str(put[f]))?
+        s.take(KEEP, [255u8, 255, 255, 255])?
+    }
+    let looks = s.looks
+    s.take(SHOW, [0u8, 0, 0, 0])?
+    // Only its place is another one, which is not a new scene.
+    assert s.scene.objects[0].matrix[3] == 5.0 && s.looks == looks
+    s.take(SHOW, [1u8, 0, 0, 0])?
+    assert s.scene.objects[0].matrix[3] == 7.0
+    s.take(FORGET, [])?
+    s.take(SHOW, [0u8, 0, 0, 0])?
+    assert s.scene.objects[0].matrix[3] == 7.0
 }

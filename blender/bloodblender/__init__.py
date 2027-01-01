@@ -40,7 +40,7 @@ bl_info = {
     "name": "BloodBlender",
     "description": "Ray traced preview beside Blender, with .blood, video and EXE export",
     "author": "BloodBlender",
-    "version": (1, 0, 1),
+    "version": (1, 2, 0),
     "blender": (4, 2, 0),
     "location": "View3D > Sidebar > Blood",
     "category": "3D View",
@@ -50,6 +50,9 @@ HOST, PORT = "127.0.0.1", 9797
 MAGIC = b"BB01"
 HELLO, MESH, SCENE, IMAGE, DROP, VIEW, MOTION, SOUND, MIST, MISTS = 1, 2, 3, 4, 5, 6, 8, 9, 11, 12
 RECORD, AGAIN, EDIT, PICK, MASTER, UNDO, REDO, CAMERA, LOOK, PICTURE, FOCUS = 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32
+# What belongs to a frame of the timeline is kept by the window under its number, shown again by that alone, or forgotten.
+KEEP, SHOW, FORGET = 14, 16, 17
+KEPT = 0xFFFFFFFF
 RECIPE, HAND_CODE = 33, 13  # A scene that an AI wrote, and what a hand changed in it, as code.
 WANT = 10  # Asks the window for the picture it shows.
 TICK = 0.03
@@ -80,10 +83,22 @@ class Link(threading.Thread):
         self.connected = False
         self.fresh = False
         self.stop = False
+        self.parcel, self.weight, self.total = [], 0, 0
 
     def send(self, kind, *parts):
+        """Puts a message into the parcel. What belongs to one frame goes out as one, as each handing over to the other thread
+        costs Blender some milliseconds."""
         size = sum(len(p) for p in parts)
-        self.out.put(b"".join((MAGIC, struct.pack("<II", kind, size), *parts)))
+        self.parcel += (MAGIC, struct.pack("<II", kind, size), *parts)
+        self.weight += size
+        self.total += size
+        if self.weight > 8_000_000:
+            self.flush()
+
+    def flush(self):
+        if self.parcel:
+            self.out.put(b"".join(self.parcel))
+            self.parcel, self.weight = [], 0
 
     def run(self):
         while not self.stop:
@@ -92,6 +107,7 @@ class Link(threading.Thread):
                     s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                     s.settimeout(None)
                     self.drain()
+                    self.parcel, self.weight = [], 0
                     self.connected = self.fresh = True
                     self.talk(s)
             except OSError:
@@ -132,6 +148,8 @@ class Sent:
     def __init__(self):
         self.meshes, self.images, self.scene, self.view = {}, {}, None, None
         self.thin = {}  # Hair that is shown with fewer strands.
+        self.mats = {}  # Each material as it was read last.
+        self.panes = None  # What the panes show, which is not asked for again while the timeline runs.
         self.mists = {}  # For each volume what decided its look, its file first, and whether there was anything in it.
 
 
@@ -688,6 +706,7 @@ class Hand:
         self.looked = False  # Whether the scene was looked over for lights.
         self.heard = ""  # The sound that the window last made or changed.
         self.playing = False  # A step of the timeline is no move by hand.
+        self.playing_on = False  # The timeline runs.
         self.steps = 0  # How many times anything has been changed or undone, by anyone.
         self.mirror = 1  # What the window looks through: 0 a view of its own, 1 this view, 2 the camera.
         self.edit = 0  # The number of the window's last change that is in the scene.
@@ -695,6 +714,10 @@ class Hand:
         self.held, self.note = {}, ""
         self.moved = 0.0  # When something was last moved from the window, or a step undone.
         self.turning = 0.0  # When a setting was last turned, until that is a step of undo.
+
+    def rolling(self):
+        """Whether the timeline runs."""
+        return any(w.screen.is_animation_playing for w in bpy.context.window_manager.windows)
 
 
 hand = Hand()
@@ -1190,12 +1213,17 @@ def push():
     deps = bpy.context.evaluated_depsgraph_get()
     scene = bpy.context.scene
     mats, index, objects, lights, live, airy = [], {}, [], [], set(), set()
+    hand.playing_on = hand.rolling()
 
     def slot(m):
         name = m.name if m else ""
         if name not in index:
             index[name] = len(mats)
-            mats.append(material(m))
+            # While the timeline runs only what has keys of its own can look different.
+            kept = sent.mats.get(name) if hand.playing_on else None
+            if kept is None or m is not None and (m.animation_data or m.node_tree and m.node_tree.animation_data):
+                kept = sent.mats[name] = material(m)
+            mats.append(kept)
         return index[name]
 
     for inst in deps.object_instances:
@@ -1265,13 +1293,79 @@ def push():
         if sent.mists.pop(key)[1]:
             link.send(DROP, key.encode())
     active = bpy.context.view_layer.objects.active
-    text = json.dumps({"edit": hand.edit, "picked": active.name if active and active.select_get() else "", "word": hand.note, "one_way": one_way(deps),
-                       "grip": grip_of(scene.camera), "film": film_of(scene), "sounds": foley.told(scene), "heard": hand.heard, "night": night.told(scene), "sim": sims.told(active) if active and active.select_get() else None, "sims": [[k, v[0], "" if k in sims.NATIVE else "Bloodshot"] for k, v in sims.KINDS.items()], "lamp": settings(active) if active and active.type == "LIGHT" and active.select_get() else [], "name": scene.name, "objects": objects, "materials": mats, "lights": lights, "world": world(scene), "cameras": [camera(o, deps) for o in cameras()], "active": scene.camera.name if scene.camera else "", "ai": desk.linked() if desk else "", "doing": desk.doing if desk else "", "focus": scene.camera.data.dof.focus_object.name if scene.camera and scene.camera.type == "CAMERA" and scene.camera.data.dof.focus_object else "", "settings": settings(scene.camera) if scene.camera and scene.camera.type == "CAMERA" else [],
+    # While the timeline runs nobody changes a setting, so what the panes show is not asked for again on each frame.
+    if sent.panes is None or not hand.playing_on:
+        sent.panes = {"one_way": one_way(deps), "grip": grip_of(scene.camera), "film": film_of(scene), "sounds": foley.told(scene), "night": night.told(scene), "sim": sims.told(active) if active and active.select_get() else None}
+    text = json.dumps(sent.panes | {"edit": hand.edit, "picked": active.name if active and active.select_get() else "", "word": hand.note,
+                       "heard": hand.heard, "sims": [[k, v[0], "" if k in sims.NATIVE else "Bloodshot"] for k, v in sims.KINDS.items()], "lamp": settings(active) if active and active.type == "LIGHT" and active.select_get() else [], "name": scene.name, "objects": objects, "materials": mats, "lights": lights, "world": world(scene), "cameras": [camera(o, deps) for o in cameras()], "active": scene.camera.name if scene.camera else "", "ai": desk.linked() if desk else "", "doing": desk.doing if desk else "", "focus": scene.camera.data.dof.focus_object.name if scene.camera and scene.camera.type == "CAMERA" and scene.camera.data.dof.focus_object else "", "settings": settings(scene.camera) if scene.camera and scene.camera.type == "CAMERA" else [],
                        "size": [scene.render.resolution_x, scene.render.resolution_y, scene.render.resolution_percentage],
                        "output": [int(v * scene.render.resolution_percentage / 100) for v in (scene.render.resolution_x, scene.render.resolution_y)]})
     if text != sent.scene:
         link.send(SCENE, text.encode())
         sent.scene = text
+
+
+class Reel:
+    """A timeline goes round and round, and each time Blender would send all of it again. So each frame is sent once, and kept by
+    the window. After that its number is enough, until something is edited."""
+
+    def __init__(self):
+        self.frames, self.moving, self.size, self.about, self.away = set(), set(), 0, None, False
+
+    def roll(self):
+        """Blender plays: this frame by its number, or whole, if the window has not had it."""
+        global dirty_scene
+        scene = bpy.context.scene
+        about = (hand.steps, scene.name, scene.frame_start, scene.frame_end, len(scene.objects), id(link), id(sent))
+        if about != self.about:
+            self.forget()
+            self.about = about
+        f = scene.frame_current
+        if f in self.frames:
+            link.send(SHOW, struct.pack("<I", f))
+            dirty_scene, self.away = False, True
+            dirty_meshes.clear()
+            return
+        # Whole means with all that moves, whatever the window has from the frame before.
+        self.stale()
+        before, weight = dict(sent.meshes), link.total
+        keeps = self.size < 1_200_000_000
+        if keeps:
+            link.send(KEEP, struct.pack("<I", f))
+        push()
+        if keeps:
+            link.send(KEEP, struct.pack("<I", KEPT))
+        new = {k for k, seal in sent.meshes.items() if before.get(k) != seal} - self.moving
+        if new:
+            # Something more that bends: the frames from before are without it.
+            self.forget()
+            self.about, self.moving = about, self.moving | new
+        elif keeps:
+            self.frames.add(f)
+            self.size += link.total - weight
+
+    def stale(self):
+        """What the window has of anything that moves is from another frame."""
+        sent.scene = None
+        for k in self.moving & sent.meshes.keys():
+            sent.meshes[k] = b""
+            dirty_meshes.add(k)
+        for k, (_, there) in list(sent.mists.items()):
+            sent.mists[k] = (None, there)
+
+    def rest(self):
+        """Blender stands again, or something was edited."""
+        if self.away:
+            self.stale()
+            self.away = False
+
+    def forget(self):
+        if self.frames:
+            link.send(FORGET)
+        self.frames, self.moving, self.size = set(), set(), 0
+
+
+reel = Reel()
 
 
 BENDERS = {"FLUID", "ARMATURE", "BUILD", "CAST", "CLOTH", "DISPLACE", "LAPLACIANSMOOTH", "MESH_CACHE", "MESH_SEQUENCE_CACHE", "NODES", "OCEAN", "SMOOTH", "CORRECTIVE_SMOOTH", "CURVE", "HOOK", "LATTICE", "MESH_DEFORM", "SHRINKWRAP", "SIMPLE_DEFORM", "SOFT_BODY", "SURFACE_DEFORM", "WAVE", "WARP"}
@@ -1511,7 +1605,11 @@ def tick():
                 first_light()
                 lead()
             if dirty_scene or dirty_meshes:
-                push()
+                if hand.rolling():
+                    reel.roll()
+                else:
+                    reel.rest()
+                    push()
             # Blender stands still while it is written down, so never in the middle of something.
             if not busy():
                 words = recipe.watch.step()
@@ -1524,6 +1622,7 @@ def tick():
             if v and v != sent.view:
                 link.send(VIEW, json.dumps(v).encode())
                 sent.view = v
+        link.flush()
     except Exception as e:  # A timer that raises is dropped by Blender, and the link would go quiet.
         print("BloodBlender:", repr(e))
         dirty_scene = False

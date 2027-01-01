@@ -7,7 +7,10 @@
 Move something in Blender and it moves in a live, ray traced window. Move it in that window and it moves in Blender.
 People and AIs work on the same scene, with the same parts, at the same time.
 
-![A fire and an explosion in BloodBlender's window, with the Simulate tab open](docs/window.png)
+![A flower of red metal petals and chrome balls between four fire bowls, playing in BloodBlender's window](docs/bloom-window.png)
+
+An AI wrote this scene as Blood code: 276 objects, 1,300 embers and four fires. It plays here with no Blender open, and becomes
+ordinary Blender objects as soon as one is linked.
 
 ## Why
 
@@ -19,6 +22,8 @@ only gets to look at it. BloodBlender puts both on one scene:
 - **One standard format that works both ways.** An AI links over MCP and animates with Blender's own objects,
   modifiers, nodes and keyframes. You open them in Blender like anything you made yourself, and the AI reads your
   changes back.
+- **Code and scene are one.** An AI can write a whole scene in Blood. It plays at once, lands in Blender as things you can edit,
+  and what you edit there is written back into the code.
 - **Your hand wins.** What you changed stays, unless you ask the AI to change it.
 - **One history.** Undo is the same undo in both windows, for your steps and for the AI's.
 
@@ -41,9 +46,45 @@ The program is not signed, so Windows may warn at the first start: More info, Ru
 
 ## Link an AI
 
-While the add-on is on, any AI on this computer that speaks MCP can link. For Claude Code:
+Any AI on this computer that speaks MCP can link, in two ways. Use one or both.
+
+### To BloodBlender: an AI writes the scene
+
+    claude mcp add --transport http bloodblender-studio http://127.0.0.1:9799/mcp
+
+It works while BloodBlender is open, with Blender or without.
+
+| Tool | Does |
+|---|---|
+| `kit` | The guide, every limit, and all there is to build with |
+| `blender_parts` | Every modifier, constraint, node and kind of object of Blender 5.3, 717 in all, with their ranges and choices |
+| `make` | Builds a scene from Blood code and plays it |
+| `change` | Changes places in that code |
+| `read_code` | The code as it is now, with what you changed in Blender at its end |
+| `see` | Shows the AI the picture, at any frame |
+
+Ask for something, and the AI writes it: objects, materials, lamps, cameras and keyframes, particles that glow and cool down,
+fire, smoke and explosions. What only Blender draws, such as a modifier or a node tree, shows once Blender is linked.
+
+- **It goes to Blender by itself** if Blender is linked, and when you link it. Each recipe gets a scene of its own, and nothing
+  of yours is touched. After a restart the last one plays here again, and goes over when you press **Send to Blender**.
+- **What you change in Blender goes back into the code:** things you move, add, remove or reshape, materials, nodes, modifiers,
+  lamps, keyframes. It stays when the AI goes on with its code, unless you ask for it to go.
+- **Mistakes come back in words.** Code that does not build, or that Blender would not take, changes nothing and tells the AI why.
+- **The code runs in a closed box.** It can build a scene, and nothing else: no files, no web, no other programs.
+
+Building the code takes [Blood](https://github.com/anomalyco/blood). Where it is not installed, BloodBlender fetches it once,
+140 MB.
+
+![The same flower in BloodBlender on the left and as ordinary objects in Blender on the right](docs/bloom-both.png)
+
+The code of this one is in [`studio/examples/bloom.blood`](studio/examples/bloom.blood).
+
+### To Blender: an AI works in your scene
 
     claude mcp add --transport http bloodblender http://127.0.0.1:9798/mcp
+
+It works while the add-on is on.
 
 | Tool | Does |
 |---|---|
@@ -56,8 +97,7 @@ While the add-on is on, any AI on this computer that speaks MCP can link. For Cl
 | `see` | Shows the AI the ray traced picture you see |
 | `undo` | Takes back the AI's last change |
 
-The AI cannot run code or open files, and only programs on this computer can link. The window shows the name of the AI
-that is linked.
+Here the AI uses these tools only. For both, only programs on this computer can link, and the window shows the name of the AI.
 
 ![A lighthouse at dusk with a turning beam and a small fire](docs/ai.png)
 
@@ -88,6 +128,8 @@ go back. This is [BloodGrip](https://github.com/IchoTolotos/bloodgrip) by Pablo 
 honey, sea and hair are Blender's own simulations, with settings measured beside Bloodshot's. Fire, smoke, explosions,
 rivers, jelly, snow, mud, sand, dust, shattering, lightning and frost are worked out by Bloodshot's solvers in the
 background. Save the file first if you can: long results are kept in a folder `bloodblender` beside it.
+
+![A fire and an explosion in BloodBlender's window, with the Simulate tab open](docs/window.png)
 
 | | |
 |---|---|
@@ -120,6 +162,7 @@ what changed, checks it against GitHub's checksum, and renews itself and the add
 - Cloth on a mesh of more than 5,000 faces is worked out on a simpler copy, which your full mesh follows. The Simulate
   tab tells you when that happens.
 - Smoke and fire show here if they come from files, as this program's own do. Volumes made by nodes show only in Blender.
+- A scene that an AI wrote has at most 20,000 objects, 20,000 particles in a swarm and 8 fires. `kit` has all its limits.
 - Hair in the Simulate tab needs Blender 5.3 or later.
 - Tested on NVIDIA cards only so far.
 - Sky strength, exposure and tone, under Settings, Look, belong to this window only.
@@ -128,8 +171,9 @@ what changed, checks it against GitHub's checksum, and renews itself and the add
 
 ## Build
 
-LLVM, Rust, Python 3.14 and Blood 0.0.30 on PATH, then `python tools\release.py`. The program and the add-on land in
-`preview\release`.
+LLVM, Python 3.14 and Blood 0.0.30 on PATH, then `python tools\release.py`. The program and the add-on land in
+`preview\release`. `tools\lift_ezs.py`, `tools\lift_bloodshot.py` and `tools\list_parts.py` take over what is new in EZS-Core,
+Bloodshot and Blender.
 
 ## Credits
 
@@ -141,8 +185,9 @@ LLVM, Rust, Python 3.14 and Blood 0.0.30 on PATH, then `python tools\release.py`
 - [bgpu](https://github.com/Joseluk/bgpu) by **José García** (MIT): the way to the graphics card.
 - [Blood](https://github.com/anomalyco/blood) by **Anomaly** (MIT): the language, its interface kit and its compiler.
 - [EZS-Core](https://github.com/mhassan999/EZS-Core) by **mhassan999**, used with the author's permission: EZS Smooth
-  Motion, which doubles the frames of what moves. Its motion model is from
+  Motion, which doubles the frames of what moves, run here on Vulkan. Its motion model is from
   [Practical-RIFE](https://github.com/hzwer/Practical-RIFE) by **hzwer** (MIT).
+- [LLVM](https://llvm.org) (Apache 2.0 with LLVM exceptions): part of the tools that BloodBlender fetches to build Blood.
 - FSR 3.1 by **AMD** (MIT), Tabler icons by **Paweł Kuna** (MIT), Five-Pixel-Font by **Christopher Stones** (public domain).
 
 ## Licence

@@ -409,7 +409,11 @@ priv fn still_step(mut r: Still, stage: Stage, d: bgpu.Device, mut t: Tracer) ->
 }
 
 /// How fast a picture comes, for the top bar: most people think in frames, and not in how long one takes.
-pub fn told_rate(ms: f32) -> str { "${std.f32.round(1000.0 / most(ms, 1.0)).to_u64()} fps (${std.f32.round(ms).to_u64()} ms)" }
+/// While something moves it is what really came in the last second, and else what the card could do.
+pub fn told_rate(ms: f32, real: u64, smoothed: str) -> str {
+    let fps = if smoothed != "" { smoothed } else if real >= 2 { "$real" } else { "${std.f32.round(1000.0 / most(ms, 1.0)).to_u64()}" }
+    "$fps fps (${std.f32.round(ms).to_u64()} ms)"
+}
 
 // ── The loop ────────────────────────────────────────────────────────────────
 
@@ -423,6 +427,9 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
     let rates: str = ""
     let (was_linked, hands, resumes): (bool, u64, bool) = (false, 0, false)
     let (woken, drawn_ns, asked_tools): (bool, u64, bool) = (false, 0, false)
+    let heard_at: u64 = 0
+    let owed = false
+    let (in_second, second_from, real_rate): (u64, u64, u64) = (0, 0, 0)
     let (keep, clean, filming, posing) = if rehearsal is .Some(r) { (r.keep.clone(), r.keep.ends_with("clean"), r.film, r.still) } else { ("", false, false, false) }
     let reel = new_reel()
     let still = Still {}
@@ -856,8 +863,12 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
             if look.knobs.enlarge == 1u32 && ratio < 1.0 && !t.fsr_ready(d) { loop { t.warm_fsr(d); if keep == "" || t.fsr_ready(d) { break } } }
             let new_finish = Finish { exposure: look.knobs.exposure, tone: look.knobs.tone, stock: look.knobs.stock, film: look.knobs.film }
             let resized = new_out_wide != out_wide || new_out_high != out_high || new_wide != wide
-            let stale = heard || handled || moved || resized || shot != look.shot || new_finish != finish || !t.lit_by(light)
-            if stage.scene.objects.len() > 0 && (stale || (t.gathered < ENOUGH && !playing && !smooth.busy(std.perf.now_ns())) || stage.wanted != given || kitchen.seer is .Some(_)) {
+            let stale = owed || heard || handled || moved || resized || shot != look.shot || new_finish != finish || !t.lit_by(light)
+            // With smooth motion there is a picture to show between two of ours. So the window does not stand and wait for the card
+            // while things move: what is new is owed, and drawn once the card is done with the one before.
+            let waits = smooth.busy(std.perf.now_ns()) && !resized && (playing || owed || heard || handled) && !t.landed(d)
+            if waits { owed = stale }
+            if !waits && stage.scene.objects.len() > 0 && (stale || (t.gathered < ENOUGH && !playing && !smooth.busy(std.perf.now_ns())) || stage.wanted != given || kitchen.seer is .Some(_)) {
                 out_wide = new_out_wide
                 out_high = new_out_high
                 wide = new_wide
@@ -866,7 +877,17 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
                 let between = moved && playing && keep == "" && cost > 13.0 && now - full < 40000000 && !resized || (keep.ends_with("between") && moved && frames > 6 && frames % 2 == 1)
                 let n = if clean { 160 } else if keep != "" { 4 } else if between { 1 } else if stale { quick } else { each }
                 let begun = std.perf.now_ns()
-                let pixels = t.draw(d, stage, shot, light, finish, Take { each: n, wide, high, out_wide, out_high, between, late: playing && keep == "", fsr: look.knobs.enlarge == 1u32 })?
+                owed = false
+                // Blender plays: its frames come one after the other, so the card need not be waited for here either.
+                let flowing = heard && begun - heard_at < 150000000
+                if heard { heard_at = begun }
+                if stale { in_second += 1 }
+                if begun - second_from >= 1000000000 {
+                    real_rate = std.f32.round(in_second.to_f32() * 1000000000.0 / (begun - second_from).to_f32()).to_u64()
+                    in_second = 0
+                    second_from = begun
+                }
+                let pixels = t.draw(d, stage, shot, light, finish, Take { each: n, wide, high, out_wide, out_high, between, late: (playing || flowing) && keep == "", fsr: look.knobs.enlarge == 1u32 })?
                 look.shot = shot
                 let end = std.perf.now_ns()
                 let ms = (end - begun).to_f32() / 1000000.0
@@ -909,7 +930,7 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
                     b.push_bytes(pixels)
                     let _ = line.tell(PICTURE, b.view_of())
                 }
-                if frames % 10 == 0 { look.pace = "$out_wide × $out_high, ${told_rate(ms)}${rates}" }
+                if frames % 10 == 0 { look.pace = "$out_wide × $out_high, ${told_rate(ms, real_rate, rates)}" }
                 if keep != "" && frames > 10 { let _ = try { std.sys.Fs.write("$keep/${1000 + frames}_${look.knobs.frame.to_u64()}_${out_wide}x$out_high.raw", pixels.clone())? } catch { _ => return 8u8 } }
                 let from = std.perf.now_ns()
                 // What moves may wait for the picture made before it. What only gets clearer shows at once.
@@ -918,7 +939,7 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
                 upload_ns += std.perf.now_ns() - from
             }
             let told = smooth.count(std.perf.now_ns())
-            if told != rates { look.pace = if rates == "" { "${look.pace}$told" } else { look.pace.replace(rates, told) }; rates = told }
+            if told != rates { rates = told }
             if !look.knobs.smooth { let _ = smooth.want(d, false) } else if smooth.trouble != "" { look.rough = smooth.trouble.clone(); look.knobs.smooth = false }
             if smooth.next(d, std.perf.now_ns()) is .Some((p, w_, h_)) { if !sh.upload_external(slot, p.view_of(), w_, h_, ui.PixelOrder.Bgra8) { return 6u8 } }
         }
