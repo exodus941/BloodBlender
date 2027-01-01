@@ -12,8 +12,8 @@ namespace bloodblender
 /// The version of Blood that recipes are built with.
 pub const TOOLS: str = "0.0.30"
 /// Our build of Retina, which makes the light: see `retina.blood`.
-pub const RETINA: str = "1"
-pub const VERSION: str = "1.2.5"
+pub const RETINA: str = "2"
+pub const VERSION: str = "1.2.6"
 priv const RELEASES: str = "https://api.github.com/repos/exodus941/BloodBlender/releases?per_page=20"
 priv const PROGRAM: str = "BloodBlender.exe"
 /// What the window ends with when it wants to be started again.

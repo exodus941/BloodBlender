@@ -44,7 +44,7 @@ priv fn lay_pack(packed: [u8], want: str, folder: str, room: str) needs { std.sy
 // ── Retina ──────────────────────────────────────────────────────────────────
 
 /// What the file with our build of Retina has to be. `python tools/release.py --retina` makes it and writes this.
-pub const RETINA_SHA: str = "d82a1b60a3d148460796bae50c785ddb250667847e31bb31b233d1fb89e77d32"
+pub const RETINA_SHA: str = "1776e0e98ca6f5b764a337ab518b71f9fd6dc1f0e8981d60e3acb8fb933aa100"
 
 /// The file as it came, for EXEs to carry.
 pub fn retina_file() -> str needs { std.sys.Host } { "${state_folder()}\\retina-$RETINA.bin" }
