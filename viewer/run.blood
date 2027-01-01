@@ -702,7 +702,7 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
         if fetcher != 0 && frames % 30 == 0 && Programs.wait(fetcher, 0u32) != 258u32 {
             let _ = Programs.close(fetcher)
             fetcher = 0
-            if Retina.start() is .Some(r) { t.retina.push(r) }
+            if t.retina.len() == 0 { if Retina.start() is .Some(r) { t.retina.push(r) } }
         }
         // ── The helper ──
         if helper != 0 && now_ns - asked_at > 200000000 {
@@ -1046,7 +1046,7 @@ pub fn window(rehearsal: Option<Rehearsal>, start_hidden: bool) -> u8 needs { Ar
     // Retina knows NVIDIA's cards only. Others keep this program's own light, and so does this one until it is there.
     let can = card.get_info().vendor == 0x10DEu32 && std.sys.Env.var("BLOODBLENDER_OWN_LIGHT") is .None
     if can { if Retina.start() is .Some(r) { t.retina.push(r) } }
-    let fetcher: u64 = if can && t.retina.len() == 0 && !look.alone && rehearsal is .None && RETINA_SHA != "" { start_quiet("\"${own_path()}\" --retina") } else { 0 }
+    let fetcher: u64 = if can && (t.retina.len() == 0 || has_old_packs()) && !look.alone && rehearsal is .None && RETINA_SHA != "" { start_quiet("\"${own_path()}\" --retina") } else { 0 }
     if rehearsal is .Some(_) { t.slow = std.text.parse_u64(std.sys.Env.var("BLOODBLENDER_SLOW") ?? "1") catch { _ => 1 } }
     let live = if rehearsal is .Some(_) { scene == "live" } else { !look.alone }
     let line = if live { Line.open() } else { Line.silent() }

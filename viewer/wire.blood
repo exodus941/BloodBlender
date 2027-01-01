@@ -379,9 +379,9 @@ pub fn Stage.take(mut s: Stage, kind: u32, b: [u8]) fails { Bad } {
         s.reel.insert(s.keeping, move all_)
     }
     if kind == HELLO {
-        // A new Blender starts from nothing.
+        // A new scene starts from nothing. Only the counts go on, or the next change could look like the last one.
         let hello = std.json.decode<Hello>(text(b)?) catch { _ => fail Bad.NotJson }
-        s = Stage { hello, shapes: s.shapes + 1, looks: s.looks + 1, paints: s.paints + 1, places: s.places + 1, fogs: s.fogs + 1 }
+        s = Stage { hello, shapes: s.shapes + 1, looks: s.looks + 1, paints: s.paints + 1, places: s.places + 1, fogs: s.fogs + 1, motions: s.motions, wanted: s.wanted }
     } else if kind == MESH {
         let m = read_mesh(b)?
         m.measure()
@@ -572,8 +572,10 @@ test "a mesh of the same name in another file is another mesh" {
     let s = Stage {}
     s.take(MESH, one)?
     let first = s.meshes[0].age
+    s.motions = 3
+    s.take(WANT, [])?
     s.take(HELLO, std.bytes.of_str("{}"))?
-    assert s.meshes.len() == 0
+    assert s.meshes.len() == 0 && s.motions == 3 && s.wanted == 1
     s.take(MESH, one)?
     assert s.meshes[0].name == "m" && s.meshes[0].age != first
 }

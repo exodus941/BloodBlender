@@ -907,6 +907,14 @@ pub fn Tracer.landed(t: Tracer, d: bgpu.Device) -> bool needs { Card } {
 /// Whether the picture so far was lit this way.
 pub fn Tracer.lit_by(t: Tracer, l: Lighting) -> bool { t.light == l }
 
+/// How much of the smoke one sees is this picture's. While it moves that is nearly half. At rest every picture counts the same.
+priv fn haze_part(still: u64) -> f32 { least(1.0 / (still.to_f32() + 1.0), 0.45) }
+
+test "smoke settles at rest and follows when it moves" {
+    assert haze_part(0) == 0.45 && haze_part(1) == 0.45
+    assert haze_part(9) == 0.1 && haze_part(99) < 0.011
+}
+
 /// Adds samples and returns the picture so far: 4 bytes a pixel with blue first, or 8 with red first if it is
 /// deep. Nothing comes back from a take that is not to be read.
 pub fn Tracer.draw(mut t: Tracer, d: bgpu.Device, s: Stage, shot: Shot, light: Lighting, look: Finish, take: Take) -> Vec<u8> needs { Card, Beside } fails { bgpu.Error } {
@@ -1014,7 +1022,7 @@ pub fn Tracer.draw(mut t: Tracer, d: bgpu.Device, s: Stage, shot: Shot, light: L
         shot.up[0], shot.up[1], shot.up[2], 1.0f32,
         shot.ahead[0], shot.ahead[1], shot.ahead[2], shot.half,
         wide.to_f32(), high.to_f32(), (t.turn % 65536).to_f32(), t.samples.to_f32(),
-        light.bounces.to_f32(), each.to_f32(), t.parts[0].light_count.to_f32(), if carried && t.misty && was == shot { 1.0f32 } else { 0.0f32 },
+        light.bounces.to_f32(), each.to_f32(), t.parts[0].light_count.to_f32(), if carried && t.misty && was == shot { haze_part(t.still) } else { 0.0f32 },
         sky[0], sky[1], sky[2], sky[3],
         ground[0], ground[1], ground[2], if !lent { 0.0f32 } else if take.alone { 1.0 } else { 2.0 },
         colour(w.seen, 0), colour(w.seen, 1), colour(w.seen, 2), if w.seen.len() == 3 && !light.studio { 1.0f32 } else { 0.0f32 },

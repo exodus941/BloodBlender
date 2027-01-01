@@ -246,22 +246,27 @@ fn mist_way(o: vec3f, d: vec3f, far: f32) -> f32 {
     return exp(-stopped);
 }
 // What smoke and fire add along a ray, and in w how much of what is behind them still shows.
+// Where the first step of `gas` lies, from 0 to 1, or below 0 for anywhere.
+var<private> lay: f32 = -1.0;
 fn gas(o: vec3f, d: vec3f, far: f32, most_: f32) -> vec4f {
     var s = vec2f(1e9, 0.0); var cell = 1e9;
     for (var k = 0u; k < mists.count.x; k++) { let q = mist_span(k, o, d, far); if (q.y > q.x) { s = vec2f(min(s.x, q.x), max(s.y, q.y)); cell = min(cell, mists.ones[k].more.x); } }
     if (s.y <= s.x) { return vec4f(0.0, 0.0, 0.0, 1.0); }
-    let n = clamp(ceil((s.y - s.x) / cell * 0.8), 8.0, most_); let step_ = (s.y - s.x) / n; let first_ = dice(); let start = first_.x; let whose = u32(first_.y * 1024.0);
+    let n = clamp(ceil((s.y - s.x) / cell * 0.8), 8.0, most_); let step_ = (s.y - s.x) / n; let first_ = dice(); let start = select(first_.x, lay, lay >= 0.0); let whose = u32(first_.y * 1024.0);
     var light = vec3f(0.0); var pass_ = 1.0;
     for (var i = 0.0; i < n; i += 1.0) {
+        // The first and the last step stand for all the way to the end that is theirs. Flames that touch a surface are brightest
+        // there, and with even steps each start would count them differently, which shows as grain.
+        let long = step_ * (1.0 + select(0.0, start - 0.5, i < 0.5) + select(0.0, 0.5 - start, i > n - 1.5));
         let p = o + d * (s.x + (i + start) * step_); var stops = 0.0; var thickest = 0.0; var whole_ = 0u; var throws_ = vec3f(0.0); var glow = vec3f(0.0);
         for (var k = 0u; k < mists.count.x; k++) {
             let c = mist_at(k, p); let much = c.x * mists.ones[k].body.w; stops += much; throws_ += much * mists.ones[k].body.rgb;
             if (much > thickest) { thickest = much; whole_ = k; }
             if (c.y > 0.002) { let h = c.y * 31.0; let j = u32(min(h, 30.0)); glow += mix(mists.ones[k].glow[j].rgb, mists.ones[k].glow[j + 1u].rgb, h - f32(j)); }
         }
-        if (stops * step_ < 0.0005 && glow.x + glow.y + glow.z <= 0.0) { continue; }
-        let stay = exp(-stops * step_);
-        var add = glow * step_;
+        if (stops * long < 0.0005 && glow.x + glow.y + glow.z <= 0.0) { continue; }
+        let stay = exp(-stops * long);
+        var add = glow * long;
         if (stops > 0.0) { add = (glow + throws_ * (poured(p, whose + u32(i)) + air_at(whole_, p))) * (1.0 - stay) / stops; }
         light += pass_ * add; pass_ *= stay;
         if (pass_ < 0.004) { pass_ = 0.0; break; }
@@ -715,9 +720,11 @@ fn veil(@builtin(global_invocation_id) id: vec3u) {
     sheen[i] = vec4f(mix(sheen[i].rgb, shine, 1.0 / (had + 1.0)), 0.0);
     if (had == 0.0) { sheen[i] = vec4f(shine, 0.0); }
     var g = vec4f(0.0, 0.0, 0.0, 1.0);
+    // Each picture starts as far as it can from where the ones before it did, and so does each pixel from its neighbours.
+    lay = fract(52.9829189 * fract(dot(vec2f(id.xy), vec2f(0.06711056, 0.00583715))) + fract(F.size.z * 0.6180339));
     if (mists.count.x > 0u) { let r = aim_at(mid); var far = guide[i].w; if (paint[i].w >= MIRRORED) { far = look(r[0], r[1]).t; } g = gas(r[0], r[1], far, 72.0); }
     if (!(g.x + g.y + g.z < 1e9)) { g = vec4f(0.0, 0.0, 0.0, 1.0); }
-    if (had > 0.0) { g = mix(haze[i], g, 1.0 / (had + 1.0)); } else if (F.opts.w > 0.5) { g = mix(haze[i], g, 0.45); }
+    if (had > 0.0) { g = mix(haze[i], g, 1.0 / (had + 1.0)); } else if (F.opts.w > 0.0) { g = mix(haze[i], g, F.opts.w); }
     haze[i] = g;
     bare[i] = vec4f(bare[i].rgb * g.w + (g.rgb + sheen[i].rgb) / max(bare_paint[i].rgb, vec3f(0.0001)), bare[i].w);
 }

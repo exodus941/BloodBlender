@@ -41,6 +41,47 @@ priv fn lay_pack(packed: [u8], want: str, folder: str, room: str) needs { std.sy
     if marked is .Err(_) { fail Trouble.Broken("It could not be written down") }
 }
 
+// ── Old packs ───────────────────────────────────────────────────────────────
+
+/// Those of our packs among `names` that came before the ones this program uses. Later ones belong to a later program.
+pub fn old_packs(names: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for n in names {
+        let bare = if n.ends_with(".bin") { n[0..n.len - 4].clone() } else { n.clone() }
+        for (kind, now) in [("retina-", RETINA), ("tools-", TOOLS)] {
+            if bare.starts_with(kind) && newer(now, bare[kind.len..bare.len]) { out.push(n.clone()) }
+        }
+    }
+    out
+}
+
+priv fn old_here() -> Vec<str> needs { std.sys.Host } {
+    let names: Vec<str> = []
+    for e in std.sys.Fs.list(state_folder()) catch { _ => return [] } { names.push(e.name.clone()) }
+    old_packs(names)
+}
+
+/// Whether there is something to sweep.
+pub fn has_old_packs() -> bool needs { std.sys.Host } { old_here().len() > 0 }
+
+/// Takes old packs off the disk, once the new one is whole. Windows holds on to a program that runs, so its file goes first:
+/// if that stays, an older window or EXE is using the pack, and all of it stays.
+priv fn sweep() needs { std.sys.Host } {
+    for n in old_here() {
+        let at = "${state_folder()}\\$n"
+        let held = false
+        for p in ["retina.exe", "bin\\blood.exe"] {
+            if here("$at\\$p") { let _ = try { std.sys.Fs.remove("$at\\$p")? }; held = held || here("$at\\$p") }
+        }
+        if !held { let _ = try { std.sys.Fs.remove_tree(at)? } }
+    }
+}
+
+test "only packs from before go" {
+    assert old_packs(["retina-1", "retina-1.bin", "tools-0.0.29", "smooth-265ec7b986ac.dll", "studio", "retina-", "retina-x"]) == ["retina-1", "retina-1.bin", "tools-0.0.29"]
+    assert old_packs(["retina-$RETINA", "retina-$RETINA.bin", "tools-$TOOLS", "retina-999", "tools-99.0.0", "welcome.txt"]).len() == 0
+}
+
 // ── Retina ──────────────────────────────────────────────────────────────────
 
 /// What the file with our build of Retina has to be. `python tools/release.py --retina` makes it and writes this.
@@ -52,8 +93,10 @@ priv fn retina_url() -> str needs { std.sys.Host } { std.sys.Env.var("BLOODBLEND
 
 /// `BloodBlender --retina`: fetches Retina, unless it is there. Nothing depends on it, so nobody is told if it fails.
 pub fn get_retina() -> u8 needs { Web, std.sys.Host } {
-    if here("${retina_folder()}\\whole.txt") { return 0u8 }
-    match try { get_pack(retina_url(), RETINA_SHA, retina_folder(), retina_file(), 200000000, "60 MB")? } { .Ok(_) => 0u8, .Err(_) => 1u8 }
+    if here("${retina_folder()}\\whole.txt") { sweep(); return 0u8 }
+    let done = match try { get_pack(retina_url(), RETINA_SHA, retina_folder(), retina_file(), 200000000, "60 MB")? } { .Ok(_) => 0u8, .Err(_) => 1u8 }
+    if done == 0u8 { sweep() }
+    done
 }
 
 /// Lays out the Retina that an EXE carries, on a computer that has none.
