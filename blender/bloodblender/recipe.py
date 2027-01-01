@@ -625,6 +625,64 @@ def take(data):
     return build(json.loads(data[8 + a + b:] or data[8 + a:8 + a + b]), head["code"], head["hand"], head["folder"])
 
 
+def hdri(s, r):
+    """The recipe's HDRI as a picture in the world, and what the camera sees in its place; or the plain colour alone."""
+    t = s.world.node_tree
+    nodes, links = t.nodes, t.links
+    back = next((n for n in nodes if n.type == "BACKGROUND" and not n.get(TAG)), None) or nodes.new("ShaderNodeBackground")
+    end = next((n for n in nodes if n.type == "OUTPUT_WORLD"), None) or nodes.new("ShaderNodeOutputWorld")
+    back.inputs[0].default_value = (*v3(r["sky"]), 1.0)
+    before = [n.image for n in nodes if n.get(TAG) and n.type == "TEX_ENVIRONMENT" and n.image]
+    for n in [n for n in nodes if n.get(TAG)]:
+        nodes.remove(n)
+    links.new(back.outputs[0], end.inputs["Surface"])
+
+    def made(kind, x, y):
+        n = nodes.new(kind)
+        n[TAG], n.location = "hdri", (back.location.x + x, back.location.y + y)
+        return n
+
+    if r["hdri"]:
+        # Its name says what is in it: a picture that kept its name would count as the one that the window has.
+        name = f"{r['name'][:40]} sky {hashlib.blake2b(json.dumps([r['sky'], r['hdri']]).encode(), digest_size=3).hexdigest()}"
+        w, h = 512, 256
+        up, round_ = ((np.arange(h) + 0.5) / h - 0.5) * np.pi, (0.5 - (np.arange(w) + 0.5) / w) * 2 * np.pi
+        d = np.stack(np.broadcast_arrays(np.cos(up)[:, None] * np.cos(round_), np.cos(up)[:, None] * np.sin(round_), np.sin(up)[:, None]), -1)
+        px = np.ones((h, w, 4), np.float32)
+        px[..., :3] = v3(r["sky"])
+        for g in r["hdri"]:
+            to = np.array(v3(g["toward"]))
+            to = to / np.linalg.norm(to)
+            if g["high"] <= 0:
+                a = 2 * np.degrees(np.arctan2(np.linalg.norm(d - to, axis=-1), np.linalg.norm(d + to, axis=-1))) / g["wide"]
+                much = np.exp(-a * a)
+            else:
+                flat = math.hypot(to[0], to[1])
+                side = np.array((1.0, 0.0, 0.0) if flat < 1e-4 else (-to[1] / flat, to[0] / flat, 0.0))
+                x, y, z = d @ side, d @ np.cross(to, side), d @ to
+                far = np.maximum(abs(np.degrees(np.arctan2(x, z))) / (g["wide"] / 2), abs(np.degrees(np.arctan2(y, np.hypot(x, z)))) / (g["high"] / 2))
+                much = np.clip((1 - far) / max(g["soft"], 0.02), 0, 1)
+                much = much * much * (3 - 2 * much)
+            px[..., :3] += much[..., None] * np.array(v3(g["color"]))
+        image = bpy.data.images.new(name, w, h, float_buffer=True)
+        image.pixels.foreach_set(px.ravel())
+        image.update()
+        image.pack()
+        env = made("ShaderNodeTexEnvironment", -320, 0)
+        env.image = image
+        links.new(env.outputs["Color"], back.inputs["Color"])
+    for i in before:
+        if not i.users:
+            bpy.data.images.remove(i)
+    if r["behind"]:
+        path, seen, mix = made("ShaderNodeLightPath", 0, 360), made("ShaderNodeBackground", 0, -160), made("ShaderNodeMixShader", 220, 0)
+        seen.inputs[0].default_value = (*v3(r["behind"][0]), 1.0)
+        links.new(path.outputs["Is Camera Ray"], mix.inputs[0])
+        links.new(back.outputs[0], mix.inputs[1])
+        links.new(seen.outputs[0], mix.inputs[2])
+        links.new(mix.outputs[0], end.inputs["Surface"])
+
+
 def build(r, code, hand, folder):
     window = bpy.context.window_manager.windows[0]
     s = next((x for x in bpy.data.scenes if x.get(NAME) == r["name"]), None)
@@ -638,10 +696,6 @@ def build(r, code, hand, folder):
     had, have = json.loads(s[DEF]), {}
     window.scene = s
     s.render.fps, s.render.fps_base, s.frame_start, s.frame_end = r["fps"], 1.0, 1, r["frames"]
-    back = next((n for n in s.world.node_tree.nodes if n.type == "BACKGROUND"), None)
-    if back:
-        back.inputs[0].default_value = (*v3(r["sky"]), 1.0)
-
     def other(kind, x, name):
         """Whether it is not as it was the last time it was built."""
         k, text = f"{kind}:{name}", json.dumps(x, sort_keys=True)
@@ -655,6 +709,8 @@ def build(r, code, hand, folder):
     added = {c.split("\0")[-1] for c in touched if c.startswith(("part\0", "thing\0", "lamp\0"))}
     touched = {c.split("\0")[1] for c in touched if "\0" in c}
     graphs = {g["on"] for g in r["graphs"]}
+    if other("world", [r["sky"], r["hdri"], r["behind"]], "") or "world" in touched or "dark" in touched:
+        hdri(s, r)
     for m in r["stuff"]:
         x = own(bpy.data.materials, s, m["name"])
         if f"material:{m['name']}" not in graphs and (other("stuff", m, m["name"]) or m["name"] in touched or f"material:{m['name']}" in touched or x is None):

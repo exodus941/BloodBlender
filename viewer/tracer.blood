@@ -175,6 +175,8 @@ pub struct Tracer {
     /// The sky's picture, at its own size and with light of any strength, and its name and age.
     priv heaven: Vec<bgpu.Texture> = []
     priv heaven_is: Vec<(str, u64)> = []
+    /// Where in it the light is, for rays to go there.
+    priv spots: Vec<bgpu.Buffer> = []
     /// The trace pass, the blur steps, then the finish.
     priv groups: Vec<bgpu.BindGroup> = []
     priv shapes: u64 = 0
@@ -222,6 +224,9 @@ priv fn filled(d: bgpu.Device, move label: str, data: [u8], more: u64) -> bgpu.B
 pub fn most(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
 pub fn least(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
 pub fn most_u64(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
+/// The next picture starts without the light of those before it.
+pub fn Tracer.forget(mut t: Tracer) { t.past = false }
 
 pub fn Tracer.new(d: bgpu.Device) -> Tracer needs { Card, std.Unsafe } {
     // Every loop counts to a fixed limit, so the guard against endless ones is left out.
@@ -366,8 +371,41 @@ priv fn Tracer.load_sky(mut t: Tracer, d: bgpu.Device, s: Stage) needs { Card } 
     t.heaven = [d.create_texture(label: "sky", size: size, format: .Rgb9e5Ufloat, usage: bgpu_types.TextureUsages.TEXTURE_BINDING | bgpu_types.TextureUsages.COPY_DST)]
     let blank: Vec<u8> = [0u8, 0u8, 0u8, 0u8]
     d.write_texture(t.heaven[0].as_image_copy(), if at is .Some(i) { s.pictures[i].rgba.clone() } else { blank }, .{ bytes_per_row: .Some(w * 4u32), rows_per_image: .Some(h) }, size)
+    for old in t.spots { d.destroy(old) }
+    t.spots = [filled(d, "spots", bgpu.bytes_of(if at is .Some(i) { shares(s.pictures[i].wide.to_u64(), s.pictures[i].high.to_u64(), s.pictures[i].rgba) } else { Vec.filled(2048, 0.0f32) }), 0)]
     t.heaven_is = now
 }
+
+/// The sky in 64 by 32 cells from the lowest row up: how much of all its light is in each and in those before it. A tenth is
+/// shared out evenly, so that no place is left out for good.
+priv fn shares(wide: u64, high: u64, rgba: [u8]) -> Vec<f32> {
+    let (sum, all): (Vec<f32>, f32) = (Vec.filled(2048, 0.0f32), 0.0)
+    for y in 0..high {
+        // Rows near the poles are short ones.
+        let size = std.f32.cos(((y.to_f32() + 0.5) / high.to_f32() - 0.5) * 3.14159265)
+        let row = y * 32 / high * 64
+        for x in 0..wide {
+            let k = (y * wide + x) * 4
+            let q = rgba[k].to_u32() | (rgba[k + 1].to_u32() << 8u32) | (rgba[k + 2].to_u32() << 16u32) | (rgba[k + 3].to_u32() << 24u32)
+            if q == 0u32 { continue }
+            let e = (q >> 27u32).to_u64()
+            let one = ((q & 511u32).to_f32() * 0.3 + ((q >> 9u32) & 511u32).to_f32() * 0.6 + ((q >> 18u32) & 511u32).to_f32() * 0.1) * POWERS[e] * size
+            sum[row + x * 64 / wide] += one
+            all += one
+        }
+    }
+    let upto: f32 = 0.0
+    for i in 0..2048u64 {
+        let r = (i / 64).to_f32()
+        let even = (std.f32.sin(((r + 1.0) / 32.0 - 0.5) * 3.14159265) - std.f32.sin((r / 32.0 - 0.5) * 3.14159265)) / 128.0
+        upto += if all > 0.0 { sum[i] / all * 0.9 + even * 0.1 } else { even }
+        sum[i] = upto
+    }
+    sum[2047] = 1.0
+    sum
+}
+/// 2 to the power of -24 to 7.
+priv const POWERS: [f32; 32] = [5.960464477539e-08, 1.192092895508e-07, 2.384185791016e-07, 4.768371582031e-07, 9.536743164062e-07, 1.907348632812e-06, 3.814697265625e-06, 7.629394531250e-06, 1.525878906250e-05, 3.051757812500e-05, 6.103515625000e-05, 1.220703125000e-04, 2.441406250000e-04, 4.882812500000e-04, 9.765625000000e-04, 1.953125000000e-03, 3.906250000000e-03, 7.812500000000e-03, 0.015625, 0.03125, 0.0625, 0.125, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0]
 
 /// `p` stretched to a square of `edge`, smoothly.
 priv fn resize(p: Picture, edge: u64) -> Vec<u8> {
@@ -757,6 +795,7 @@ priv fn Tracer.tie(mut t: Tracer, d: bgpu.Device) needs { Card } {
         .{ binding: 22, resource: q.mixed_paint.as_entire_binding() },
         .{ binding: 23, resource: q.sheen.as_entire_binding() },
         .{ binding: 25, resource: t.mists[1].as_entire_binding() },
+        .{ binding: 26, resource: t.spots[0].as_entire_binding() },
     ]
     groups.push(d.create_bind_group(layout: d.get_bind_group_layout(t.trace, 0u32), entries: those(all_, t.reads.0)))
     groups.push(d.create_bind_group(layout: d.get_bind_group_layout(t.carry, 0u32), entries: [
@@ -1100,15 +1139,25 @@ test "a fire is a lamp of 20 numbers, and its places among the flames are where 
     assert l[63] == 1.0
 }
 
+test "rays go where an HDRI is bright" {
+    // 64 by 32 pixels, all dark but one: 1.0 in each colour, in row 20 and column 5.
+    let p: Vec<u8> = Vec.filled(64 * 32 * 4, 0u8)
+    let q: u32 = 256u32 | (256u32 << 9u32) | (256u32 << 18u32) | (16u32 << 27u32)
+    for k in 0..4u32 { p[(20 * 64 + 5) * 4 + k.to_u64()] = ((q >> (k * 8u32)) & 255u32).to_u8() }
+    let s = shares(64, 32, p)
+    let at: u64 = 20 * 64 + 5
+    assert s.len() == 2048 && s[2047] == 1.0 && s[at] - s[at - 1] > 0.9 && s[at + 1] - s[at] < 0.001 && s[at + 1] > s[at]
+}
+
 test "each pass gets the buffers that its code reads" {
     let sorted = reads_of(TRACE_WGSL, "trace")
     let n: u32 = 0
     for x in sorted { n = n | (1u32 << x) }
     // 0 to 19, the sky and the light in the smoke, and not what `veil` writes.
-    assert sorted.len() == 22 && n == 0x030fffffu32
+    assert sorted.len() == 23 && n == 0x070fffffu32
     let veil: u32 = 0
     for x in reads_of(TRACE_WGSL, "veil") { veil = veil | (1u32 << x) }
-    for x in [0u32, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 18, 19, 20, 21, 22, 23, 24, 25] { assert veil & (1u32 << x) != 0u32 }
+    for x in [0u32, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 18, 19, 20, 21, 22, 23, 24, 25, 26] { assert veil & (1u32 << x) != 0u32 }
     assert veil & ((1u32 << 8u32) | (1u32 << 14u32) | (1u32 << 16u32)) == 0u32
     let small = "@group(0) @binding(3) var<storage, read> cows: array<u32>;\n@group(0) @binding(5) var grass: sampler;\nfn eat() { let a = b.grass; } // grass\nfn go() {\n    eat(); let x = cows[1];\n}\n"
     assert reads_of(small, "go") == [3u32]

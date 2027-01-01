@@ -7,9 +7,9 @@
 An AI writes a scene as Blood code. It plays at once in a live, ray traced window, and lands in Blender as ordinary, editable
 things. Change something in Blender or in the window, and it changes everywhere.
 
-![A flower of red metal petals and chrome balls between four fire bowls, playing in BloodBlender's window](docs/bloom-window.png)
+![A flower of red metal petals and copper balls between four fire bowls, playing in BloodBlender's window](docs/bloom-window.png)
 
-An AI wrote this scene as Blood code: 276 objects, 1,300 embers and four fires. It plays here with no Blender open, and becomes
+An AI wrote this scene as Blood code: 274 objects, 1,300 embers and four fires. It plays here with no Blender open, and becomes
 ordinary Blender objects as soon as one is linked.
 
 ## Why
@@ -63,7 +63,7 @@ It works while BloodBlender is open, with Blender or without.
 | `read_code` | The code as it is now, with what you changed in Blender at its end |
 | `see` | Shows the AI the picture, at any frame |
 
-Ask for something, and the AI writes it: objects, materials, lamps, cameras and keyframes, particles that glow and cool down,
+Ask for something, and the AI writes it: objects, materials, lamps, HDRIs, cameras and keyframes, particles that glow and cool down,
 fire, smoke and explosions. What only Blender draws, such as a modifier or a node tree, shows once Blender is linked.
 
 - **It goes to Blender by itself** if Blender is linked, and when you link it. Each recipe gets a scene of its own, and nothing
@@ -162,6 +162,8 @@ what changed, checks it against GitHub's checksum, and renews itself and the add
 - Cloth on a mesh of more than 5,000 faces is worked out on a simpler copy, which your full mesh follows. The Simulate
   tab tells you when that happens.
 - Smoke and fire show here if they come from files, as this program's own do. Volumes made by nodes show only in Blender.
+- The code of an AI cannot bring files. Its HDRIs are made of glows and studio panels. Pictures, HDRIs and fonts that are open in
+  your Blender file it can use by name, once Blender is linked.
 - A scene that an AI wrote has at most 20,000 objects, 20,000 particles in a swarm and 8 fires. `kit` has all its limits.
 - Hair in the Simulate tab needs Blender 5.3 or later.
 - Tested on NVIDIA cards only so far.

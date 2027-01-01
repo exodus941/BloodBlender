@@ -135,12 +135,24 @@ pub fn moving(path: str, keys: Vec<(f32, f32)>) -> Set {
 /// left handle's frame and value, and the right one's.
 @derive(std.Json) pub struct Curve { pub on: str = "", pub path: str = "", pub index: u32 = 0, pub how: str = "BEZIER", pub points: Vec<f32> = [] }
 
+/// A light in an HDRI. `toward` is where it stands, seen from the middle of the scene. Without `high` it is a glow that fades
+/// from its middle out, with a third of its strength left `wide` degrees away. With `high` it is a studio panel with edges,
+/// `wide` by `high` degrees, and `soft` is how much of it its edges take, 0 to 1. Polished things need panels: metal looks like
+/// metal by what it mirrors, such as a wide one above and tall narrow strips at the sides, with dark between them. `color` goes
+/// beyond 1 for a strong one: 2 to 8 lights a scene by itself.
+@derive(std.Json) pub struct Glow { pub toward: V = V { x: 0.0, y: 0.0, z: 1.0 }, pub wide: f32 = 30.0, pub high: f32 = 0.0, pub soft: f32 = 0.15, pub color: V = V { x: 1.0, y: 1.0, z: 1.0 } }
+
 @derive(std.Json) pub struct Scene {
     pub name: str = "Recipe"
     pub fps: u32 = 30
     pub frames: u32 = 120
     /// The world's colour, which lights everything evenly.
     pub sky: V = V { x: 0.05, y: 0.05, z: 0.06 }
+    /// An HDRI, made of glows on top of `sky`. It lights the scene and shows in everything that shines, often with no lamp at
+    /// all. Give its glows colours of one kind, and the whole scene has a character.
+    pub hdri: Vec<Glow> = []
+    /// What the camera sees behind everything, if that is not to be the sky itself: push one colour, such as black.
+    pub behind: Vec<V> = []
     pub stuff: Vec<Stuff> = []
     pub things: Vec<Thing> = []
     pub swarms: Vec<Swarm> = []
@@ -195,6 +207,7 @@ pub fn Scene.dark(mut s: Scene, sky: V) { s.sky = sky }
 // ── What Blender asks of a scene ───────────────────────────────────────────
 
 pub const MOST_FRAMES: u32 = 20000
+pub const MOST_GLOWS: u64 = 32
 pub const MOST_THINGS: u64 = 20000
 pub const MOST_PARTICLES: u32 = 20000
 pub const MOST_NUMBERS: u64 = 6000000
@@ -208,6 +221,7 @@ pub fn limits() -> str {
 - All numbers together (3 for each place and 2 more for each ember on each step, 9 for a key, 3 for a corner): $MOST_NUMBERS. 20000 particles fit for 100 frames, 1000 embers for 1200.
 - Keys and camera shots go up in frames, never two on one. No number is beyond a million, and none comes from dividing by nothing.
 - A material, parent or fire names what is in the same scene. Nothing is its own parent.
+- hdri up to $MOST_GLOWS glows, each 1 to 180 degrees wide and 0 to 180 high, soft 0 to 1, with colours from 0 to 1000; behind takes one colour at most.
 - bevel is for cubes, 0 to 1. Corners and faces are for shape mesh, 3 corners or more to a face. A swarm cannot be of meshes.
 - Each step of a swarm has as many places as the first. With glowing, every step has a size (0 or more) and a heat (0 to 1) for each.
 - A fire: one for each thing; height 1 to 12, wild 0 to 2, smoke 0 to 4, burst 1 to 9, detail 5 to 30. It starts on frame 1, from a closed shape, and does not follow one that moves. Each takes some seconds to work out, once.
@@ -216,6 +230,7 @@ pub fn limits() -> str {
 
 priv fn fine(x: f32) -> bool { x > -1000000.0 && x < 1000000.0 }
 priv fn V.fine(a: V) -> bool { fine(a.x) && fine(a.y) && fine(a.z) }
+priv fn V.light(a: V) -> bool { a.x >= 0.0 && a.x <= 1000.0 && a.y >= 0.0 && a.y <= 1000.0 && a.z >= 0.0 && a.z <= 1000.0 }
 
 pub const SHAPES: [str; 7] = ["cube", "ball", "cone", "tube", "ring", "plane", "mesh"]
 
@@ -253,6 +268,16 @@ pub fn Scene.faults(s: Scene) -> Vec<str> {
     if s.fps == 0u32 || s.fps > 240u32 { out.push("fps must be 1 to 240, not ${s.fps}.") }
     if s.things.len() == 0 && s.swarms.len() == 0 { out.push("There is nothing in the scene. Push things or swarms.") }
     if s.things.len() > MOST_THINGS { out.push("${s.things.len()} things are too many for Blender to edit well. $MOST_THINGS is the most; use a swarm for more.") }
+    if s.hdri.len() > MOST_GLOWS { out.push("hdri has ${s.hdri.len()} glows, and $MOST_GLOWS is the most.") }
+    if s.behind.len() > 1 { out.push("behind takes one colour, not ${s.behind.len()}.") }
+    for c in s.behind { if !c.light() { out.push("behind needs a colour from 0 to 1000.") } }
+    for i in 0..s.hdri.len() {
+        let g = s.hdri[i]
+        if !g.toward.fine() || g.toward.x * g.toward.x + g.toward.y * g.toward.y + g.toward.z * g.toward.z < 0.000001 { out.push("Glow $i of hdri points nowhere.") }
+        if !(g.wide >= 1.0 && g.wide <= 180.0) { out.push("Glow $i of hdri must be 1 to 180 degrees wide, not ${g.wide}.") }
+        if !(g.high >= 0.0 && g.high <= 180.0 && g.soft >= 0.0 && g.soft <= 1.0) { out.push("Glow $i of hdri: high is 0 to 180 degrees, and soft 0 to 1.") }
+        if !g.color.light() { out.push("Glow $i of hdri needs a colour from 0 to 1000.") }
+    }
     for m in s.stuff {
         named(m.name, "material", mut stuffs, mut out)
         if !m.color.fine() || !fine(m.metal) || !fine(m.rough) || !fine(m.clear) || !fine(m.glow) { out.push("Material \"${m.name}\" has a number that is none.") }

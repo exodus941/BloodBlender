@@ -273,9 +273,70 @@ priv fn ember_grid(w: kit.Swarm, step: u64, i: u64) -> Grid {
 }
 
 /// Puts a recipe's scene on the stage, in the place of what was there. It has no `faults`.
+priv const SKY_WIDE: u64 = 512
+
+/// A recipe's HDRI, all round from the lowest row up, as `hdri` in `recipe.py` makes it for Blender.
+priv fn sky_of(r: kit.Scene, wide: u64) -> Vec<u32> {
+    let high = wide / 2
+    let out: Vec<u32> = Vec.with_capacity(wide * high)
+    let ways: Vec<kit.V> = []
+    for g in r.hdri { ways.push(g.toward.mul(1.0 / g.toward.length())) }
+    for y in 0..high {
+        let up = ((y.to_f32() + 0.5) / high.to_f32() - 0.5) * 3.14159265
+        for x in 0..wide {
+            let round = (0.5 - (x.to_f32() + 0.5) / wide.to_f32()) * 6.2831853
+            let d = kit.v(std.f32.cos(up) * std.f32.cos(round), std.f32.cos(up) * std.f32.sin(round), std.f32.sin(up))
+            let c = r.sky
+            for i in 0..ways.len() { c = c.add(r.hdri[i].color.mul(glow_at(r.hdri[i], ways[i], d))) }
+            out.push(nine_bits(c))
+        }
+    }
+    out
+}
+
+/// How much of a glow comes from `d`. `w` is where it stands.
+priv fn glow_at(g: kit.Glow, w: kit.V, d: kit.V) -> f32 {
+    if g.high <= 0.0 {
+        // The angle between the two, sound for small ones too.
+        let a = 2.0 * std.f32.atan2(d.sub(w).length(), d.add(w).length()) * 57.29578 / g.wide
+        return std.f32.exp(-a * a)
+    }
+    // Degrees to the side and up from the panel's middle. One straight above has Y for its upper edge.
+    let flat = std.f32.sqrt(w.x * w.x + w.y * w.y)
+    let side = if flat < 0.0001 { kit.v(1.0, 0.0, 0.0) } else { kit.v(-w.y / flat, w.x / flat, 0.0) }
+    let up = kit.v(w.y * side.z - w.z * side.y, w.z * side.x - w.x * side.z, w.x * side.y - w.y * side.x)
+    let (x, y, z) = (d.dot(side), d.dot(up), d.dot(w))
+    let far = most((std.f32.atan2(x, z) * 57.29578).abs() / (g.wide * 0.5), (std.f32.atan2(y, std.f32.sqrt(x * x + z * z)) * 57.29578).abs() / (g.high * 0.5))
+    let t = least(most((1.0 - far) / most(g.soft, 0.02), 0.0), 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Light of any strength in four bytes: nine bits for each colour, and five for the strength they share.
+priv fn nine_bits(c: kit.V) -> u32 {
+    let top = most(c.x, most(c.y, c.z))
+    if top <= 0.0 { return 0u32 }
+    let (e, scale): (i32, f32) = (-15i32, 1.0 / 32768.0)
+    while e < 16i32 && top >= scale { e += 1i32; scale *= 2.0 }
+    nine(c.x, scale) | (nine(c.y, scale) << 9u32) | (nine(c.z, scale) << 18u32) | ((e + 15i32).to_u32() << 27u32)
+}
+priv fn nine(x: f32, scale: f32) -> u32 { least(x / scale * 512.0 + 0.5, 511.0).to_u32() }
+/// The other way: how strong one of the three colours is.
+priv fn strength(q: u32, k: u32) -> f32 { ((q >> (k * 9u32)) & 511u32).to_f32() * std.f32.pow(2.0, (q >> 27u32).to_f32() - 24.0) }
+
 pub fn Stage.perform(mut s: Stage, r: kit.Scene) fails { Bad } {
     s.take(HELLO, std.bytes.of_str(std.json.encode(Hello { app: "Recipe", file: r.name.clone() })))?
-    let scene = Scene { name: r.name.clone(), world: World { color: [r.sky.x, r.sky.y, r.sky.z] }, active: "Camera", output: [1920u32, 1080], size: [1920u32, 1080, 100] }
+    let world = World { color: [r.sky.x, r.sky.y, r.sky.z] }
+    if r.hdri.len() > 0 {
+        world.image = "${r.name} sky"
+        world.hdr = true
+        let b = named_bytes(world.image)
+        put_u32(mut b, SKY_WIDE.to_u32())
+        put_u32(mut b, (SKY_WIDE / 2).to_u32())
+        for x in sky_of(r, SKY_WIDE) { put_u32(mut b, x) }
+        s.take(IMAGE, b.view_of())?
+    }
+    if r.behind.len() > 0 { let c = r.behind[0]; world.seen = [c.x, c.y, c.z] }
+    let scene = Scene { name: r.name.clone(), world: move world, active: "Camera", output: [1920u32, 1080], size: [1920u32, 1080, 100] }
     // Material 0 is for what wears none.
     scene.materials.push(Material {})
     for m in r.stuff {
@@ -455,6 +516,18 @@ test "shapes are closed, face outwards, and have Blender's size" {
         let want: f32 = match shape { "cube" => if bevel > 0.0 { 7.6 } else { 8.0 }, "ball" => 4.14, "cone" => 2.09, "tube" => 6.27, _ => 1.22 }
         assert (volume - want).abs() < want * 0.03 && (far - if shape == "ring" { 1.25 } else { 1.0 }).abs() < 0.001
     }
+}
+
+test "an HDRI is brightest where its glow stands, and keeps its colours" {
+    let c = nine_bits(kit.v(5.0, 1.25, 0.1))
+    assert (strength(c, 0u32) - 5.0).abs() < 0.01 && (strength(c, 1u32) - 1.25).abs() < 0.01 && (strength(c, 2u32) - 0.1).abs() < 0.01 && nine_bits(kit.v(0.0, 0.0, 0.0)) == 0u32
+    // Along Y, a quarter of the way in from the left, halfway up: the middle of the picture lies along X.
+    let r = kit.Scene { name: "Dusk", sky: kit.v(0.0, 0.0, 0.0), hdri: [kit.Glow { toward: kit.v(0.0, 3.0, 0.0), wide: 20.0, color: kit.v(4.0, 2.0, 0.5) }], behind: [kit.v(0.0, 0.0, 0.0)] }
+    let p = sky_of(r, 64)
+    assert p.len() == 64 * 32 && (strength(p[16 * 64 + 16], 0u32) - 4.0).abs() < 0.25 && strength(p[16 * 64 + 48], 0u32) < 0.001
+    // A strip 10 by 60 degrees: 20 degrees up it is still there, 20 to the side it is not.
+    let strip = kit.Glow { toward: kit.v(1.0, 0.0, 0.0), wide: 10.0, high: 60.0 }
+    assert glow_at(strip, strip.toward, kit.v(0.94, 0.0, 0.342)) == 1.0 && glow_at(strip, strip.toward, kit.v(0.94, 0.342, 0.0)) == 0.0 && glow_at(strip, strip.toward, kit.v(-1.0, 0.0, 0.0)) == 0.0
 }
 
 test "a recipe plays on the stage" {

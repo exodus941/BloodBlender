@@ -82,6 +82,8 @@ struct Mists { count: vec4u, ones: array<Mist> }
 @group(0) @binding(23) var<storage, read_write> sheen: array<vec4f>;
 // The light that fires and the things around throw into smoke, in 8 x 8 x 16 cells for each box; w how many pictures are in it.
 @group(0) @binding(25) var<storage, read_write> air: array<vec4f>;
+// Where the light of an HDRI is: 64 by 32 cells from the lowest row up, each with the share of all light in it and those before.
+@group(0) @binding(26) var<storage, read> spots: array<f32>;
 
 // Whether the last picture has light for the surface a pixel shows now.
 fn known(i: u32) -> bool {
@@ -300,14 +302,16 @@ fn thrown(p: vec3f) -> vec3f {
     let r = dice(); let z = r.x * 2.0 - 1.0; let side = sqrt(max(0.0, 1.0 - z * z)); let to = vec3f(side * cos(2.0 * PI * r.y), side * sin(2.0 * PI * r.y), z);
     let h = look(p, to);
     if (h.t < 0.0) { return vec3f(0.0); }
+    let w = onward(h, -to); let from_sky = w.keep * sky(normalize(w.d)) * open_way(h.at + h.face * select(h.gap, -h.gap, w.through), normalize(w.d), 100000.0, true);
     // A lamp mirrored in metal would be a speck.
-    return min(h.glow + lamp(h, -to), vec3f(4.0)) * mist_way(p, to, h.t);
+    return min(h.glow + lamp(h, -to) + from_sky, vec3f(4.0)) * mist_way(p, to, h.t);
 }
 // The light that falls on a point in the air, the same from all sides: one piece of sky by chance, and one lamp. Points along
 // a ray take the lamps in turn, which is far less grainy than chance.
 fn poured(p: vec3f, whose: u32) -> vec3f {
     let r = dice(); let z = r.x * 2.0 - 1.0; let side = sqrt(max(0.0, 1.0 - z * z)); let up = vec3f(side * cos(2.0 * PI * r.y), side * sin(2.0 * PI * r.y), z);
-    var sum = sky(up) * open_way(p, up, 100000.0, true);
+    var sum = vec3f(0.0);
+    if (F.sky.w >= 0.0) { let s = skyward(); if (s.pdf > 0.0) { sum = sky(s.d) / (4.0 * PI * s.pdf) * open_way(p, s.d, 100000.0, true); } } else { sum = sky(up) * open_way(p, up, 100000.0, true); }
     let count = u32(F.opts.z);
     if (count > 0u) {
         // Four lamps are weighed, and the one is asked that gives most there, more or less: one taken blindly would be grain.
@@ -447,12 +451,61 @@ fn facet(v: vec3f, a: f32, u: vec2f) -> vec3f {
     return normalize(vec3f(a * n.xy, max(0.0001, n.z)));
 }
 
-struct Way { d: vec3f, keep: vec3f, through: bool }
+// A way to the HDRI, picked by how much light comes from there, and how likely it was for its size. By plain chance a ray would
+// find a small bright panel now and then only, and the calming would take its light for stray dots.
+struct Ray4 { d: vec3f, pdf: f32 }
+fn skyward() -> Ray4 {
+    let r = dice(); var low = 0u; var high = 2047u;
+    for (var i = 0; i < 11; i++) { let mid = (low + high) / 2u; if (spots[mid] < r.x) { low = mid + 1u; } else { high = mid; } if (low >= high) { break; } }
+    let part = spots[low] - select(0.0, spots[max(low, 1u) - 1u], low > 0u); let row = f32(low / 64u);
+    let z0 = sin((row / 32.0 - 0.5) * PI); let z1 = sin(((row + 1.0) / 32.0 - 0.5) * PI); let z = mix(z0, z1, r.y);
+    let round_ = (0.5 - (f32(low % 64u) + r.z) / 64.0) * 2.0 * PI; let flat_ = sqrt(max(0.0, 1.0 - z * z));
+    return Ray4(vec3f(flat_ * cos(round_), flat_ * sin(round_), z), part / max((z1 - z0) * 2.0 * PI / 64.0, 1e-7));
+}
+// Whether the light of the HDRI on all of a surface is asked for directly. A smooth shine finds it better by itself.
+fn wide_shine(h: Hit) -> bool { return h.rough > 0.3 && h.coat <= 0.0 && h.clear <= 0.0; }
+fn heaven_on(h: Hit, v: vec3f) -> vec3f {
+    if (F.sky.w < 0.0) { return vec3f(0.0); }
+    let all_shine = wide_shine(h); let plain = h.color * (1.0 - h.metal) * (1.0 - h.clear) * (1.0 - h.coat * schlick(vec3f(0.04), max(dot(h.n, v), 0.0)).x) / PI;
+    if (!all_shine && max(plain.x, max(plain.y, plain.z)) < 0.0005) { return vec3f(0.0); }
+    // Eight are weighed by what they would give, as many a bright place is behind the surface, and one of them is asked.
+    var all_ = 0.0; var much = 0.0; var best = vec3f(0.0); var way = vec3f(0.0); var pick = vec4f(0.0);
+    for (var k = 0u; k < 8u; k++) {
+        if (k % 4u == 0u) { pick = dice(); }
+        let s = skyward(); let nl = dot(h.n, s.d);
+        if (nl <= 0.0 || dot(h.face, s.d) <= 0.0 || s.pdf <= 0.0) { continue; }
+        var gives: vec3f;
+        if (all_shine) { gives = throws(h, v, s.d); } else { gives = plain * (1.0 - schlick(straight_on(h), max(dot(v, normalize(v + s.d)), 0.0))) * nl; }
+        gives *= sky(s.d) / s.pdf; let w = gives.x * 0.3 + gives.y * 0.6 + gives.z * 0.1;
+        if (!(w > 0.0)) { continue; }
+        all_ += w;
+        if (pick[k % 4u] * all_ < w) { best = gives; way = s.d; much = w; }
+    }
+    if (much <= 0.0) { return vec3f(0.0); }
+    return best * (all_ / much / 8.0) * open_way(h.at + h.face * h.gap, way, 100000.0, true);
+}
+// The way on from a surface under an HDRI: four are tried, and one that leads to something bright is likelier taken.
+fn onward_lit(h: Hit, v: vec3f) -> Way {
+    if (F.sky.w < 0.0 || h.rough < 0.06) { return onward(h, v); }
+    let known_ = wide_shine(h); let pick = dice(); var best: Way; var all_ = 0.0; var much = 0.0;
+    for (var k = 0; k < 4; k++) {
+        let w = onward(h, v); let keep = w.keep.x * 0.3 + w.keep.y * 0.6 + w.keep.z * 0.1; var there_ = 0.3 * F.sky.x;
+        if (!w.matte && !known_) { let c = sky(normalize(w.d)); there_ += c.x * 0.3 + c.y * 0.6 + c.z * 0.1; }
+        let g = keep * there_; if (k == 0) { best = w; best.keep = vec3f(0.0); }
+        if (!(g > 0.0)) { continue; }
+        all_ += g;
+        if (pick[k] * all_ < g) { best = w; much = g; }
+    }
+    if (much > 0.0) { best.keep *= all_ / much / 4.0; }
+    return best;
+}
+
+struct Way { d: vec3f, keep: vec3f, through: bool, matte: bool }
 
 // Where the light goes next, and how much of it.
 fn onward(h: Hit, v: vec3f) -> Way {
     let r = dice(); let basis = frame_of(h.n); let lv = max(transpose(basis) * v, vec3f(-1.0, -1.0, 0.001));
-    var w: Way; w.through = false; w.keep = vec3f(1.0);
+    var w: Way; w.through = false; w.matte = false; w.keep = vec3f(1.0);
     let cf = h.coat * schlick(vec3f(0.04), lv.z).x;
     if (r.w < cf) {
         let a = max(h.coat_rough * h.coat_rough, 0.002); let l = reflect(-lv, facet(lv, a, r.xy));
@@ -462,7 +515,10 @@ fn onward(h: Hit, v: vec3f) -> Way {
     let u = (r.w - cf) / max(1.0 - cf, 0.0001);
     let a = max(h.rough * h.rough, 0.002); let m = facet(lv, a, r.xy); let c = max(dot(lv, m), 0.0);
     let f0 = straight_on(h); let f = schlick(f0, c);
-    let p = clamp(max(f.x, max(f.y, f.z)), 0.05, 1.0);
+    // As often as the shine is the larger part of what comes back. On a dark floor nearly all of it is, and a path that took the
+    // shine only now and then would leave sparkles there.
+    let glint = max(f.x, max(f.y, f.z)); let base = (1.0 - glint) * (1.0 - h.metal) * max(h.color.x, max(h.color.y, h.color.z));
+    let p = clamp(glint / max(glint + base, 0.0001), 0.05, 0.95);
     let shiny = select(p, 1.0, h.metal > 0.999);
     if (u < shiny) {
         let l = reflect(-lv, m);
@@ -478,12 +534,12 @@ fn onward(h: Hit, v: vec3f) -> Way {
         w.d = basis * l; w.keep = h.color * rest;
         return w;
     }
-    w.d = basis * vec3f(disc(r2.xy), sqrt(max(0.0, 1.0 - r2.x))); w.keep = h.color * rest;
+    w.d = basis * vec3f(disc(r2.xy), sqrt(max(0.0, 1.0 - r2.x))); w.keep = h.color * rest; w.matte = true;
     return w;
 }
 
 fn follow(o_: vec3f, d_: vec3f, first: Hit) -> vec3f {
-    var o = o_; var d = d_; var light = vec3f(0.0); var keep = vec3f(1.0); var h = first; var mirror = false;
+    var o = o_; var d = d_; var light = vec3f(0.0); var keep = vec3f(1.0); var h = first; var mirror = false; var asked = false;
     for (var b = 0; b <= i32(F.opts.x); b++) {
         // `veil` draws the smoke between the eye and the first thing. A mirror shows it too; for the rest it is only in
         // the way, because a fire is among the lamps.
@@ -493,11 +549,13 @@ fn follow(o_: vec3f, d_: vec3f, first: Hit) -> vec3f {
         }
         // `veil` adds what the eye itself sees of it.
         if (b > 0) { light += keep * h.before; }
-        if (h.t < 0.0) { if (b == 0 && F.seen.w > 0.5) { light += keep * F.seen.rgb; } else { light += keep * sky(d); } break; }
+        if (h.t < 0.0) { if (b == 0 && F.seen.w > 0.5) { light += keep * F.seen.rgb; } else if (!asked) { light += keep * sky(d); } break; }
         light += keep * h.glow;
         if (b == i32(F.opts.x)) { break; }
-        light += keep * lamp(h, -d);
-        let w = onward(h, -d);
+        light += keep * (lamp(h, -d) + heaven_on(h, -d));
+        let w = onward_lit(h, -d);
+        // Its light was asked for just now, so a ray that gets there must not bring it again.
+        asked = F.sky.w >= 0.0 && (w.matte || wide_shine(h));
         keep *= w.keep;
         let most = max(keep.x, max(keep.y, keep.z));
         if (most < 0.002) { break; }

@@ -825,6 +825,8 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
             let moved = (look.alone || look.own) && look.frames > 1 && due && shown != look.knobs.frame
             if moved {
                 let from = std.perf.now_ns()
+                // Back at the start nothing stands where it was, and the light of the end would be seen there as a ghost.
+                if look.knobs.frame < shown { t.forget() }
                 stage.pose(look.knobs.frame)
                 posing_ns += std.perf.now_ns() - from
                 shown = look.knobs.frame
