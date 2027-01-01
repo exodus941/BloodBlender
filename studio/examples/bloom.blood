@@ -1,0 +1,117 @@
+/// A flower that blooms out of metal seeds on a black mirror, between four fire bowls that throw embers.
+namespace recipe
+
+priv const BOWLS: [(f32, f32); 4] = [(-3.3, 1.5), (-1.5, 3.4), (1.7, 3.3), (3.4, 1.3)]
+
+/// Embers: small flakes that fire throws up. Drag slows them, warm air lifts them, and eddies push them about. Each burns
+/// down at its own pace: some go out in the air, the rest lose their heat on the cold floor, bounce once or twice and die.
+fn embers() -> kit.Swarm {
+    let w = kit.Swarm { name: "Embers", shape: "cube", size: 0.0058, glow: 34.0, streak: 0.5 }
+    let count: u64 = 1300
+    let (at, going): (Vec<kit.V>, Vec<kit.V>) = (Vec.filled(count, kit.V {}), Vec.filled(count, kit.V {}))
+    let (heat, born): (Vec<f32>, Vec<u64>) = (Vec.filled(count, 0.0f32), Vec.filled(count, 0))
+    for i in 0..count { born[i] = 1 + (kit.chance(i * 31) * 145.0).to_u64() }
+    for f in 1..151u64 {
+        let (places, sizes, heats): (Vec<kit.V>, Vec<f32>, Vec<f32>) = ([], [], [])
+        for i in 0..count {
+            let n = i * 31 + 1
+            if f == born[i] {
+                let (x, y) = BOWLS[i % 4]
+                let (a, far) = (6.2831853 * kit.chance(n), 0.16 * std.f32.sqrt(kit.chance(n + 1)))
+                at[i] = kit.v(x + far * std.f32.cos(a), y + far * std.f32.sin(a), 0.42)
+                // Most just rise; one in six is spat out of a crack.
+                let spat = kit.chance(n + 2) < 0.17
+                let out = if spat { 1.2 + 2.0 * kit.chance(n + 3) } else { 0.35 * kit.chance(n + 3) }
+                let b = 6.2831853 * kit.chance(n + 4)
+                going[i] = kit.v(out * std.f32.cos(b), out * std.f32.sin(b), if spat { 2.0 + 2.6 * kit.chance(n + 5) } else { 0.9 + 1.5 * kit.chance(n + 5) })
+                heat[i] = 0.68 + 0.3 * kit.chance(n + 6)
+            }
+            if f < born[i] || heat[i] <= 0.0 { places.push(at[i]); sizes.push(0.0); heats.push(0.0); continue }
+            // How long this one lasts, in seconds, and how much it weighs.
+            let (life, heavy) = (0.45 + 2.4 * kit.chance(n + 7) * kit.chance(n + 8), 0.25 + 0.75 * kit.chance(n + 9))
+            let down = false
+            for k in 0..4u64 {
+                let (dt, t) = (1.0 / 120.0f32, (f * 4 + k).to_f32() / 120.0)
+                let p = at[i]
+                let eddy = kit.v(std.f32.sin(p.z * 3.1 + t * 2.3 + n.to_f32() % 6.0) + 0.6 * std.f32.sin(p.y * 7.0 - t * 3.7), std.f32.cos(p.z * 2.7 - t * 2.0 + n.to_f32() % 5.0) + 0.6 * std.f32.sin(p.x * 6.0 + t * 4.1), 0.5 * std.f32.sin(p.x * 4.0 + p.y * 3.0 + t * 2.9))
+                // Hot and light it floats, cold and heavy it falls.
+                let lift = 4.2 * heat[i] - 9.0 * heavy * (1.0 - 0.6 * heat[i])
+                let v = going[i].add(eddy.mul(2.6 * dt)).add(kit.v(0.0, 0.0, lift * dt)).mul(1.0 - 1.1 * dt)
+                at[i] = p.add(v.mul(dt))
+                if at[i].z < 0.008 {
+                    at[i].z = 0.008
+                    down = true
+                    v = kit.v(v.x * 0.55, v.y * 0.55, if v.z < -0.5 { v.z * -0.38 } else { 0.0 })
+                }
+                going[i] = v
+            }
+            // It loses heat to the air all the time, and much faster to the floor.
+            let resting = at[i].z < 0.02
+            heat[i] -= (if resting { 2.6 } else { 0.85 }) / (life * 30.0) * (0.35 + heat[i])
+            if down { heat[i] -= 0.08 }
+            // A breath of air makes it flare and sink again.
+            let flare = 1.0 + 0.16 * std.f32.sin(f.to_f32() * (0.9 + kit.chance(n + 10)) + n.to_f32() % 7.0)
+            places.push(at[i])
+            let h = heat[i]
+            if h <= 0.03 { heat[i] = 0.0; sizes.push(0.0); heats.push(0.0) } else {
+                sizes.push((0.45 + 0.85 * kit.chance(n + 11)) * (0.45 + 0.55 * h))
+                heats.push(if h * flare > 1.0 { 1.0 } else { h * flare })
+            }
+        }
+        w.glowing(places, sizes, heats)
+    }
+    w
+}
+
+pub fn make() -> kit.Scene {
+    let s = kit.Scene { name: "Bloom", frames: 150, sky: kit.v(0.012, 0.009, 0.01) }
+    s.stuff.push(kit.Stuff { name: "Chrome", color: kit.v(0.4, 0.39, 0.4), metal: 1.0, rough: 0.07 })
+    s.stuff.push(kit.Stuff { name: "Blood", color: kit.v(0.62, 0.006, 0.018), metal: 1.0, rough: 0.24 })
+    s.stuff.push(kit.Stuff { name: "Mirror", color: kit.v(0.6, 0.62, 0.66), metal: 1.0, rough: 0.03 })
+    s.stuff.push(kit.Stuff { name: "Iron", color: kit.v(0.09, 0.085, 0.08), metal: 1.0, rough: 0.42 })
+    s.stuff.push(kit.Stuff { name: "Coal", color: kit.v(0.02, 0.018, 0.016), rough: 0.95 })
+    s.things.push(kit.Thing { name: "Floor", shape: "plane", stuff: "Mirror", keys: [kit.Key { size: kit.v(40.0, 40.0, 1.0) }] })
+    // Two panels of light out of the picture, for the chrome to mirror.
+    s.stuff.push(kit.Stuff { name: "Softbox", color: kit.v(1.0, 0.95, 0.92), glow: 0.75 })
+    s.things.push(kit.Thing { name: "Softbox above", shape: "plane", stuff: "Softbox", keys: [kit.Key { at: kit.v(0.0, 0.5, 9.0), turn: kit.v(180.0, 0.0, 0.0), size: kit.v(8.0, 6.5, 1.0) }] })
+    s.things.push(kit.Thing { name: "Softbox front", shape: "plane", stuff: "Softbox", keys: [kit.Key { at: kit.v(5.0, -11.5, 5.0), turn: kit.v(66.0, 0.0, 20.0), size: kit.v(0.9, 2.6, 1.0) }] })
+    for i in 0..4u64 {
+        let (x, y) = BOWLS[i]
+        s.things.push(kit.Thing { name: "Bowl ${i + 1}", shape: "ring", stuff: "Iron", keys: [kit.Key { at: kit.v(x, y, 0.3), size: kit.v(0.25, 0.25, 0.3) }] })
+        s.things.push(kit.Thing { name: "Foot ${i + 1}", shape: "cone", stuff: "Iron", keys: [kit.Key { at: kit.v(x, y, 0.13), size: kit.v(0.2, 0.2, 0.13) }] })
+        s.things.push(kit.Thing { name: "Coals ${i + 1}", shape: "ball", stuff: "Coal", keys: [kit.Key { at: kit.v(x, y, 0.31), size: kit.v(0.2, 0.2, 0.07) }] })
+        s.fires.push(kit.Fire { name: "Fire ${i + 1}", of: "Coals ${i + 1}", height: 3.6, wild: 1.1, smoke: 0.35, detail: 12.0, seed: (i + 1).to_u32() })
+    }
+    let count: u64 = 261
+    for i in 0..count {
+        let n = i.to_f32()
+        // Each seed turns by the golden angle from the one before, as in a sunflower.
+        let a = n * 2.3999632
+        let r = 0.13 * std.f32.sqrt(n)
+        let out = n / count.to_f32()
+        let (x, y) = (r * std.f32.cos(a), r * std.f32.sin(a))
+        let high = 0.9 - 0.75 * out * out
+        let from = 8.0 + 62.0 * out
+        let face = a * 57.29578
+        let petal = out > 0.55
+        let full = if petal { kit.v(0.10 + 0.1 * out, 0.34, 0.035) } else { kit.v(0.085, 0.085, 0.085) }
+        let lean = if petal { -25.0 + 60.0 * out } else { 0.0 }
+        s.things.push(kit.Thing {
+            name: if petal { "Petal $i" } else { "Seed $i" }
+            shape: "ball"
+            stuff: if petal { "Blood" } else { "Chrome" }
+            keys: [
+                kit.Key { frame: from, at: kit.v(0.0, 0.0, 0.02), turn: kit.v(80.0, 0.0, face - 220.0), size: kit.v(0.001, 0.001, 0.001) }
+                kit.Key { frame: from + 26.0, at: kit.v(x * 1.25, y * 1.25, high + 0.35), turn: kit.v(lean + 35.0, 0.0, face - 70.0), size: full }
+                kit.Key { frame: from + 46.0, at: kit.v(x, y, high), turn: kit.v(lean, 0.0, face - 90.0), size: full }
+            ]
+        })
+    }
+    s.swarms.push(embers())
+    s.lamps.push(kit.Lamp { name: "Key", at: kit.v(-4.0, -4.0, 5.0), aim: kit.v(0.0, 0.0, 0.6), power: 300.0, wide: 2.0, color: kit.v(1.0, 0.93, 0.88) })
+    s.lamps.push(kit.Lamp { name: "Rim", at: kit.v(2.2, 8.5, 6.0), aim: kit.v(0.0, 0.0, 0.6), power: 900.0, wide: 1.5, color: kit.v(1.0, 0.86, 0.82) })
+    s.lamps.push(kit.Lamp { name: "Low", at: kit.v(-3.2, -3.6, 0.25), aim: kit.v(0.0, 0.0, 0.5), power: 170.0, wide: 1.2, color: kit.v(1.0, 0.45, 0.3) })
+    s.camera.push(kit.Shot { frame: 1.0, at: kit.v(1.0, -5.2, 1.6), aim: kit.v(0.0, 0.0, 0.5), lens: 38.0 })
+    s.camera.push(kit.Shot { frame: 150.0, at: kit.v(-3.0, -8.0, 3.2), aim: kit.v(0.0, 0.4, 0.55), lens: 42.0 })
+    s
+}

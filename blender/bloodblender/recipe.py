@@ -650,6 +650,9 @@ def build(r, code, hand, folder):
 
     # By hand something may have changed that is the same in the recipe: what the hand part does not hold goes back.
     touched = {k for k in json.loads(s.get(CALLS, "{}"))} - set(calls_of(hand))
+    # What a hand had added goes too once its call is gone, which only happens if the person asked to drop what they did.
+    # It is one step of undo, as the rest is.
+    added = {c.split("\0")[-1] for c in touched if c.startswith(("part\0", "thing\0", "lamp\0"))}
     touched = {c.split("\0")[1] for c in touched if "\0" in c}
     graphs = {g["on"] for g in r["graphs"]}
     for m in r["stuff"]:
@@ -662,7 +665,7 @@ def build(r, code, hand, folder):
             material(s, m)
     names = {x["name"] for x in (*r["things"], *r["swarms"], *r["lamps"])} | {p["name"] for p in r["parts"] if p["what"] == "object"} | ({"Camera"} if r["camera"] else set())
     for o in list(s.objects):
-        if o.get(TAG) and o[TAG] not in names:
+        if o.get(TAG) and o[TAG] not in names or TAG not in o and sims.MADE not in o and o.name in added - names:
             sims.take_off(s, o)
             bpy.data.objects.remove(o, do_unlink=True)
     shared, things = {}, {t["name"]: t for t in r["things"]}
@@ -1161,6 +1164,8 @@ class Watch:
         if out == self.sent:
             return None
         self.sent = out
+        # Kept in the file, so that it is known what was done by hand after it is opened again.
+        s[CALLS] = json.dumps(calls_of(out))
         return out
 
 
