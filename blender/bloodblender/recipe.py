@@ -1137,6 +1137,17 @@ def written(calls_):
     return "".join(f"    {c}\n" for c in calls_.values())
 
 
+def standing(s, words, fresh):
+    """What the window is told of a recipe's scene: its code as the file keeps it, and what a hand changed."""
+    text = bpy.data.texts.get(f"{s[NAME]}.blood")
+    return json.dumps({"name": s[NAME], "code": text.as_string() if text else "", "hand": words, "fresh": fresh}).encode()
+
+
+def first_word(s):
+    """The same for a window that has just come."""
+    return standing(s, written(json.loads(s.get(CALLS, "{}"))), True) if NAME in s else None
+
+
 class Watch:
     """Waits until the hand rests, and sends what it changed."""
 
@@ -1180,7 +1191,7 @@ class Watch:
         self.sent = out
         # Kept in the file, so that it is known what was done by hand after it is opened again.
         s[CALLS] = json.dumps(calls_of(out))
-        return out
+        return standing(s, out, False)
 
 
 watch = Watch()

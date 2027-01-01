@@ -123,14 +123,14 @@ class Link(threading.Thread):
     def talk(self, s):
         waiting = b""
         while not self.stop:
+            # What the window says is read between any two messages: while a timeline runs there is always one more to send.
             try:
-                s.sendall(self.out.get(timeout=0.02))
-                continue
+                s.sendall(self.out.get(timeout=0.001 if waiting else 0.02))
             except queue.Empty:
                 pass
             if not select.select([s], [], [], 0)[0]:
                 continue
-            got = s.recv(65536)
+            got = s.recv(1 << 20)
             if not got:
                 return
             waiting += got
@@ -1597,6 +1597,9 @@ def tick():
                 hand.__init__()
                 redraw()
                 link.send(HELLO, json.dumps({"app": "Blender", "version": bpy.app.version_string, "file": bpy.data.filepath}).encode())
+                known = recipe.first_word(bpy.context.scene)
+                if known:
+                    link.send(HAND_CODE, known)
             if hand.turning and time.monotonic() - hand.turning > 0.5 and not busy():
                 turned()
             if baker.step():
@@ -1614,7 +1617,7 @@ def tick():
             if not busy():
                 words = recipe.watch.step()
                 if words is not None:
-                    link.send(HAND_CODE, words.encode())
+                    link.send(HAND_CODE, words)
                 if recipe.watch.note != hand.note and recipe.watch.note:
                     hand.note, recipe.watch.note = recipe.watch.note, ""
                     changed_scene()

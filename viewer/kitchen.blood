@@ -19,6 +19,8 @@ pub struct Kitchen {
     priv trial: str = ""
     priv trial_hand: str = ""
     priv asker: u64 = 0
+    /// What a hand changed while that one was at work.
+    priv late: Option<str> = .None
     /// The copy that fetches Blood, if it is not there.
     priv fetcher: u64 = 0
     /// Who wants to see the picture, at which frame, and since when.
@@ -72,9 +74,24 @@ priv fn Kitchen.begin(mut k: Kitchen, mut door: Door, to: u64, code: str, hand: 
     if k.helper == 0 { door.reply(to, "BloodBlender could not start to build it.", true); return }
     k.begun = now
     k.old = false
+    k.late = .None
     k.trial = without_hand(code)
     k.trial_hand = hand.clone()
     k.asker = to
+}
+
+/// Takes what Blender says of a recipe's scene that it shows. Where the window knows nothing of that scene, as after a restart
+/// or with another file, Blender's own copy of the code counts, or the next change by an AI would drop what a hand did.
+pub fn Kitchen.heard(mut k: Kitchen, h: ByHand) needs { std.sys.Host } {
+    if k.helper != 0 { if !h.fresh { k.late = .Some(h.hand.clone()) }; return }
+    if h.name != k.name || k.code == "" {
+        if h.code == "" || k.waits || (h.fresh && k.code != "") { return }
+        k.code = without_hand(h.code)
+        k.name = h.name.clone()
+        k.old = false
+    } else if h.fresh { return }
+    k.hand = h.hand.clone()
+    k.keep()
 }
 
 /// Writes down what is played, for the next time the window opens.
@@ -109,7 +126,7 @@ pub fn Kitchen.fetching(mut k: Kitchen) -> bool needs { Programs } {
 pub fn Kitchen.busy(k: Kitchen) -> bool { k.helper != 0 }
 
 /// Looks whether the one at work is done. The answer is the scene to play, if one came out.
-pub fn Kitchen.step(mut k: Kitchen, mut door: Door, linked: bool, now: u64) -> Option<kit.Scene> needs { Programs, std.sys.Host } {
+pub fn Kitchen.step(mut k: Kitchen, mut door: Door, linked: bool, now: u64) -> Option<kit.Scene> needs { OwnFile, Programs, std.sys.Host } {
     if k.helper == 0 { return .None }
     let working = Programs.wait(k.helper, 0u32) == 258u32
     if working && now - k.begun < 120000000000 { return .None }
@@ -119,6 +136,16 @@ pub fn Kitchen.step(mut k: Kitchen, mut door: Door, linked: bool, now: u64) -> O
     let folder = studio_folder()
     let why = if working { "It took longer than two minutes, so it was stopped." } else { std.sys.Fs.read_text("$folder\\why.txt") catch { _ => "The build ended without a word." } }
     if why != "" { door.reply(k.asker, why, true); return .None }
+    // A hand went on while this was built. So it is built once more with that, unless all by hand is to go.
+    if k.late.clone() is .Some(hand) {
+        k.late = .None
+        if hand != k.trial_hand && (k.trial_hand != "" || k.hand == "") {
+            let (to, code, old) = (k.asker, k.trial.clone(), k.old)
+            k.begin(mut door, to, code, hand, now)
+            k.old = old
+            return .None
+        }
+    }
     let (first, last) = (std.sys.Fs.read_text("$folder\\first.json") catch { _ => "" }, std.sys.Fs.read_text("$folder\\last.json") catch { _ => "" })
     let scene = std.json.decode<kit.Scene>(last) catch { _ => { door.reply(k.asker, "The scene could not be read back.", true); return .None } }
     k.code = k.trial.clone()

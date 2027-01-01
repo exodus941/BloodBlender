@@ -425,7 +425,7 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
     let slot = ui.ExternalSlot { raw: SLOT }
     let arriving = std.bytes.Bytes.with_capacity(0)
     let rates: str = ""
-    let (was_linked, hands, resumes): (bool, u64, bool) = (false, 0, false)
+    let (was_linked, resumes): (bool, bool) = (false, false)
     let (woken, drawn_ns, asked_tools): (bool, u64, bool) = (false, 0, false)
     let heard_at: u64 = 0
     let owed = false
@@ -527,7 +527,7 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
         }
         if look.sends { look.sends = false; if line.connected { kitchen.waits = true; kitchen.old = false } else { look.note = "Open Blender and press Open preview. The scene goes there by itself." } }
         if line.connected && kitchen.waits && kitchen.code != "" { if line.tell(RECIPE, kitchen.parcel()) { kitchen.waits = false } }
-        if stage.hands != hands { hands = stage.hands; if kitchen.code != "" { kitchen.hand = stage.hand.clone(); kitchen.keep() } }
+        for h in move std.mem.take(mut stage.by_hand) { kitchen.heard(h) }
         look.sendable = kitchen.code != "" && (kitchen.waits || kitchen.old)
         // ── The bridge ──
         let now_ns = std.perf.now_ns()
