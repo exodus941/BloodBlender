@@ -125,7 +125,7 @@ what changed, checks it against GitHub's checksum, and renews itself and the add
 
 ## Build
 
-LLVM, Python 3.14 and Blood 0.0.28 on PATH, then `python tools\release.py`. The program and the add-on land in
+LLVM, Python 3.14 and Blood 0.0.30 on PATH, then `python tools\release.py`. The program and the add-on land in
 `preview\release`.
 
 ## Credits
