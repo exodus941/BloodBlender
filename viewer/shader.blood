@@ -730,6 +730,23 @@ fn veil(@builtin(global_invocation_id) id: vec3u) {
     if (!(g.x + g.y + g.z < 1e9)) { g = vec4f(0.0, 0.0, 0.0, 1.0); }
     if (had > 0.0) { g = mix(haze[i], g, 1.0 / (had + 1.0)); } else if (F.opts.w > 0.0) { g = mix(haze[i], g, F.opts.w); }
     haze[i] = g;
+}
+
+// Lays what `veil` found over the picture. In motion there are only a few pictures to go by, so the pixels round this one help, as
+// long as they end at the same depth. Nine neighbours start evenly spread, so together they have next to no grain.
+@compute @workgroup_size(8, 8)
+fn drape(@builtin(global_invocation_id) id: vec3u) {
+    if (f32(id.x) >= F.size.x || f32(id.y) >= F.size.y) { return; }
+    let i = id.y * u32(F.size.x) + id.x; var g = haze[i];
+    if (mists.count.x > 0u && F.opts.y < 17.0 && F.size.w < 0.5 && (F.opts.w == 0.0 || F.opts.w > 0.2)) {
+        let size = vec2i(F.size.xy); let deep = guide[i].w; var sum = vec4f(0.0); var n = 0.0;
+        for (var y = -1; y <= 1; y++) { for (var x = -1; x <= 1; x++) {
+            let p = vec2i(id.xy) + vec2i(x, y); if (any(p < vec2i(0)) || any(p >= size)) { continue; }
+            let j = u32(p.y * size.x + p.x);
+            if (abs(guide[j].w - deep) <= 0.05 * deep) { sum += haze[j]; n += 1.0; }
+        } }
+        if (n > 0.0) { g = sum / n; }
+    }
     bare[i] = vec4f(bare[i].rgb * g.w + (g.rgb + sheen[i].rgb) / max(bare_paint[i].rgb, vec3f(0.0001)), bare[i].w);
 }
 "#

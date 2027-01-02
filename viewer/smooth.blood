@@ -140,6 +140,9 @@ priv fn Smooth.gather(mut s: Smooth, d: bgpu.Device, now: u64) -> bool needs { C
 /// clearer, which leaves the card to the engine.
 pub fn Smooth.busy(s: Smooth, now: u64) -> bool { s.on && s.gap > 0 && (s.turns.len() > 0 || now - s.last < s.gap * 2) }
 
+/// The next picture does not go on from the last one, so nothing is made between them.
+pub fn Smooth.cut(mut s: Smooth) { s.last = 0 }
+
 /// Forgets what waits, as a picture that stands still took its place.
 pub fn Smooth.rest(mut s: Smooth) { s.turns = [] }
 

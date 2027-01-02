@@ -232,6 +232,9 @@ pub struct Stage {
     /// Frames that Blender has sent before, as they came, and the one that is coming in now.
     priv reel: Map<u32, Vec<(u32, Vec<u8>)>> = Map.new()
     priv keeping: u32 = 4294967295
+    /// The frame that Blender sent last, and how often it jumped, as at the end of a loop.
+    priv at: u32 = 4294967295
+    pub cuts: u64 = 0
     /// How often a picture was asked for.
     pub wanted: u64 = 0
     /// What a hand changed in a recipe, since it was asked for the last time.
@@ -359,17 +362,24 @@ priv fn Scene.built_alike(a: Scene, b: Scene) -> bool {
 }
 
 /// Takes one message in. A kind this version does not know is skipped.
+/// Notes the frame. A few back are no jump: Blender can play backwards. Nor are a few ahead, where it leaves some out.
+priv fn Stage.goes_to(mut s: Stage, f: u32) {
+    if s.at != NO_FRAME && (f + 4 < s.at || f > s.at + 24) { s.cuts += 1 }
+    s.at = f
+}
+
 pub fn Stage.take(mut s: Stage, kind: u32, b: [u8]) fails { Bad } {
     if kind == KEEP {
         if b.len < 4 { fail Bad.CutShort }
         s.keeping = u32_at(b, 0)
-        if s.keeping != NO_FRAME { s.reel.insert(s.keeping, []) }
+        if s.keeping != NO_FRAME { s.reel.insert(s.keeping, []); s.goes_to(s.keeping) }
         return
     }
     if kind == FORGET { s.reel = Map.new(); s.keeping = NO_FRAME; return }
     if kind == SHOW {
         if b.len < 4 { fail Bad.CutShort }
         s.keeping = NO_FRAME
+        s.goes_to(u32_at(b, 0))
         if s.reel.lookup(u32_at(b, 0)) is .Some(all_) { for (k, m) in all_ { s.take(k, m)? } }
         return
     }
@@ -382,7 +392,7 @@ pub fn Stage.take(mut s: Stage, kind: u32, b: [u8]) fails { Bad } {
         // A new scene starts from nothing. Only the counts go on, or the next change could look like the last one. The
         // time line is gone with the rest, and that is a change too: a window that still had it would think that it plays.
         let hello = std.json.decode<Hello>(text(b)?) catch { _ => fail Bad.NotJson }
-        s = Stage { hello, shapes: s.shapes + 1, looks: s.looks + 1, paints: s.paints + 1, places: s.places + 1, fogs: s.fogs + 1, motions: s.motions + 1, wanted: s.wanted }
+        s = Stage { hello, shapes: s.shapes + 1, looks: s.looks + 1, paints: s.paints + 1, places: s.places + 1, fogs: s.fogs + 1, motions: s.motions + 1, wanted: s.wanted, cuts: s.cuts + 1 }
     } else if kind == MESH {
         let m = read_mesh(b)?
         m.measure()
@@ -591,6 +601,17 @@ test "a broken stream is refused, and half a message waits" {
     let s = Stage {}
     let short = try s.take(MESH, [9u8, 0, 0, 0, 1])
     assert short is .Err(.CutShort)
+}
+
+test "the end of a loop is a jump, and playing is none, either way" {
+    let s = Stage {}
+    for f in [1u8, 2, 3, 5, 24, 23, 22, 30] { s.take(SHOW, [f, 0u8, 0, 0])? }
+    assert s.cuts == 0
+    s.take(SHOW, [1u8, 0, 0, 0])?
+    s.take(SHOW, [2u8, 0, 0, 0])?
+    assert s.cuts == 1
+    s.take(SHOW, [60u8, 0, 0, 0])?
+    assert s.cuts == 2
 }
 
 test "a frame that was sent once is shown by its number" {

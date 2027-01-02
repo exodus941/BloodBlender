@@ -449,6 +449,7 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
     let reel = new_reel()
     let still = Still {}
     let wish: Job = .None
+    let cuts = stage.cuts
     let motions: u64 = 0
     let given: u64 = 0
     // The bridge: our last change's number, where it put the thing, and who led last.
@@ -848,11 +849,12 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
             if moved {
                 let from = std.perf.now_ns()
                 // Back at the start nothing stands where it was, and the light of the end would be seen there as a ghost.
-                if look.knobs.frame < shown { t.forget() }
+                if look.knobs.frame < shown { t.forget(); smooth.cut() }
                 stage.pose(look.knobs.frame)
                 posing_ns += std.perf.now_ns() - from
                 shown = look.knobs.frame
             }
+            if stage.cuts != cuts { cuts = stage.cuts; t.forget(); smooth.cut() }
             if look.fit && (heard || look.refit) && stage.scene.objects.len() > 0 {
                 let o = look.knobs.orbit()
                 o.frame(stage, look.knobs.lens, look.wide / look.high)

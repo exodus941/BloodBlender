@@ -4,7 +4,7 @@ namespace bloodblender
 
 /// Hands FSR what it asks of a game: colour in linear light, depth, and how far each pixel moved.
 pub const FEED_WGSL: str = r#"
-struct Feed { size: vec2f, shift: vec2f, half: f32, near: f32, middle: vec2f }
+struct Feed { size: vec2f, shift: vec2f, half: f32, near: f32, middle: vec2f, stir: f32, a: f32, b: f32, c: f32 }
 @group(0) @binding(0) var<uniform> P: Feed;
 @group(0) @binding(1) var<storage, read> from_: array<vec4f>;
 @group(0) @binding(2) var<storage, read> paint: array<vec4f>;
@@ -13,6 +13,8 @@ struct Feed { size: vec2f, shift: vec2f, half: f32, near: f32, middle: vec2f }
 @group(0) @binding(5) var colour: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(6) var depth: texture_storage_2d<r32float, write>;
 @group(0) @binding(7) var motion: texture_storage_2d<rg16float, write>;
+@group(0) @binding(8) var<storage, read> haze: array<vec4f>;
+@group(0) @binding(9) var reacts: texture_storage_2d<r8unorm, write>;
 
 @compute @workgroup_size(8, 8)
 fn feed(@builtin(global_invocation_id) id: vec3u) {
@@ -25,6 +27,10 @@ fn feed(@builtin(global_invocation_id) id: vec3u) {
     textureStore(depth, id.xy, vec4f(select(min(P.near / max(z, P.near), 1.0), 0.0, guide[i].w >= 1e8)));
     let way = track[i];
     textureStore(motion, id.xy, vec4f(select(vec2f(0.0), way.xy - here, way.w == 1.0 || way.w == 3.0), 0.0, 0.0));
+    // Smoke and fire move, and no surface tells how. Where they cover or outshine what is behind them, the last pictures are of
+    // little use. Once nothing stirs they are as good as any.
+    let g = haze[i]; let all_ = from_[i].rgb * paint[i].rgb; let shine = dot(g.rgb, vec3f(0.3333)) / max(dot(all_, vec3f(0.3333)), 0.0001);
+    textureStore(reacts, id.xy, vec4f(P.stir * clamp(max(1.0 - g.w, shine), 0.0, 0.9), 0.0, 0.0, 0.0));
 }
 "#
 
@@ -90,7 +96,7 @@ pub fn Fsr.new(d: bgpu.Device) -> Fsr needs { Card } {
     Fsr {
         feed: d.create_compute_pipeline(label: "fsr feed", module: feed, entry_point: "feed")
         show: d.create_compute_pipeline(label: "fsr show", module: show, entry_point: "show")
-        feeding: d.create_buffer(size: 32, usage: small)
+        feeding: d.create_buffer(size: 48, usage: small)
         constants: d.create_buffer(size: 176, usage: small)
         blocks: d.create_buffer(size: 32, usage: small)
         sharpen: d.create_buffer(size: 16, usage: small)
@@ -133,7 +139,7 @@ priv fn Fsr.clear(mut f: Fsr, d: bgpu.Device) needs { Card } {
 }
 
 /// Makes textures for this size, and ties them to `light` and the rest, and to where the picture goes.
-pub fn Fsr.lay(mut f: Fsr, d: bgpu.Device, wide: u64, high: u64, out_wide: u64, out_high: u64, light: bgpu.Buffer, paint: bgpu.Buffer, guide: bgpu.Buffer, track: bgpu.Buffer, ending: bgpu.Buffer, shown: bgpu.Buffer, out: bgpu.Buffer) needs { Card } {
+pub fn Fsr.lay(mut f: Fsr, d: bgpu.Device, wide: u64, high: u64, out_wide: u64, out_high: u64, light: bgpu.Buffer, paint: bgpu.Buffer, guide: bgpu.Buffer, track: bgpu.Buffer, haze: bgpu.Buffer, ending: bgpu.Buffer, shown: bgpu.Buffer, out: bgpu.Buffer) needs { Card } {
     f.clear(d)
     f.size = [wide, high, out_wide, out_high]
     f.into = [shown]
@@ -163,6 +169,10 @@ pub fn Fsr.lay(mut f: Fsr, d: bgpu.Device, wide: u64, high: u64, out_wide: u64, 
     let pyramid = d.create_texture(label: "fsr pyramid", size: .{ width: hw, height: hh }, format: .Rg16Float, usage: how, mip_level_count: levels)
     f.textures.push(pyramid)
     let whole = d.create_view(pyramid)
+    // 22, what moves without a surface.
+    let mask = d.create_texture(label: "fsr reacts", size: .{ width: w, height: h }, format: .R8Unorm, usage: how)
+    f.textures.push(mask)
+    let reacts = d.create_view(mask)
     let level: Vec<bgpu.TextureView> = []
     for i in 0..6u32 { level.push(d.create_view(pyramid, .{ base_mip_level: i, mip_level_count: .Some(1) })) }
     let near = d.create_buffer(label: "fsr near", size: wide * high * 4, usage: bgpu_types.BufferUsages.STORAGE | bgpu_types.BufferUsages.COPY_DST)
@@ -170,7 +180,7 @@ pub fn Fsr.lay(mut f: Fsr, d: bgpu.Device, wide: u64, high: u64, out_wide: u64, 
 
     f.ends = [
         d.create_bind_group(layout: d.get_bind_group_layout(f.feed, 0u32), entries: [
-            all_of(0, f.feeding), all_of(1, light), all_of(2, paint), all_of(3, guide), all_of(4, track), look_at(5, views[0]), look_at(6, views[1]), look_at(7, views[2]),
+            all_of(0, f.feeding), all_of(1, light), all_of(2, paint), all_of(3, guide), all_of(4, track), look_at(5, views[0]), look_at(6, views[1]), look_at(7, views[2]), all_of(8, haze), look_at(9, reacts),
         ]),
         d.create_bind_group(layout: d.get_bind_group_layout(f.show, 0u32), entries: [all_of(0, ending), look_at(1, views[19]), all_of(3, out), all_of(7, shown)]),
     ]
@@ -184,7 +194,7 @@ pub fn Fsr.lay(mut f: Fsr, d: bgpu.Device, wide: u64, high: u64, out_wide: u64, 
             [look_at(3, views[9]), look_at(10, level[5]), all_of(11, f.constants), all_of(12, f.blocks)],
             [look_at(0, views[6 + odd]), look_at(1, views[6 + even]), look_at(2, views[3]), look_at(3, views[9]), look_at(5, level[0]), look_at(6, level[1]), look_at(7, level[2]), look_at(8, level[3]), look_at(9, level[4]), look_at(10, level[5]), all_of(11, f.constants), all_of(12, f.blocks)],
             [look_at(0, whole), look_at(1, views[10]), all_of(2, f.constants), linear],
-            [all_of(0, near), look_at(1, views[3]), look_at(2, views[4]), look_at(3, views[20]), look_at(4, views[20]), look_at(5, views[13 + odd]), look_at(6, views[10]), look_at(7, views[6 + odd]), look_at(8, views[9]), look_at(9, views[11]), look_at(10, views[12]), look_at(11, views[13 + even]), all_of(12, f.constants), linear],
+            [all_of(0, near), look_at(1, views[3]), look_at(2, views[4]), look_at(3, reacts), look_at(4, views[20]), look_at(5, views[13 + odd]), look_at(6, views[10]), look_at(7, views[6 + odd]), look_at(8, views[9]), look_at(9, views[11]), look_at(10, views[12]), look_at(11, views[13 + even]), all_of(12, f.constants), linear],
             [look_at(0, views[9]), look_at(1, views[11]), look_at(2, views[3]), look_at(4, views[15 + odd]), look_at(5, views[8]), look_at(6, views[6 + odd]), look_at(7, views[15 + even]), look_at(8, views[5]), all_of(9, f.constants), linear],
             [look_at(0, views[9]), look_at(1, views[11]), look_at(2, views[3]), look_at(3, views[17 + odd]), look_at(5, views[8]), look_at(7, views[5]), look_at(8, views[0]), look_at(9, views[17 + even]), look_at(11, views[12]), all_of(12, f.constants), linear],
             [look_at(0, views[9]), look_at(1, views[17 + even]), look_at(2, views[19]), all_of(4, f.sharpen)],
@@ -195,8 +205,9 @@ pub fn Fsr.lay(mut f: Fsr, d: bgpu.Device, wide: u64, high: u64, out_wide: u64, 
 
 priv fn eighth(x: u64) -> u32 { ((x + 7) / 8).to_u32() }
 
-/// Enlarges the picture that `light` holds. `shift` is where in its pixel each ray went.
-pub fn Fsr.draw(mut f: Fsr, d: bgpu.Device, mut encoder: bgpu.CommandEncoder, half: f32, middle: [f32; 2], shift: [f32; 2]) needs { Card } {
+/// Enlarges the picture that `light` holds. `shift` is where in its pixel each ray went. `stir` is 1 while smoke moves, and 0 if
+/// there is none or it rests.
+pub fn Fsr.draw(mut f: Fsr, d: bgpu.Device, mut encoder: bgpu.CommandEncoder, half: f32, middle: [f32; 2], shift: [f32; 2], stir: f32) needs { Card } {
     let (wide, high, out_wide, out_high) = (f.size[0], f.size[1], f.size[2], f.size[3])
     let (w, h, ow, oh) = (wide.to_f32(), high.to_f32(), out_wide.to_f32(), out_high.to_f32())
     let odd = f.turn % 2
@@ -209,7 +220,7 @@ pub fn Fsr.draw(mut f: Fsr, d: bgpu.Device, mut encoder: bgpu.CommandEncoder, ha
     }
     encoder.clear_texture(f.textures[21])
     encoder.clear_buffer(f.near[0])
-    d.write_buffer(f.feeding, 0, bgpu.bytes_of([w, h, shift[0], shift[1], half, NEAR, middle[0], middle[1]]))
+    d.write_buffer(f.feeding, 0, bgpu.bytes_of([w, h, shift[0], shift[1], half, NEAR, middle[0], middle[1], stir, 0.0, 0.0, 0.0]))
     // FSR takes a shift the other way round: from where a ray went to the pixel's middle.
     let sizes: [u64; 12] = [wide, high, wide, high, out_wide, out_high, out_wide, out_high, wide, high, out_wide, out_high]
     let words: Vec<u32> = []
