@@ -4,13 +4,14 @@
 
 **The missing four-way bridge between humans, AI, [Blood](https://github.com/anomalyco/blood) and Blender.**
 
-An AI writes a scene as Blood code. It plays at once in a live, ray traced window, and lands in Blender as ordinary, editable
-things. Change something in Blender or in the window, and it changes everywhere.
+Link your AI to BloodBlender's own MCP server, and it writes the scene in Blood with the tools it finds there. The scene plays
+at once in a live, ray traced window, and lands in Blender as ordinary, editable things. Change something in Blender or in the
+window, and it changes everywhere.
 
 ![A flower of red metal petals and copper balls between four fire bowls, playing in BloodBlender's window](docs/bloom-window.png)
 
-An AI wrote this scene as Blood code: 290 objects, 1,300 embers and four fires. It plays here with no Blender open, and becomes
-ordinary Blender objects as soon as one is linked.
+An AI wrote this scene over MCP, as Blood code: 290 objects, 1,300 embers and four fires. It plays here with no Blender
+open, and becomes ordinary Blender objects as soon as one is linked.
 
 ## Why
 
@@ -22,6 +23,8 @@ only gets to look at it. BloodBlender puts both on one scene:
 - **One standard format that works every way.** An AI links over MCP and animates with Blender's own objects,
   modifiers, nodes and keyframes. You open them in Blender like anything you made yourself, and the AI reads your
   changes back.
+- **The AI gets what it needs.** The MCP server gives it a guide, every limit and all the parts to build with. It shows the AI
+  the picture, and tells it in words what went wrong.
 - **Code and scene are one.** An AI can write a whole scene in Blood. It plays at once, lands in Blender as things you can edit,
   and what you edit there is written back into the code.
 - **Your hand wins.** What you changed stays, unless you ask the AI to change it.
@@ -34,6 +37,7 @@ Windows, Blender 4.2 or later, and a graphics card with hardware ray tracing and
 1. Get `BloodBlender.exe` from the [newest release](https://github.com/exodus941/BloodBlender/releases/latest) and start it.
 2. It lists the Blenders it finds. Press **Install** beside yours. Close Blender first, and it is switched on for you.
 3. In Blender's 3D view, open the sidebar, tab **Blood**, and press **Open preview**.
+4. [Link your AI](#link-an-ai) over MCP. In Claude Code that is one line.
 
 A short guide opens in both windows until you switch it off. It ticks off each step as you do it, and you can open it again
 under Settings, App, or in Blender's tab **Blood**.
@@ -52,13 +56,19 @@ first start, 48 MB, and shows a simpler light until it is there. An exported EXE
 
 ## Link an AI
 
-Any AI on this computer that speaks MCP can link, in two ways. Use one or both.
+The AI does all its work through MCP. BloodBlender has two MCP servers, and any AI on this computer that speaks MCP can link to
+one or both:
+
+| Server | For | On while |
+|---|---|---|
+| `bloodblender-studio` | Writing a whole scene in Blood | BloodBlender is open, with Blender or without |
+| `bloodblender` | Working in the scene you have open in Blender | The add-on is on |
+
+The lines below are for Claude Code. In another AI, add the same address as an HTTP MCP server.
 
 ### To BloodBlender: an AI writes the scene
 
     claude mcp add --transport http bloodblender-studio http://127.0.0.1:9799/mcp
-
-It works while BloodBlender is open, with Blender or without.
 
 | Tool | Does |
 |---|---|
@@ -89,8 +99,6 @@ The code of this one is in [`studio/examples/bloom.blood`](studio/examples/bloom
 ### To Blender: an AI works in your scene
 
     claude mcp add --transport http bloodblender http://127.0.0.1:9798/mcp
-
-It works while the add-on is on.
 
 | Tool | Does |
 |---|---|
