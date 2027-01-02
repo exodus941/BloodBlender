@@ -200,12 +200,15 @@ Bloodshot and Blender.
   Motion, which doubles the frames of what moves, run here on Vulkan. Its motion model is from
   [Practical-RIFE](https://github.com/hzwer/Practical-RIFE) by **hzwer** (MIT).
 - [LLVM](https://llvm.org) (Apache 2.0 with LLVM exceptions): part of the tools that BloodBlender fetches to build Blood.
-- FSR 3.1 by **AMD** (MIT), Tabler icons by **Paweł Kuna** (MIT), Five-Pixel-Font by **Christopher Stones** (public domain).
+- FSR 3.1 by **AMD** (MIT), Tabler icons by **Paweł Kuna** (MIT).
+- [Pixeloid Sans](https://ggbot.itch.io/pixeloid-font) by **The Pixeloid Project Authors** (SIL Open Font License 1.1), from the
+  [release](https://github.com/ChewKeanHo/visuals-fonts-pixeloid) by **(Holloway) Chew, Kean Ho**: the letters of the red frame in
+  Blender.
 
 ## Licence
 
 AGPL-3.0, see `LICENSE`. An exported EXE contains this program, so it is under the AGPL too. Your models are not.
 
 `vendor/bgpu` is bgpu at e347f0c (MIT), with the change in its `CHANGES.md`. Icons are Tabler (MIT). The letters of the
-red frame are Five-Pixel-Font (public domain). `viewer/fsr_shaders.blood` is AMD's FSR 3.1 upscaler (MIT,
+red frame are from Pixeloid Sans (OFL 1.1, `vendor/pixeloid/LICENSE.txt`). `viewer/fsr_shaders.blood` is AMD's FSR 3.1 upscaler (MIT,
 `vendor/fsr3/LICENSE.txt`), made from FidelityFX SDK v1.1.4 by `vendor/fsr3/build.py`.

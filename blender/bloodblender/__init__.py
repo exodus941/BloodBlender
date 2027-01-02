@@ -40,7 +40,7 @@ bl_info = {
     "name": "BloodBlender",
     "description": "Ray traced preview beside Blender, with .blood, video and EXE export",
     "author": "BloodBlender",
-    "version": (1, 2, 8),
+    "version": (1, 2, 9),
     "blender": (4, 2, 0),
     "location": "View3D > Sidebar > Blood",
     "category": "3D View",
@@ -582,36 +582,44 @@ def camera(o, deps):
             "fstop": float(d.dof.aperture_fstop) if d.dof.use_dof else 0.0, "lens": float(d.lens)}
 
 
-# Five-Pixel-Font by Christopher Stones, public domain (github.com/ChrisG0x20/five-pixel-font): five rows of five.
+# Pixeloid Sans, under the SIL Open Font License 1.1 (see NOTICES.txt), on its own grid: how wide a letter is with the gap after
+# it, then its seven rows. `vendor/pixeloid/letters.py` reads them off the font.
 LETTERS = {
-    ":": (0, 4, 0, 4, 0),
-    "A": (14, 17, 31, 17, 17),
-    "B": (30, 17, 30, 17, 30),
-    "C": (15, 16, 16, 16, 15),
-    "D": (30, 17, 17, 17, 30),
-    "E": (31, 16, 30, 16, 31),
-    "I": (14, 4, 4, 4, 14),
-    "L": (16, 16, 16, 16, 30),
-    "N": (17, 25, 21, 19, 17),
-    "O": (14, 17, 17, 17, 14),
-    "R": (30, 17, 30, 20, 18),
-    "T": (31, 4, 4, 4, 4),
-    "V": (17, 17, 17, 10, 4),
-    "W": (17, 17, 21, 21, 10),
+    " ": (3, 0, 0, 0, 0, 0, 0, 0),
+    ":": (2, 0, 0, 2, 0, 0, 0, 2),
+    "A": (6, 8, 20, 20, 34, 62, 34, 34),
+    "B": (6, 60, 34, 34, 60, 34, 34, 60),
+    "C": (6, 28, 34, 32, 32, 32, 34, 28),
+    "D": (6, 56, 36, 34, 34, 34, 36, 56),
+    "E": (6, 62, 32, 32, 60, 32, 32, 62),
+    "I": (4, 14, 4, 4, 4, 4, 4, 14),
+    "L": (6, 32, 32, 32, 32, 32, 32, 62),
+    "N": (7, 98, 82, 82, 74, 74, 70, 66),
+    "O": (6, 28, 34, 34, 34, 34, 34, 28),
+    "R": (6, 60, 34, 34, 60, 40, 36, 34),
+    "T": (6, 62, 8, 8, 8, 8, 8, 8),
+    "V": (6, 34, 34, 34, 20, 20, 8, 8),
+    "W": (8, 130, 146, 146, 170, 170, 68, 68),
 }
 
 
 def pixels_of(text, x, y, size):
     """Squares, as triangles, for a line of text that ends at `x` and hangs from `y`."""
-    out, x = [], x - (len(text) * 6 - 1) * size
-    for c in text:
-        for r, bits in enumerate(LETTERS.get(c, ())):
-            for k in range(5):
-                if bits >> (4 - k) & 1:
+    letters = [LETTERS[c] for c in text]
+    out, x = [], x - (sum(wide for wide, *_ in letters) - 1) * size
+    for wide, *rows_ in letters:
+        for r, bits in enumerate(rows_):
+            for k in range(wide):
+                if bits >> (wide - 1 - k) & 1:
                     a, b, d, e = x + k * size, y - r * size, x + (k + 1) * size, y - (r + 1) * size
                     out += [(a, b), (d, b), (d, e), (a, b), (d, e), (a, e)]
-        x += 6 * size
+        x += wide * size
     return out
+
+
+def dot():
+    """How many pixels one of the label's is wide."""
+    return max(1, round(bpy.context.preferences.system.ui_scale * 2))
 
 
 def shape():
@@ -622,8 +630,8 @@ def shape():
 
 def frame_in(region):
     """The frame in a 3D view that is not a camera's: the largest of the picture's shape that fits, with a little air."""
-    # And room for the label under it.
-    wide, high = max(region.width * 0.94, 8), max(min(region.height * 0.94, region.height - 56), 8)
+    # And room for the label under it: four dots of gap, its seven, and two under it.
+    wide, high = max(region.width * 0.94, 8), max(min(region.height * 0.94, region.height - 26 * dot()), 8)
     a = shape()
     return (wide, wide / a) if wide / high < a else (high * a, high)
 
@@ -654,10 +662,10 @@ def outline():
     shader.uniform_float("lineWidth", 2.0)
     shader.uniform_float("color", (0.86, 0.15, 0.15, 1.0))
     batch.draw(shader)
-    size = max(1, round(c.preferences.system.ui_scale * 2))
+    size = dot()
     low = min(p[1] for p in at)
     # A frame that reaches the edge of the view keeps its label in sight.
-    words = pixels_of("BLOODBLENDER VIEW: ACTIVE", round(min(max(p[0] for p in at), region.width - 8)), round(max(low - 4 * size, 7 * size)), size)
+    words = pixels_of("BLOODBLENDER VIEW: ACTIVE", round(min(max(p[0] for p in at), region.width - 8)), round(max(low - 4 * size, 9 * size)), size)
     plain = gpu.shader.from_builtin("UNIFORM_COLOR")
     plain.uniform_float("color", (0.86, 0.15, 0.15, 1.0))
     batch_for_shader(plain, "TRIS", {"pos": words}).draw(plain)
