@@ -511,7 +511,8 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
         look.connected = line.connected
         // ── Recipes ──
         if line.connected && !was_linked {
-            // Blender's own scene takes the stage, and a recipe goes there at once.
+            // Blender's own scene takes the stage, and a recipe goes there at once. Blender plays by itself.
+            if look.own { look.knobs.playing = false }
             look.own = false
             kitchen.waits = kitchen.code != "" && !kitchen.old
         }
@@ -748,8 +749,9 @@ priv fn run(rehearsal: Option<Rehearsal>, mut stage: Stage, mut line: Line, mut 
             look.first = stage.motion.first
             look.marks = []
             for m in stage.motion.marks { look.marks.push((m.name.clone(), if m.frame > look.first { (m.frame - look.first).to_u64() } else { 0 })) }
-            let wanted = wish
-            wish = .None
+            // What waits for a time line does not take the gap between two scenes for one.
+            let wanted: Job = if stage.motion.frames > 0 { wish } else { .None }
+            if stage.motion.frames > 0 { wish = .None }
             if wanted is .Program {
                 look.note = save(stage, look, wanted) catch { _ => "Could not save it. Is the disk full, or the folder locked?" }
                 look.done = -1.0

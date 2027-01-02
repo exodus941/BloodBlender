@@ -721,8 +721,12 @@ fn veil(@builtin(global_invocation_id) id: vec3u) {
     if (had == 0.0) { sheen[i] = vec4f(shine, 0.0); }
     var g = vec4f(0.0, 0.0, 0.0, 1.0);
     // Each picture starts as far as it can from where the ones before it did, and so does each pixel from its neighbours.
-    lay = fract(52.9829189 * fract(dot(vec2f(id.xy), vec2f(0.06711056, 0.00583715))) + fract(F.size.z * 0.6180339));
-    if (mists.count.x > 0u) { let r = aim_at(mid); var far = guide[i].w; if (paint[i].w >= MIRRORED) { far = look(r[0], r[1]).t; } g = gas(r[0], r[1], far, 72.0); }
+    // An export draws many samples at once and only a few times, so it goes through the smoke several times for each.
+    let times = clamp(floor(F.opts.y / 4.0), 1.0, 8.0); let own = 52.9829189 * fract(dot(vec2f(id.xy), vec2f(0.06711056, 0.00583715)));
+    if (mists.count.x > 0u) { let r = aim_at(mid); var far = guide[i].w; if (paint[i].w >= MIRRORED) { far = look(r[0], r[1]).t; }
+        g = vec4f(0.0);
+        for (var k = 0.0; k < times; k += 1.0) { lay = fract(own + (fract(F.size.z * 0.6180339) + k) / times); g += gas(r[0], r[1], far, 72.0) / times; }
+    }
     if (!(g.x + g.y + g.z < 1e9)) { g = vec4f(0.0, 0.0, 0.0, 1.0); }
     if (had > 0.0) { g = mix(haze[i], g, 1.0 / (had + 1.0)); } else if (F.opts.w > 0.0) { g = mix(haze[i], g, F.opts.w); }
     haze[i] = g;

@@ -996,7 +996,9 @@ pub fn Tracer.draw(mut t: Tracer, d: bgpu.Device, s: Stage, shot: Shot, light: L
     // Retina makes the light where it can. What either of them lit is no past for the other.
     let lent = t.retina.len() > 0 && t.retina[0].shine(s, shot, light, sky, ground, shift, wide, high, each, t.turn, take.calm && !changed, take.alone)
     if lent { d.write_buffer(t.sheets[0].lent, 0, t.retina[0].lit_bytes()) }
-    if lent != t.lent { t.past = false; t.lent = lent; fresh = true }
+    // The picture then starts to settle from nothing. Otherwise one that was nearly done under the light from before, while
+    // Retina loaded, would stop at Retina's first rough one.
+    if lent != t.lent { t.past = false; t.lent = lent; fresh = true; t.still = 0; t.gathered = each }
     if fresh {
         t.samples = 0
         if t.were.len() != t.places.len() { t.past = false }
